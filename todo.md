@@ -17,7 +17,7 @@ Contract between client and server:
 | Sidecar owner/mode | `opencode-agent:agent-workspace`, `0640` — **the group's only job** is letting the human account read the password (no other shared surface exists) |
 | Password source of truth | `/etc/opencode-agent/password` → `OPENCODE_SERVER_PASSWORD=...` (root:root `0600`) |
 | Projects root (agent side) | `/run/opencode-agent/coding` (tmpfs, the service's `RuntimeDirectory`) — mount targets live under here; it is `0750 opencode-agent:agent-workspace` so both the human and the agent can traverse it. It **cannot** live under the agent's `0700` home: the human's `opencode` client must `chdir()` into the mount |
-| Mount mechanism | idmapped bind mount: `mount -o bind,nosuid,nodev,X-mount.idmap=u:<me>:<agent>:1 g:<me>:<agent>:1` (`b:` when uid/gid pairs match) — `inner` = on disk, `outer` = as it appears in the mount (mount(8)) |
+| Mount mechanism | idmapped bind mount: `mount -o bind,nosuid,nodev,X-mount.idmap=u:<me>:<agent-uid>:1 g:<me>:<agent-gid>:1` (`b:` when uid/gid pairs match) — `inner` = on disk, `outer` = as it appears in the mount (mount(8)). `<agent-uid>` = opencode-agent; `<agent-gid>` = the service's **effective** group (`Group=agent-workspace`), read from the sidecar |
 | Server address | `http://127.0.0.1:4096` (localhost only) |
 
 ---
@@ -69,6 +69,14 @@ Contract between client and server:
       policy in `/var/lib/opencode-agent/.config/opencode/opencode.json`;
       provider credentials via `sudo -u opencode-agent -H opencode auth login`
       (direct exec works despite the `nologin` shell; `-H` sets `$HOME`).
+- [x] Fix agent file creation on the idmapped mount: map the **effective**
+      service gid (`Group=agent-workspace`, read from the sidecar). The old
+      `id -g opencode-agent` mapped the passwd primary group, leaving the
+      caller's `fsgid` uncovered so `fsuidgid_has_mapping()` failed every
+      creation (`O_CREAT`/`mkdir`/`O_TMPFILE`) with `EOVERFLOW` while writes to
+      existing files still worked (misread as a seccomp/permission bug). The
+      README's `sudo -u opencode-agent touch` check used the primary group and
+      so could not see it; use `-g agent-workspace`.
 - [ ] Password rotation: `systemctl stop opencode-agent` → regenerate
       `/etc/opencode-agent/password` → `systemctl start` (sidecar rewritten by
       ExecStartPre; rotation signs out web sessions too).

@@ -17,7 +17,9 @@
 #   `mount -o bind,X-mount.idmap=...` reproduces exactly the one bindfs feature
 #   in use (--map=$USER/opencode-agent), in the kernel. mount(8):
 #       inner ID = the starting ID as stored in the filesystem   (you, e.g. 1000)
-#       outer ID = the starting ID as it appears in the new mount (agent, 1001)
+#       outer ID = the starting ID as it appears in the new mount (the agent's
+#                  runtime identity: uid opencode-agent, gid agent-workspace —
+#                  the service's Group=, not the passwd primary gid)
 #   So your files look agent-owned inside the mount (the agent can edit them),
 #   and files the agent creates are stored as YOU on disk. No FUSE daemon, no
 #   /etc/fuse.conf, no allow_other, and no AUR `bindfs` dependency.
@@ -92,11 +94,19 @@ if agent_target; then
 else
     echo "skybox: mounting $src for the agent (sudo — one prompt per project)"
 
-    # Map our uid/gid to the agent's, in both directions. A single 'b' entry
-    # covers the common case where both pairs are equal; otherwise separate
-    # u:/g: entries — multiple mappings in one X-mount.idmap are space-separated.
+    # Map our uid/gid to the identity the agent process *actually runs as*, in
+    # both directions. uid is fixed by User=opencode-agent. The gid, however,
+    # is the service's *effective* group — Group=agent-workspace in the unit,
+    # which exists only so the sidecar is readable by the human — not the
+    # user's passwd primary group. Mapping the primary group leaves the
+    # caller's fsgid uncovered by the idmap, and the kernel's
+    # fsuidgid_has_mapping() then fails *every* creation path with EOVERFLOW
+    # (O_CREAT/mkdir/O_TMPFILE all break; writes to existing files keep
+    # working, which makes it look like a permission or syscall-filter bug).
+    # The sidecar is written by write-sidecar as that same runtime identity, so
+    # it reports the gid to map — staying in sync with the unit's Group=.
     me_uid=$(id -u);  me_gid=$(id -g)
-    ag_uid=$(id -u "$agent_user");  ag_gid=$(id -g "$agent_user")
+    ag_uid=$(id -u "$agent_user");  ag_gid=$(stat -c '%g' "$cfg")
     if [ "$me_uid" = "$ag_uid" ] && [ "$me_gid" = "$ag_gid" ]; then
         idmap="b:$me_uid:$ag_uid:1"
     else

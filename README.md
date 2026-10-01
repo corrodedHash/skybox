@@ -39,7 +39,7 @@ skybox
 which (after one `sudo` prompt) runs the equivalent of:
 
 ```sh
-mount -o bind,nosuid,nodev,X-mount.idmap=u:<you>:<agent>:1 g:<you>:<agent>:1 \
+mount -o bind,nosuid,nodev,X-mount.idmap=u:<you>:<agent-uid>:1 g:<you>:<agent-gid>:1 \
       "$PWD" /run/opencode-agent/coding/<basename>
 ```
 
@@ -48,12 +48,21 @@ The idmap is the whole trick. `mount(8)` defines it as:
 > the **inner** ID is the starting ID **as stored in the filesystem**, and the
 > **outer** ID is the starting ID **as it appears in the new mount**.
 
-So with you at `1000:1000` and the agent at `1001:1001`:
+So with you at `1000:1000`, the agent's uid `1001`, and the service's effective
+group (`Group=agent-workspace`) `1002`:
 
 | | On disk (as you) | Inside the mount (as the agent) |
 |---|---|---|
-| Your existing files | `1000:1000` | appear `1001:1001` → agent can edit |
-| Files the agent creates | stored `1000:1000` | created as `1001:1001` → still yours |
+| Your existing files | `1000:1000` | appear `1001:1002` → agent can edit |
+| Files the agent creates | stored `1000:1000` | created as `1001:1002` → still yours |
+
+The **gid side must map the group the server process actually runs as** — the
+unit's `Group=agent-workspace`, which exists only so the sidecar is readable by
+you — not `opencode-agent`'s passwd primary group. Cover the wrong gid and the
+caller's `fsgid` is unmapped, so the kernel's `fsuidgid_has_mapping()` rejects
+every creation (`O_CREAT`/`mkdir`/`O_TMPFILE`) with `EOVERFLOW`, while writes to
+existing files keep working. `skybox` therefore takes the gid from the sidecar,
+which `write-sidecar` creates as that same runtime identity.
 
 A single `b:<you>:<agent>:1` entry is used when the uid and gid pairs happen to
 match; otherwise separate `u:`/`g:` entries (multiple mappings in one
@@ -171,8 +180,11 @@ mountpoint /run/opencode-agent/coding/<basename>
 # idmap direction: agent-side file shows the agent's uid:gid …
 stat -c '%u:%g %n' <your-project>/some-file \
                    /run/opencode-agent/coding/<basename>/some-file
-# … and a file created there is stored as YOU:
-sudo -u opencode-agent touch /run/opencode-agent/coding/<basename>/probe
+# … and a file created there is stored as YOU. Reproduce the *service*
+# identity (Group=agent-workspace), not the passwd primary group —
+# plain `sudo -u opencode-agent` uses the primary group and hides a broken
+# gid mapping (creation would keep failing with EOVERFLOW for the service):
+sudo -u opencode-agent -g agent-workspace touch /run/opencode-agent/coding/<basename>/probe
 stat -c '%u:%g %n' <your-project>/probe
 ```
 
