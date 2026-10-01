@@ -1,0 +1,117 @@
+#!/usr/bin/env sh
+# skybox — connect to the shared opencode agent server (rev. 5).
+#
+#  1. reads the sidecar the service rewrites on every start:
+#        /run/opencode-agent/server.json  ->  {"url","password","projects_root"}
+#  2. exports the current directory to the agent with a kernel *idmapped bind
+#     mount* (root, one sudo prompt) at
+#        $projects_root/<basename>        (+ -<sha256[:8]> on basename collision)
+#     unless it is already mounted (checked without root — see mounted_from).
+#  3. runs opencode against the AGENT-SIDE path — the server resolves files
+#     relative to the path you give it, so your own ~ path must never be passed.
+#
+# Why an idmapped mount instead of bindfs (rev. 4):
+#   `mount -o bind,X-mount.idmap=...` reproduces exactly the one bindfs feature
+#   in use (--map=$USER/opencode-agent), in the kernel. mount(8):
+#       inner ID = the starting ID as stored in the filesystem   (you, e.g. 1000)
+#       outer ID = the starting ID as it appears in the new mount (agent, 1001)
+#   So your files look agent-owned inside the mount (the agent can edit them),
+#   and files the agent creates are stored as YOU on disk. No FUSE daemon, no
+#   /etc/fuse.conf, no allow_other, and no AUR `bindfs` dependency.
+#
+#   nosuid,nodev restore the restrictions FUSE gave us for free: bindfs ignores
+#   setuid/setgid bits and denies device nodes; a native bind mount does not, so
+#   we ask for it explicitly.
+#
+# Mounts are created with sudo (one prompt per project) and live until reboot or
+# `skybox --unmount` — deliberately not unmounted on exit, other terminals may
+# be using the same mount. Unmounting while the server holds files open can
+# surface EIO on those handles.
+#
+# The password is passed to the exec'd child via the environment only — it
+# never appears in shell history or the parent shell's $env.
+
+set -eu
+
+agent_user=opencode-agent
+cfg=/run/opencode-agent/server.json
+[ -f "$cfg" ] || { echo "skybox: no server sidecar at $cfg — start the server with: sudo systemctl start opencode-agent" >&2; exit 1; }
+
+url=$(jq -r .url "$cfg")
+pass=$(jq -r .password "$cfg")
+root=$(jq -r .projects_root "$cfg")
+
+unmount=0
+[ "${1:-}" = --unmount ] && { unmount=1; shift; }
+
+# Deterministic agent-side target for the current directory.
+src=$(realpath "$PWD")
+base=$(basename "$src")
+target="$root/$base"
+
+# True iff $1 is a mountpoint exposing exactly the directory $2. A bind mount
+# presents the source inode unchanged, so device:inode identifies the source —
+# this replaces the old bindfs `--fsname` (bind mounts have no equivalent).
+mounted_from() {
+    mountpoint -q "$1" 2>/dev/null || return 1
+    [ "$(stat -c '%d:%i' "$1" 2>/dev/null)" = "$(stat -c '%d:%i' "$2" 2>/dev/null)" ]
+}
+
+# Prints (via $target) whether this exact source is already mounted; switches
+# to a hashed target on basename collision. Mount-table lookups need no root.
+agent_target() {
+    if mounted_from "$target" "$src"; then
+        return 0                        # already mounted from this source — reuse
+    fi
+    if mountpoint -q "$target" 2>/dev/null; then
+        # taken by a *different* source -> deterministic hash of the realpath
+        target="$root/$base-$(printf '%s' "$src" | sha256sum | cut -c1-8)"
+        if mounted_from "$target" "$src"; then
+            return 0
+        fi
+    fi
+    return 1                            # not mounted yet
+}
+
+if [ "$unmount" = 1 ]; then
+    agent_target || true
+    if mountpoint -q "$target" 2>/dev/null; then
+        echo "skybox: unmounting $target"
+        sudo umount "$target"
+    else
+        echo "skybox: nothing mounted at $target"
+    fi
+    exit 0
+fi
+
+if agent_target; then
+    echo "skybox: already mounted: $target"
+else
+    echo "skybox: mounting $src for the agent (sudo — one prompt per project)"
+
+    # Map our uid/gid to the agent's, in both directions. A single 'b' entry
+    # covers the common case where both pairs are equal; otherwise separate
+    # u:/g: entries — multiple mappings in one X-mount.idmap are space-separated.
+    me_uid=$(id -u);  me_gid=$(id -g)
+    ag_uid=$(id -u "$agent_user");  ag_gid=$(id -g "$agent_user")
+    if [ "$me_uid" = "$ag_uid" ] && [ "$me_gid" = "$ag_gid" ]; then
+        idmap="b:$me_uid:$ag_uid:1"
+    else
+        idmap="u:$me_uid:$ag_uid:1 g:$me_gid:$ag_gid:1"
+    fi
+
+    sudo mkdir -p "$target"
+    sudo mount -o "bind,nosuid,nodev,X-mount.idmap=$idmap" "$src" "$target"
+    echo "skybox: mounted: $target"
+fi
+
+# Health pre-check. /api/info requires HTTP Basic auth as opencode:<password>
+# (verified against opencode serve 2.0.15) — without it a running server
+# answers 401 and we would falsely claim it is down.
+code=$(curl -s -o /dev/null -w '%{http_code}' -u "opencode:$pass" "$url/api/info" 2>/dev/null || true)
+[ "$code" = 200 ] || {
+    echo "skybox: agent server is not responding — start it with: sudo systemctl start opencode-agent" >&2
+    exit 1
+}
+
+exec env OPENCODE_SERVER_PASSWORD="$pass" opencode --server "$url" "$target" "$@"

@@ -1,0 +1,128 @@
+#!/usr/bin/env sh
+# opencode-skybox.install — pacman install hooks (rev. 5).
+#
+# post_install / post_upgrade: scaffold the agent server (idempotent;
+#   converging the same state on reinstall/upgrade is a no-op).
+# pre_remove:          stop + disable the service before pacman removes files.
+# post_remove:         teardown — config, sidecar, service account, group;
+#                      user work (agent home) is kept.
+
+# --- shared helpers (available in every hook; no top-level side effects) ---
+
+group_exists() {
+    getent group agent-workspace >/dev/null 2>&1
+}
+
+user_exists() {
+    getent passwd opencode-agent >/dev/null 2>&1
+}
+
+ensure_password() {
+    # /etc/opencode-agent/password is read by systemd as root (EnvironmentFile=);
+    # the agent user never needs to read it. Generate once, keep forever
+    # (rotation = manual: stop service -> regenerate -> start service).
+    if [ ! -f /etc/opencode-agent/password ]; then
+        install -d -m 700 -o root -g root /etc/opencode-agent
+        (
+            umask 077
+            printf 'OPENCODE_SERVER_PASSWORD=%s\n' "$(head -c 32 /dev/urandom | base64)" \
+                > /etc/opencode-agent/password
+        )
+        chmod 600 /etc/opencode-agent/password
+        echo "  /etc/opencode-agent/password: generated (rotate manually via systemctl stop/start)"
+    else
+        echo "  /etc/opencode-agent/password: already present, keeping it"
+    fi
+}
+
+scaffold() {
+    # 1. service account. Deliberate deviation from setup_agent_workspace.py's
+    #    "never invent the agent user" stance: a package owns its service
+    #    account (standard distro practice, cf. postgres/mysql packages).
+    if group_exists; then
+        echo "  group 'agent-workspace': already exists"
+    else
+        groupadd agent-workspace
+        echo "  group 'agent-workspace': created"
+    fi
+    if user_exists; then
+        echo "  user 'opencode-agent': already exists"
+    else
+        useradd -r -m -d /var/lib/opencode-agent -s /usr/bin/nologin opencode-agent
+        echo "  user 'opencode-agent': created (system account, home /var/lib/opencode-agent)"
+    fi
+    # 2. membership: the agent needs the group so write-sidecar's file carries
+    #    it (chgrp-free, via Group= in the unit); humans need it to read the
+    #    sidecar's password. Nothing else uses the group.
+    if ! id -nG opencode-agent | grep -qw agent-workspace; then
+        usermod -aG agent-workspace opencode-agent
+        echo "  opencode-agent: added to agent-workspace"
+    fi
+
+    ensure_password
+}
+
+post_install() {
+    echo "opencode-skybox: setting up agent server"
+    scaffold || {
+        echo "opencode-skybox: setup failed — fix the error above, then run:" >&2
+        echo "  sudo pacman -Sf opencode-skybox" >&2
+        exit 1
+    }
+
+    systemctl daemon-reload
+    systemctl enable --now opencode-agent
+    echo "opencode-skybox: opencode-agent.service enabled and started"
+    echo "  add yourself with:  sudo usermod -aG agent-workspace <user>"
+    echo "  (effective in new login sessions) — grants sidecar password read"
+}
+
+post_upgrade() {
+    # Same converging steps as post_install; restart only if it was running so
+    # a freshly installed unit file takes effect.
+    post_install
+    if systemctl is-active --quiet opencode-agent; then
+        systemctl restart opencode-agent
+        echo "opencode-skybox: opencode-agent.service restarted"
+    fi
+}
+
+pre_remove() {
+    if systemctl is-active --quiet opencode-agent 2>/dev/null; then
+        systemctl stop opencode-agent
+        echo "opencode-skybox: opencode-agent.service stopped"
+    fi
+    if systemctl is-enabled --quiet opencode-agent 2>/dev/null; then
+        systemctl disable opencode-agent
+        echo "opencode-skybox: opencode-agent.service disabled"
+    fi
+    systemctl daemon-reload
+}
+
+post_remove() {
+    # Service account: gone, but the home (opencode config + credentials) stays.
+    if user_exists; then
+        userdel opencode-agent
+        echo "opencode-skybox: user 'opencode-agent' removed"
+        echo "  leftover home /var/lib/opencode-agent kept (config + credentials) —"
+        echo "  clean up deliberately with:  sudo rm -rf /var/lib/opencode-agent"
+    fi
+
+    # Shared group: only if nobody (a human) is left in it.
+    if group_exists; then
+        members=$(getent group agent-workspace | cut -d: -f4)
+        if [ -z "$members" ]; then
+            groupdel agent-workspace
+            echo "opencode-skybox: group 'agent-workspace' removed (was memberless)"
+        else
+            echo "opencode-skybox: group 'agent-workspace' kept — still has members: $members"
+        fi
+    fi
+
+    # Config + tmpfs sidecar. No shared workspace directory exists anymore.
+    rm -rf /etc/opencode-agent
+    rm -f /run/opencode-agent/server.json
+    rmdir /run/opencode-agent 2>/dev/null || true
+
+    systemctl daemon-reload
+}

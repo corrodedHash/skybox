@@ -1,0 +1,43 @@
+[Unit]
+Description=OpenCode agent server (opencode-agent)
+After=network.target
+
+[Service]
+Type=simple
+User=opencode-agent
+# Group= exists solely so the sidecar lands opencode-agent:agent-workspace 0640
+# — the group's only job is letting the human account read the server password
+# from /run/opencode-agent/server.json.
+Group=agent-workspace
+EnvironmentFile=/etc/opencode-agent/password
+ExecStartPre=/usr/lib/opencode-agent/write-sidecar
+ExecStart=/usr/bin/opencode serve --hostname 127.0.0.1 --port 4096
+Restart=on-failure
+RestartSec=3
+
+# --- hardening ---
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/opencode-agent /run/opencode-agent
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Bun/JavaScriptCore JIT is W^X-compatible on opencode 2.0.15:
+# MemoryDenyWriteExecute and SystemCallFilter=@system-service were verified
+# working (connect + session create/list/delete) on 2026-09-24 — both included.
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,226 @@
+# opencode-skybox (rev. 5)
+
+Run OpenCode as a dedicated OS user (`opencode-agent`) behind a systemd
+service, and hand it **only the project you choose**, on demand, from any
+shell.
+
+`skybox` exports the current directory into the agent's private tree as a
+**kernel idmapped bind mount**: your files appear owned by the agent *inside
+the mount* (so the agent can edit them), while files the agent creates are
+stored as **you** on disk. The agent never receives your account or any of
+your other permissions.
+
+---
+
+## Why this exists
+
+Running a coding agent as your own account is risky. An agent reads files, runs
+shell commands, and writes files; if it runs as **you**, it can read your SSH
+keys, your browser profile, your other projects — everything you can. OpenCode's
+permission rules are a *guardrail*, not a boundary: `shell` commands run with
+the full authority of the host user, and a confused or malicious agent can
+bypass pattern-matched rules.
+
+The robust fix is a **separate OS user**: what you export is what the agent has,
+enforced by the kernel. But a separate user cannot edit your files, and files it
+creates belong to it. `skybox` bridges exactly that gap — for one directory at a
+time, and nothing more.
+
+---
+
+## How the export works
+
+In a project directory:
+
+```sh
+skybox
+```
+
+which (after one `sudo` prompt) runs the equivalent of:
+
+```sh
+mount -o bind,nosuid,nodev,X-mount.idmap=u:<you>:<agent>:1 g:<you>:<agent>:1 \
+      "$PWD" /var/lib/opencode-agent/coding/<basename>
+```
+
+The idmap is the whole trick. `mount(8)` defines it as:
+
+> the **inner** ID is the starting ID **as stored in the filesystem**, and the
+> **outer** ID is the starting ID **as it appears in the new mount**.
+
+So with you at `1000:1000` and the agent at `1001:1001`:
+
+| | On disk (as you) | Inside the mount (as the agent) |
+|---|---|---|
+| Your existing files | `1000:1000` | appear `1001:1001` → agent can edit |
+| Files the agent creates | stored `1000:1000` | created as `1001:1001` → still yours |
+
+A single `b:<you>:<agent>:1` entry is used when the uid and gid pairs happen to
+match; otherwise separate `u:`/`g:` entries (multiple mappings in one
+`X-mount.idmap` are **space**-separated). This reproduces the one bindfs feature
+the old design used (`--map=$USER/opencode-agent`) in the kernel.
+
+### Why an idmapped mount, not bindfs
+
+Revisions ≤ 4 used a root-run `bindfs` FUSE mount. rev. 5 moves to
+`X-mount.idmap`:
+
+- **No FUSE daemon** — no `/etc/fuse.conf`, no `allow_other`, no bindfs process,
+  and no FUSE round-trips on the agent's read/write/git traffic.
+- **No AUR dependency** — `bindfs` is not in the official repos; `mount` is
+  already present on every Arch system (util-linux ≥ 2.39 for `X-mount.idmap`).
+- **Kernel-accurate semantics** — file creation is reverse-mapped by the VFS, so
+  there is no daemon to keep in sync.
+- **`nosuid,nodev` restore what FUSE gave us for free** — bindfs silently ignores
+  setuid/setgid bits and denies device nodes; a native bind mount does not, so we
+  ask for it explicitly.
+
+---
+
+## Components
+
+| Piece | Where | What it does |
+|---|---|---|
+| Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, heavily hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `MemoryDenyWriteExecute`, `SystemCallFilter`, …). |
+| Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs). Owner `opencode-agent:agent-workspace`, mode `0640`. |
+| Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
+| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, and execs `opencode --server … <agent-side-path>`. |
+| Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. The agent's home is otherwise private (a `nologin` system account). |
+
+The shared group `agent-workspace` has exactly one job: letting **you** read the
+sidecar's password. There is no shared workspace directory, no setgid, no
+default ACLs, and no `/srv`.
+
+The agent-side path is what `skybox` passes to `opencode` — the server resolves
+files relative to that path, so your own `~` path is never handed to the agent.
+
+---
+
+## How `skybox` decides where to mount
+
+For `src = realpath($PWD)` and `target = $projects_root/$(basename $src)`:
+
+1. **Already mounted from this source?** Reuse it. Detection is `mountpoint -q`
+   plus a device:inode comparison (`stat -c '%d:%i'`): a bind mount presents the
+   source inode unchanged, which identifies the source without a `--fsname`
+   equivalent (bind mounts have none).
+2. **Target taken by a *different* source** (basename collision)? Fall back to a
+   deterministic `$projects_root/<basename>-<sha256[:8]>` of the realpath.
+3. Otherwise mount at the clean `<basename>` (a leftover empty mountpoint from a
+   previous unmount is reused, not treated as a collision).
+
+`skybox --unmount` reverses this for the current directory — including the
+hashed target on a collision.
+
+Mounts live until **reboot or `--unmount`**, not until the client exits: other
+terminals share the same server and may still be using the mount. Unmounting
+while the server holds files open can surface `EIO` on those handles.
+
+---
+
+## Requirements
+
+- Linux with idmapped-mount support (kernel ≥ 5.12; btrfs ≥ 5.15, ext4/xfs/fat
+  and others). The **source** filesystem must support it.
+- util-linux ≥ 2.39 (`mount -o X-mount.idmap=…`), `coreutils` (`stat`), `jq`,
+  `curl` — all in `base`/official repos.
+- `sudo` for the one-time mount per project.
+
+---
+
+## Install
+
+```sh
+sudo pacman -U opencode-skybox-1.0.0-3-any.pkg.tar.zst
+sudo usermod -aG agent-workspace "$USER"   # then re-login (or: newgrp agent-workspace)
+skybox                                     # from any project directory
+```
+
+The package creates the `agent-workspace` group and the `opencode-agent` system
+account (a package owns its service account — cf. `postgres`, `mysql`), generates
+`/etc/opencode-agent/password`, and enables/starts the service. The agent user
+must be configured once with a deny-by-default `permissions` policy and provider
+credentials (see `todo.md`).
+
+Everything in `packaging/` installs under `/usr`; sources are plain files next
+to the `PKGBUILD` and will move to their own git repo later.
+
+---
+
+## Verifying
+
+```sh
+systemctl status opencode-agent
+ls -l /run/opencode-agent/server.json      # opencode-agent agent-workspace 0640
+id -nG opencode-agent "$USER"              # both list agent-workspace
+```
+
+In a project, after `skybox`:
+
+```sh
+findmnt -T /var/lib/opencode-agent/coding/<basename> -o TARGET,SOURCE,FSTYPE,OPTIONS
+mountpoint /var/lib/opencode-agent/coding/<basename>
+
+# idmap direction: agent-side file shows the agent's uid:gid …
+stat -c '%u:%g %n' <your-project>/some-file \
+                   /var/lib/opencode-agent/coding/<basename>/some-file
+# … and a file created there is stored as YOU:
+sudo -u opencode-agent touch /var/lib/opencode-agent/coding/<basename>/probe
+stat -c '%u:%g %n' <your-project>/probe
+```
+
+If the agent-side path does not appear in the server at all, that is a mount
+*propagation* issue (the unit runs in its own mount namespace), not a mapping
+issue — see limitations.
+
+---
+
+## Security model
+
+- **Containment:** the agent runs as `opencode-agent`; it gets none of your
+  identity, groups, or capabilities, and cannot read anything you did not
+  export. The idmap only relabels IDs on that one mount; it does not put the
+  agent into your account.
+- **Within the exported subtree** the agent is the *apparent owner*, so it can
+  read, write, `chmod`, and delete there — including touching the real files
+  through the mount. That is the same power bindfs `--map` gave it, and it is the
+  point: "do changes as the user, for this worktree."
+- **`nosuid,nodev`** keep setuid/setgid and device nodes inert on the mount; the
+  service additionally sets `RestrictSUIDSGID=true`.
+- **Non-recursive bind:** nested mounts under the exported directory are not
+  exposed (same as bindfs), which is good for containment.
+- **Guardrail on top:** the OS user is the boundary; a deny-by-default
+  `permissions` policy in the agent user's OpenCode config is the guardrail.
+
+---
+
+## Known limitations
+
+- **Root at mount time.** The mount is created with one `sudo` per project (as
+  with bindfs).
+- **Unmapped IDs collapse to `65534` (nobody/nogroup).** Anything in the worktree
+  not owned by you (and your mapped gid) becomes overflow and is not writable.
+  A git worktree is normally uniformly yours; verify if yours is not.
+- **Source filesystem support required.** If a project lives on NFS or another
+  filesystem without idmapped-mount support, the mount fails. Your `~` is
+  btrfs, which supports it.
+- **Mounted subtree is owner-power**, as described above — idmapped mounts do not
+  give a *narrower* privilege than bindfs did.
+- **Mount namespaces.** The service runs under systemd hardening
+  (`ProtectSystem=strict`), i.e. its own mount namespace. Host mounts are
+  expected to propagate in (the namespace is a slave of the host); confirm this
+  on a fresh install.
+- **Mounts persist** until reboot or `skybox --unmount`.
+
+---
+
+## Remove
+
+```sh
+sudo pacman -R opencode-skybox
+```
+
+Stops and disables the service, removes `/etc/opencode-agent` and the sidecar,
+and removes the service account (the agent's home — config + credentials — is
+kept; clean it deliberately). Any live exports under
+`/var/lib/opencode-agent/coding` are unmounted on reboot.

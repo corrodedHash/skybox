@@ -1,0 +1,35 @@
+# Maintainer: Lukas Wölfer <lukas.woelfer@rwth-aachen.de>
+#
+# opencode-skybox — run the OpenCode server for opencode-agent as a systemd
+# service in its private home, expose it through the `skybox` command
+# (/usr/bin/skybox), and export projects on demand via a kernel idmapped bind
+# mount (rev. 5: no bindfs/FUSE, no AUR dependency, no /etc/fuse.conf, no
+# shared workspace on /srv, no persisted mounts).
+# Sources are plain files next to this PKGBUILD — they move to their own git
+# repo later.
+
+pkgname=opencode-skybox
+pkgver=1.0.0
+pkgrel=3
+pkgdesc="OpenCode agent server (systemd service) with the skybox client command"
+arch=('any')
+url='https://github.com/corrodedHash/configs'
+license=('MIT')
+depends=('opencode' 'curl' 'jq')
+install=opencode-skybox.install
+source=(
+    'skybox'
+    'write-sidecar'
+    'opencode-agent.service'
+)
+sha256sums=(
+    '93b727fdff28863617cbba4bf930b24409f914ec90b815af7d7c50fe9dbbbd5c'
+    '4ef896b210441e2d2161a8f819f2de91d9ef3dd4e181267bc116abaf5e92e6f2'
+    'f3a9cddd07200508301547b79edaca9efb6aafbccb851d1100b997434174e997'
+)
+
+package() {
+    install -Dm755 "$srcdir/skybox" "$pkgdir/usr/bin/skybox"
+    install -Dm644 "$srcdir/opencode-agent.service" "$pkgdir/usr/lib/systemd/system/opencode-agent.service"
+    install -Dm755 "$srcdir/write-sidecar" "$pkgdir/usr/lib/opencode-agent/write-sidecar"
+}

@@ -1,0 +1,122 @@
+# Todo — opencode-skybox, packaged (rev. 5: on-demand idmapped mounts, no /srv)
+
+Goal: run the OpenCode server for `opencode-agent` as a **systemd service** in
+its private home, expose projects to it **on demand** through the `skybox`
+command: skybox mounts the current directory into the agent's coding root with a
+**kernel idmapped bind mount** (the only time sudo is needed), then connects. No
+shared workspace directory, no `/srv`, no bindfs/FUSE, no AUR dependency, no
+`/etc/fuse.conf` changes, no persisted mounts, no changes to the user's projects
+or home — and the client works from any shell (POSIX sh, no nushell config
+edits).
+
+Contract between client and server:
+
+| Item | Value |
+|---|---|
+| Sidecar | `/run/opencode-agent/server.json` → `{"url","password","projects_root"}` |
+| Sidecar owner/mode | `opencode-agent:agent-workspace`, `0640` — **the group's only job** is letting the human account read the password (no other shared surface exists) |
+| Password source of truth | `/etc/opencode-agent/password` → `OPENCODE_SERVER_PASSWORD=...` (root:root `0600`) |
+| Projects root (agent side) | `/var/lib/opencode-agent/coding` — mount targets live under here; the agent's home is otherwise private (`nologin` system account) |
+| Mount mechanism | idmapped bind mount: `mount -o bind,nosuid,nodev,X-mount.idmap=u:<me>:<agent>:1 g:<me>:<agent>:1` (`b:` when uid/gid pairs match) — `inner` = on disk, `outer` = as it appears in the mount (mount(8)) |
+| Server address | `http://127.0.0.1:4096` (localhost only) |
+
+---
+
+## Part 1 — Client: `skybox` (`/usr/bin/skybox`, POSIX sh)
+
+- [x] Flow (implemented in `packaging/skybox`):
+  1. Read sidecar; missing → "start it with `sudo systemctl start opencode-agent`".
+  2. `src=$(realpath $PWD)`; `target=$projects_root/<basename>`.
+  3. **Reuse check, no root needed**: `mountpoint -q` + device:inode equality
+     (`stat -c '%d:%i'`) — a bind mount exposes the source inode unchanged, which
+     replaces the old bindfs `--fsname` (bind mounts have no source label).
+     Target taken by a *different* source (basename collision) → deterministic
+     `-<sha256[:8]>` of the realpath.
+  4. Mount: `sudo mkdir -p` + `sudo mount -o bind,nosuid,nodev,X-mount.idmap=...`.
+     `nosuid,nodev` restore what FUSE gave for free; the idmap reproduces bindfs
+     `--map=$USER/opencode-agent` in the kernel (files appear agent-owned; agent
+     files are stored as the user).
+  5. Health pre-check (`/api/info`, HTTP Basic as `opencode:<password>` —
+     verified against serve 2.0.15) → exec `opencode --server $url <target>`
+     with the password in the child's env only. **The agent-side path is
+     passed, never the user's own path** (the server resolves files there).
+- [x] `skybox --unmount` (sudo `umount`; resolves the hashed target on a
+      basename collision — the old cwd-only path could miss it).
+- [ ] Mount lifetime documented: mounts persist until reboot or `--unmount`
+      (not unmounted on client exit — other terminals reuse them); unmounting
+      while the server has files open surfaces `EIO` on those handles.
+- [ ] Edge-case sanity pass: leftover empty mountpoint dirs are reused (not
+      treated as collisions); `--`/flag passthrough to opencode.
+
+## Part 2 — Server side: systemd unit + sidecar
+
+- [x] Unit `opencode-agent.service` (`packaging/opencode-agent.service`):
+      `User=opencode-agent`, `Group=agent-workspace` (only for the sidecar's
+      group read), `EnvironmentFile=/etc/opencode-agent/password`,
+      `ExecStartPre=write-sidecar`, `serve --hostname 127.0.0.1 --port 4096`,
+      hardening block verified on 2026-09-24 (incl. `MemoryDenyWriteExecute`
+      + `SystemCallFilter=@system-service`), `ReadWritePaths=/var/lib/opencode-agent
+      /run/opencode-agent` (sidecar survives `ProtectSystem=strict`).
+- [x] `write-sidecar` (`packaging/write-sidecar`): writes
+      `/run/opencode-agent/server.json` (tmpfs, recreated per boot/start → always
+      in sync after password rotation), `umask 027` → `0640` under `Group=`.
+- [ ] Verify **mount propagation**: the unit runs in its own mount namespace
+      (systemd hardening), expected to be a slave of the host so skybox mounts
+      propagate in. Confirm on a fresh install that a host-side mount is visible
+      to the server.
+- [ ] Agent-user config (manual, not automated): deny-by-default `permissions`
+      policy in `/var/lib/opencode-agent/.config/opencode/opencode.json`;
+      provider credentials via `sudo -u opencode-agent -H opencode auth login`
+      (direct exec works despite the `nologin` shell; `-H` sets `$HOME`).
+- [ ] Password rotation: `systemctl stop opencode-agent` → regenerate
+      `/etc/opencode-agent/password` → `systemctl start` (sidecar rewritten by
+      ExecStartPre; rotation signs out web sessions too).
+
+## Part 3 — Arch package `opencode-skybox`
+
+- [x] `PKGBUILD` rev. 5, `pkgrel=3`: `depends=('opencode' 'curl' 'jq')` —
+      **`bindfs` dropped** (it was AUR-only); sources updated
+      (`skybox`, `write-sidecar`, `opencode-agent.service`); `sha256sums`
+      refreshed.
+- [x] `README.md` rewritten as the rev. 5 design doc.
+- [x] `.install` hook comment bumped to rev. 5.
+- [ ] Build `1.0.0-3` and re-test: fresh install, sidecar mode/group,
+      skybox mount/idmap-direction/reuse/unmount, upgrade run, remove run
+      (service stopped, config gone, group policy, agent home kept).
+- [ ] `.install` teardown per policy (see open decisions).
+- [x] rev. 2 leftovers removed: `packaging/setup-agent-workspace.py`, top-level
+      `setup_agent_workspace.py`, stale `opencode-skybox-1.0.0-{1,2}-any.pkg.tar.zst`.
+      `packaging/.gitignore` now excludes makepkg artifacts (`*.pkg.tar.zst`,
+      `src/`, `pkg/`) so builds don't re-enter the tree.
+
+## Acceptance criteria (rev. 5)
+
+- [ ] Fresh box → `sudo pacman -U opencode-skybox-1.0.0-3-any.pkg.tar.zst` →
+      unit active; `ls -l /run/opencode-agent/server.json` shows
+      `opencode-agent agent-workspace` `0640`; `id -nG opencode-agent lukas`
+      both list `agent-workspace`.
+- [ ] In `~/documents/coding/rust`: `skybox` → one sudo prompt → mounted at
+      `/var/lib/opencode-agent/coding/rust`; **idmap direction verified**:
+      agent-side file shows the agent's uid:gid, and a file created there is
+      stored as `1000:1000` (the human); second `skybox` prints
+      "already mounted"; sessions scoped to the agent-side path; a second
+      terminal joins the same server.
+- [ ] Basename collision: two projects named `rust` → second mounts at
+      `coding/rust-<sha256[:8]>`; `skybox --unmount` in each directory removes
+      the correct mount.
+- [ ] `skybox --unmount` → mount gone; after reboot nothing is mounted (by
+      design).
+- [ ] `sudo pacman -R opencode-skybox` → no opencode-agent processes, no
+      `/etc/opencode-agent`, no sidecar, user+group per policy.
+
+## Open decisions (defaults recommended)
+
+- [ ] `pkgrel=3` rebuild + fresh-install test (default).
+- [x] Removed the old `setup-agent-workspace.py` (packaging + top level) and the
+      stale tarballs; `packaging/.gitignore` added.
+- [ ] Collision suffix: `sha256[:8]` (default) vs already-rare fixed suffix on
+      every mount; `skybox --unmount <dir>` for other-than-cwd (default: cwd only).
+- [ ] Agent home purge on uninstall: keep (default, credentials preserved) vs
+      `userdel -r`.
+- [ ] Unmount live exports in `pre_remove` (default: leave until reboot) vs best
+      effort `umount` of every entry under the coding root.
