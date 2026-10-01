@@ -42,9 +42,12 @@ Contract between client and server:
      passed, never the user's own path** (the server resolves files there).
 - [x] `skybox --unmount` (sudo `umount`; resolves the hashed target on a
       basename collision — the old cwd-only path could miss it).
-- [ ] Mount lifetime documented: mounts persist until reboot or `--unmount`
-      (not unmounted on client exit — other terminals reuse them); unmounting
-      while the server has files open surfaces `EIO` on those handles.
+- [x] Mount lifetime documented: mounts persist until reboot or `--unmount`
+      (not unmounted on client exit — other terminals reuse them).
+- [x] `skybox --unmount` hardened: on "busy", print the processes pinning the
+      mount (resolved `/proc/<pid>/{cwd,root,fd}` under the target — `fuser -m`
+      is unusable because a bind mount shares its source's `st_dev`), then fall
+      back to `umount -l` with the stale-idmap caveat.
 - [ ] Edge-case sanity pass: leftover empty mountpoint dirs are reused (not
       treated as collisions); `--`/flag passthrough to opencode.
 

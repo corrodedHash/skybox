@@ -129,8 +129,18 @@ For `src = realpath($PWD)` and `target = $projects_root/$(basename $src)`:
 hashed target on a collision.
 
 Mounts live until **reboot or `--unmount`**, not until the client exits: other
-terminals share the same server and may still be using the mount. Unmounting
-while the server holds files open can surface `EIO` on those handles.
+terminals share the same server and may still be using the mount.
+
+A bind mount is pinned by any process with a cwd, root, or open file *inside* it
+— usually the `opencode` client, which `chdir()`s into the agent-side path.
+`skybox --unmount` names those processes (matching resolved
+`/proc/<pid>/{cwd,root,fd}` paths — **`fuser -m` cannot**, because a bind mount
+shares its source's `st_dev`, so `fuser` matches by device and lists the whole
+filesystem), then falls back to a lazy `umount -l`. A lazy unmount only
+*detaches* the mount: anything still holding it keeps the old, detached
+instance — **including its idmap** — so quit or restart those processes before
+re-running `skybox`, or the session keeps using the stale mount (an old idmap
+keeps failing creation with `EOVERFLOW`).
 
 ---
 
@@ -229,7 +239,9 @@ issue — see limitations.
   (`ProtectSystem=strict`), i.e. its own mount namespace. Host mounts are
   expected to propagate in (the namespace is a slave of the host); confirm this
   on a fresh install.
-- **Mounts persist** until reboot or `skybox --unmount`.
+- **Mounts persist** until reboot or `skybox --unmount`. If pinned (see the
+  export section) the unmount falls back to `umount -l`, which detaches the
+  mount but does not release the processes still holding the old instance.
 
 ---
 
