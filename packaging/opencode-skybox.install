@@ -119,9 +119,10 @@ post_remove() {
         fi
     fi
 
-    # Config + tmpfs sidecar. No shared workspace directory exists anymore.
+    # Config + tmpfs sidecar/mount root. No shared workspace directory exists.
     rm -rf /etc/opencode-agent
     rm -f /run/opencode-agent/server.json
+    rmdir /run/opencode-agent/coding 2>/dev/null || true
     rmdir /run/opencode-agent 2>/dev/null || true
 
     systemctl daemon-reload

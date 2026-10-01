@@ -16,7 +16,7 @@ Contract between client and server:
 | Sidecar | `/run/opencode-agent/server.json` → `{"url","password","projects_root"}` |
 | Sidecar owner/mode | `opencode-agent:agent-workspace`, `0640` — **the group's only job** is letting the human account read the password (no other shared surface exists) |
 | Password source of truth | `/etc/opencode-agent/password` → `OPENCODE_SERVER_PASSWORD=...` (root:root `0600`) |
-| Projects root (agent side) | `/var/lib/opencode-agent/coding` — mount targets live under here; the agent's home is otherwise private (`nologin` system account) |
+| Projects root (agent side) | `/run/opencode-agent/coding` (tmpfs, the service's `RuntimeDirectory`) — mount targets live under here; it is `0750 opencode-agent:agent-workspace` so both the human and the agent can traverse it. It **cannot** live under the agent's `0700` home: the human's `opencode` client must `chdir()` into the mount |
 | Mount mechanism | idmapped bind mount: `mount -o bind,nosuid,nodev,X-mount.idmap=u:<me>:<agent>:1 g:<me>:<agent>:1` (`b:` when uid/gid pairs match) — `inner` = on disk, `outer` = as it appears in the mount (mount(8)) |
 | Server address | `http://127.0.0.1:4096` (localhost only) |
 
@@ -55,8 +55,9 @@ Contract between client and server:
       group read), `EnvironmentFile=/etc/opencode-agent/password`,
       `ExecStartPre=write-sidecar`, `serve --hostname 127.0.0.1 --port 4096`,
       hardening block verified on 2026-09-24 (incl. `MemoryDenyWriteExecute`
-      + `SystemCallFilter=@system-service`), `ReadWritePaths=/var/lib/opencode-agent
-      /run/opencode-agent` (sidecar survives `ProtectSystem=strict`).
+      + `SystemCallFilter=@system-service`), `RuntimeDirectory=opencode-agent`
+      (`0750`, `RuntimeDirectoryPreserve=yes`), `ReadWritePaths=/var/lib/opencode-agent`
+      (agent home state; the tmpfs coding root is implicitly writable).
 - [x] `write-sidecar` (`packaging/write-sidecar`): writes
       `/run/opencode-agent/server.json` (tmpfs, recreated per boot/start → always
       in sync after password rotation), `umask 027` → `0640` under `Group=`.
@@ -96,7 +97,7 @@ Contract between client and server:
       `opencode-agent agent-workspace` `0640`; `id -nG opencode-agent lukas`
       both list `agent-workspace`.
 - [ ] In `~/documents/coding/rust`: `skybox` → one sudo prompt → mounted at
-      `/var/lib/opencode-agent/coding/rust`; **idmap direction verified**:
+      `/run/opencode-agent/coding/rust`; **idmap direction verified**:
       agent-side file shows the agent's uid:gid, and a file created there is
       stored as `1000:1000` (the human); second `skybox` prints
       "already mounted"; sessions scoped to the agent-side path; a second

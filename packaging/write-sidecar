@@ -3,8 +3,9 @@
 #
 # Executed by opencode-agent.service as User=opencode-agent Group=agent-workspace,
 # so the file lands opencode-agent:agent-workspace 0640 (umask 027) — readable
-# by group members (the human account). That is the ONLY remaining job of the
-# shared group: no shared workspace directory, no setgid, no default ACLs.
+# by group members (the human account). The shared group also lends traversal
+# of /run/opencode-agent (RuntimeDirectory, 0750) so the human client can reach
+# the coding mounts below it. No shared workspace directory, no setgid, no ACLs.
 #
 # /run is tmpfs — the sidecar is (re)created per boot and on every start, so it
 # is always in sync after a password rotation (systemctl stop -> regenerate
@@ -15,9 +16,14 @@ set -eu
 : "${OPENCODE_SERVER_PASSWORD:?missing env - check /etc/opencode-agent/password}"
 
 url=http://127.0.0.1:4096
-projects_root=/var/lib/opencode-agent/coding
+# Mount root lives under the service's RuntimeDirectory (tmpfs): its lifetime
+# matches the mounts (until reboot/--unmount), and its 0750
+# opencode-agent:agent-workspace mode gives both the human (group) and the
+# agent traversal. The old /var/lib/opencode-agent/coding sat under the agent's
+# 0700 home, so the human client could not chdir() into a mount.
+projects_root=/run/opencode-agent/coding
 
-mkdir -p /run/opencode-agent
 umask 027
+mkdir -p "$projects_root"
 printf '{"url":"%s","password":"%s","projects_root":"%s"}\n' \
     "$url" "$OPENCODE_SERVER_PASSWORD" "$projects_root" > /run/opencode-agent/server.json

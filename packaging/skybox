@@ -7,6 +7,9 @@
 #     mount* (root, one sudo prompt) at
 #        $projects_root/<basename>        (+ -<sha256[:8]> on basename collision)
 #     unless it is already mounted (checked without root — see mounted_from).
+#     $projects_root is the service's tmpfs RuntimeDirectory
+#     (/run/opencode-agent/coding), owned opencode-agent:agent-workspace 0750 —
+#     so the human account can traverse to the mount; mounts die at reboot.
 #  3. runs opencode against the AGENT-SIDE path — the server resolves files
 #     relative to the path you give it, so your own ~ path must never be passed.
 #

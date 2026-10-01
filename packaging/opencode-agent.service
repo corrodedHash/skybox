@@ -9,6 +9,17 @@ User=opencode-agent
 # — the group's only job is letting the human account read the server password
 # from /run/opencode-agent/server.json.
 Group=agent-workspace
+# /run is read-only under ProtectSystem=strict, and systemd needs every
+# ReadWritePaths= target to exist when it sets up the mount namespace.
+# Let systemd create/manage /run/opencode-agent (owned opencode-agent:agent-workspace)
+# instead of relying on write-sidecar's mkdir, which runs too late and sandboxed.
+# The skybox mount root lives at /run/opencode-agent/coding: same 0750
+# traversal for the human (group) and the agent, and the same tmpfs lifetime
+# as the mounts (cleared at reboot). RuntimeDirectoryPreserve=yes keeps the
+# directory — and any live mountpoints in it — across service restarts.
+RuntimeDirectory=opencode-agent
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 EnvironmentFile=/etc/opencode-agent/password
 ExecStartPre=/usr/lib/opencode-agent/write-sidecar
 ExecStart=/usr/bin/opencode serve --hostname 127.0.0.1 --port 4096
@@ -20,7 +31,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/opencode-agent /run/opencode-agent
+ReadWritePaths=/var/lib/opencode-agent
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
