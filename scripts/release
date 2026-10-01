@@ -1,88 +1,20 @@
 #!/usr/bin/env bash
-#
-# release — bump the package version and refresh the source checksums.
-#
-# Almost all of this is updpkgsums: it regenerates sha256sums from the files in
-# source=() order (so a reordered or partly updated block cannot drift) and runs
-# makepkg's own checks. The only thing makepkg has no tool for is the version
-# bump, which is the two lines this adds on top:
+# release — bump the version and refresh the source checksums.
 #
 #   scripts/release                  pkgrel + 1
 #   scripts/release --pkgver 1.2.0   set pkgver, reset pkgrel to 1
-#   scripts/release --build          ... then run makepkg -sf
 #
-# Only packaging/PKGBUILD is edited. Committing and tagging stay manual — the
-# commit message is the release note.
+# updpkgsums regenerates sha256sums in source=() order and only writes the
+# PKGBUILD after makepkg succeeds; this adds the version bump on top.
 set -euo pipefail
-
-die() { printf 'release: %s\n' "$*" >&2; exit 1; }
-
-usage() {
-    cat <<'EOF'
-usage: release [--pkgver V] [-b|--build] [-h|--help]
-
-  (no arguments)   bump pkgrel by one
-  --pkgver V       set pkgver to V and reset pkgrel to 1
-  -b, --build      run 'makepkg -sf' afterwards and name the tarball
-EOF
-}
-
 cd -- "$(dirname -- "$(readlink -f -- "$0")")/../packaging"
-[ -f PKGBUILD ] || die "no PKGBUILD in $PWD"
 
-pkgver=''
-build=0
-while (($#)); do
-    case $1 in
-        --pkgver)
-            (($# >= 2)) || die "--pkgver needs a value"
-            pkgver=$2
-            shift 2
-            ;;
-        --pkgver=*) pkgver=${1#*=}; shift ;;
-        -b | --build) build=1; shift ;;
-        -h | --help) usage; exit 0 ;;
-        *) die "unknown option: $1 (try --help)" ;;
-    esac
-done
-
-if [[ -n $pkgver ]]; then
-    # Stricter than makepkg: this value is typed at a terminal and sourced by a
-    # shell, so keep quotes, $ and backticks out of it.
-    [[ $pkgver =~ ^[A-Za-z0-9._+~]+$ ]] ||
-        die "pkgver '$pkgver': use letters, digits and . _ + ~ only"
-fi
-
-# 1. Checksums first: updpkgsums only writes the file if makepkg succeeds, so a
-#    failure here leaves the version untouched and the run is safe to repeat.
-updpkgsums
-
-# 2. Version bump.
-if [[ -n $pkgver ]]; then
-    sed -i "s/^pkgver=.*/pkgver=$pkgver/" PKGBUILD
-    sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+if [[ ${1:-} == --pkgver ]]; then
+    [[ ${2:-} =~ ^[a-zA-Z0-9._+~]+$ ]] || { echo "release: bad pkgver: ${2:-}" >&2; exit 1; }
+    sed -i "s/^pkgver=.*/pkgver=$2/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
 else
-    rel=$(sed -n 's/^pkgrel=//p' PKGBUILD)
-    [[ $rel =~ ^[0-9]+$ ]] ||
-        die "pkgrel='$rel' is not a plain integer — set pkgver/pkgrel by hand"
-    sed -i "s/^pkgrel=.*/pkgrel=$((rel + 1))/" PKGBUILD
+    sed -i "s/^pkgrel=.*/pkgrel=$(( $(sed -n 's/^pkgrel=//p' PKGBUILD) + 1 ))/" PKGBUILD
 fi
 
-pkgname=$(sed -n 's/^pkgname=//p' PKGBUILD)
-pkgver=$(sed -n 's/^pkgver=//p' PKGBUILD)
-pkgrel=$(sed -n 's/^pkgrel=//p' PKGBUILD)
-printf 'release: %s %s-%s\n' "$pkgname" "$pkgver" "$pkgrel"
-
-if ((build)); then
-    command -v makepkg >/dev/null || die "--build needs makepkg (run it on Arch)"
-    makepkg -sf
-    shopt -s nullglob
-    tarballs=("$pkgname-$pkgver-$pkgrel"*.pkg.tar.zst)
-    ((${#tarballs[@]})) || die "makepkg succeeded but no .pkg.tar.zst was produced"
-    printf 'release: built %s\n' "${tarballs[0]}"
-    printf 'release: install with: sudo pacman -U %s\n' "${tarballs[0]}"
-fi
-
-printf 'release: review and commit:\n'
-printf '  git diff packaging/PKGBUILD\n'
-printf "  git commit -am 'chore(release): %s-%s'\n" "$pkgver" "$pkgrel"
+updpkgsums
+git --no-pager diff --stat PKGBUILD

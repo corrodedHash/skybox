@@ -182,7 +182,6 @@ scripts live outside it, in `scripts/`, and are wired up as
 ```sh
 mise run release                   # refresh the sums, pkgrel + 1
 mise run release --pkgver 1.1.0    # a real version change (resets pkgrel to 1)
-mise run release --build           # ... and run makepkg -sf
 ```
 
 The task body is `scripts/release`, a small bash script that leans on

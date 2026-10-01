@@ -97,8 +97,8 @@ Contract between client and server:
       block from the files in `source=()` order — makepkg matches sums to
       sources *positionally*, `verify_integrity_sums`, so a hand-pasted block
       could drift out of order or length) and adds only the version bump it has
-      no tool for (`pkgrel` +1, or `--pkgver V` resetting `pkgrel` to 1;
-      `--build` runs `makepkg -sf`). `updpkgsums` writes the `PKGBUILD` only
+      no tool for (`pkgrel` +1, or `--pkgver V` resetting `pkgrel` to 1).
+      `updpkgsums` writes the `PKGBUILD` only
       after makepkg succeeds, so a failure leaves it untouched. Commit/tag stay
       manual. Lives in `scripts/`, not next to the `PKGBUILD`, since it edits
       the packaging rather than shipping with it.
