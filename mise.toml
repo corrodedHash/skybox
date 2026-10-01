@@ -1,0 +1,16 @@
+# mise tasks — https://mise.jdx.dev/tasks/
+#
+# Purely a convenience: scripts/release is a standalone script and needs
+# nothing from mise. These tasks only give it a discoverable entry point:
+#
+#   mise tasks                       # list what is here
+#   mise run release                 # refresh the sums, pkgrel + 1
+#   mise run release --pkgver 1.1.0  # a real version change (resets pkgrel)
+#   mise run release --build         # ... and run makepkg -sf
+#
+# mise runs a task in the directory holding this file and appends everything
+# after the task name to `run`, so arguments reach the script unchanged.
+
+[tasks.release]
+description = "Bump pkgver/pkgrel and regenerate sha256sums in packaging/PKGBUILD"
+run = "./scripts/release"

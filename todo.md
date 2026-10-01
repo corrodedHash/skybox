@@ -92,6 +92,16 @@ Contract between client and server:
       refreshed.
 - [x] `README.md` rewritten as the rev. 5 design doc.
 - [x] `.install` hook comment bumped to rev. 5.
+- [x] `scripts/release` (bash; `mise.toml` exposes it as `mise run release`):
+      delegates the checksum refresh to `updpkgsums` (which regenerates the
+      block from the files in `source=()` order — makepkg matches sums to
+      sources *positionally*, `verify_integrity_sums`, so a hand-pasted block
+      could drift out of order or length) and adds only the version bump it has
+      no tool for (`pkgrel` +1, or `--pkgver V` resetting `pkgrel` to 1;
+      `--build` runs `makepkg -sf`). `updpkgsums` writes the `PKGBUILD` only
+      after makepkg succeeds, so a failure leaves it untouched. Commit/tag stay
+      manual. Lives in `scripts/`, not next to the `PKGBUILD`, since it edits
+      the packaging rather than shipping with it.
 - [ ] Build `1.0.0-3` and re-test: fresh install, sidecar mode/group,
       skybox mount/idmap-direction/reuse/unmount, upgrade run, remove run
       (service stopped, config gone, group policy, agent home kept).

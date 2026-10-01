@@ -169,7 +169,32 @@ must be configured once with a deny-by-default `permissions` policy and provider
 credentials (see `todo.md`).
 
 Everything in `packaging/` installs under `/usr`; sources are plain files next
-to the `PKGBUILD` and will move to their own git repo later.
+to the `PKGBUILD` and will move to their own git repo later. Maintenance
+scripts live outside it, in `scripts/`, and are wired up as
+[mise](https://mise.jdx.dev/) tasks (`mise tasks`).
+
+---
+
+## Releasing
+
+`mise run release` bumps the version and refreshes `sha256sums` in one step:
+
+```sh
+mise run release                   # refresh the sums, pkgrel + 1
+mise run release --pkgver 1.1.0    # a real version change (resets pkgrel to 1)
+mise run release --build           # ... and run makepkg -sf
+```
+
+The task body is `scripts/release`, a small bash script that leans on
+`updpkgsums`: that regenerates the checksum block from the files in `source=()`
+order, which is what makepkg itself expects (sums are matched to sources
+**positionally**, so a hand-pasted block that is reordered or partly updated
+verifies the wrong file against the wrong hash). The script only adds the part
+`updpkgsums` has no tool for — the version bump: `pkgrel` goes up by one, and
+`pkgver` only when you pass `--pkgver`. `updpkgsums` writes the `PKGBUILD` only
+after makepkg succeeds, so a failure leaves it untouched. Inspect the result with
+`git diff packaging/PKGBUILD`; committing and tagging stay manual — the commit
+message is the release note.
 
 ---
 
