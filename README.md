@@ -1,4 +1,4 @@
-# opencode-skybox (rev. 5)
+# opencode-skybox
 
 Run OpenCode as a dedicated OS user (`opencode-agent`) behind a systemd
 service, and hand it **only the project you choose**, on demand, from any
@@ -71,7 +71,7 @@ the old design used (`--map=$USER/opencode-agent`) in the kernel.
 
 ### Why an idmapped mount, not bindfs
 
-Revisions ≤ 4 used a root-run `bindfs` FUSE mount. rev. 5 moves to
+An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 `X-mount.idmap`:
 
 - **No FUSE daemon** — no `/etc/fuse.conf`, no `allow_other`, no bindfs process,
@@ -177,12 +177,16 @@ scripts live outside it, in `scripts/`, and are wired up as
 
 ## Releasing
 
-`mise run release` bumps the version and refreshes `sha256sums` in one step:
+A **behavior change** bumps `pkgver`; a **packaging-only** change bumps
+`pkgrel`. `mise run release` does the version bump and refreshes `sha256sums`
+in one step:
 
 ```sh
 mise run release                   # refresh the sums, pkgrel + 1
 mise run release --pkgver 1.1.0    # a real version change (resets pkgrel to 1)
 ```
+
+The full rule and rationale live in `AGENTS.md` ("Versioning & releases").
 
 The task body is `scripts/release`, a small bash script that leans on
 `updpkgsums`: that regenerates the checksum block from the files in `source=()`

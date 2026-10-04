@@ -1,4 +1,4 @@
-# Todo — opencode-skybox, packaged (rev. 5: on-demand idmapped mounts, no /srv)
+# Todo — opencode-skybox, packaged (on-demand idmapped mounts, no /srv)
 
 Goal: run the OpenCode server for `opencode-agent` as a **systemd service** in
 its private home, expose projects to it **on demand** through the `skybox`
@@ -87,12 +87,18 @@ Contract between client and server:
 
 ## Part 3 — Arch package `opencode-skybox`
 
-- [x] `PKGBUILD` rev. 5, `pkgrel=3`: `depends=('opencode' 'curl' 'jq')` —
+- [x] `PKGBUILD`, `pkgrel=3`: `depends=('opencode' 'curl' 'jq')` —
       **`bindfs` dropped** (it was AUR-only); sources updated
       (`skybox`, `write-sidecar`, `opencode-agent.service`); `sha256sums`
       refreshed.
-- [x] `README.md` rewritten as the rev. 5 design doc.
-- [x] `.install` hook comment bumped to rev. 5.
+- [x] `README.md` rewritten as the design doc.
+- [x] `.install` hook comment updated.
+- [ ] Strip the residual `(rev. N)` labels from the packaging tree
+      (`PKGBUILD`, `packaging/skybox`, `packaging/write-sidecar`,
+      `packaging/opencode-skybox.install`). Comment-only → packaging-only, so it
+      rides the next `pkgrel` bump rather than a silent checksum re-cut; the
+      labels are already gone from the non-shipped docs. See `AGENTS.md`
+      ("Versioning & releases").
 - [x] `scripts/release` (bash; `mise.toml` exposes it as `mise run release`):
       delegates the checksum refresh to `updpkgsums` (which regenerates the
       block from the files in `source=()` order — makepkg matches sums to
@@ -107,12 +113,12 @@ Contract between client and server:
       skybox mount/idmap-direction/reuse/unmount, upgrade run, remove run
       (service stopped, config gone, group policy, agent home kept).
 - [ ] `.install` teardown per policy (see open decisions).
-- [x] rev. 2 leftovers removed: `packaging/setup-agent-workspace.py`, top-level
+- [x] Earlier-design leftovers removed: `packaging/setup-agent-workspace.py`, top-level
       `setup_agent_workspace.py`, stale `opencode-skybox-1.0.0-{1,2}-any.pkg.tar.zst`.
       `packaging/.gitignore` now excludes makepkg artifacts (`*.pkg.tar.zst`,
       `src/`, `pkg/`) so builds don't re-enter the tree.
 
-## Acceptance criteria (rev. 5)
+## Acceptance criteria
 
 - [ ] Fresh box → `sudo pacman -U opencode-skybox-1.0.0-3-any.pkg.tar.zst` →
       unit active; `ls -l /run/opencode-agent/server.json` shows

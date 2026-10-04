@@ -4,6 +4,29 @@ Durable notes for agents (and humans) working in this repo. Design decisions
 that would otherwise be re-litigated live here; keep them short, dated, and
 with the evidence that settled them.
 
+## Versioning & releases
+
+`packaging/PKGBUILD` is the single source of truth: `pkgver-pkgrel` is the
+product version, because the package *is* its own upstream. There is no separate
+`rev. N` label — the old design-revision markers were retired on 2026-10-04
+(they had drifted from `pkgver`/`pkgrel` anyway, and Arch tooling can't see
+them).
+
+The rule is Arch's:
+
+- **A behavior change bumps `pkgver`** — new features, fixes, changed defaults
+  (e.g. dropping `MemoryDenyWriteExecute`). Run
+  `mise run release --pkgver X.Y.Z`, which resets `pkgrel` to 1.
+- **A packaging-only change bumps `pkgrel`** — dependencies, build/install
+  hooks, checksum refresh, docs, or comment-only edits to files that ship in the
+  package. Run `mise run release`. Note that editing `skybox`/`write-sidecar`
+  invalidates `sha256sums`, so such edits still need a package revision — never
+  re-cut an existing `pkgrel` silently.
+
+Cautionary example: every functional commit from the start bumped `pkgrel` and
+left `pkgver` at `1.0.0`, so the behavior version was invisible. The next
+behavior change is the first proper `pkgver` bump.
+
 ## Sandbox design decisions
 
 ### Principle: the boundary is the OS user, not the seccomp/exec hardening
@@ -20,7 +43,8 @@ lose to "annoying to work with."
 
 ### Decision: `MemoryDenyWriteExecute` (W^X) is OFF
 
-Removed `MemoryDenyWriteExecute=true` (added in rev. 5, "verified" 2026-09-24).
+Removed `MemoryDenyWriteExecute=true` (added in the initial idmapped-mount
+design, "verified" 2026-09-24).
 
 Why:
 
@@ -46,8 +70,8 @@ Why:
   - **gdb**: Guile 3's JIT aborts at startup (`allocating JIT code buffer
     failed`); `GUILE_JIT_THRESHOLD=-1` avoids it.
   - **Bun/JSC** is W^X-clean and works either way — which is exactly why the
-    rev. 5 check passed: it exercised the server only, never the tools the
-    agent is asked to run.
+    original server-only check passed: it exercised the server only, never the
+    tools the agent is asked to run.
 
 What stays: `NoNewPrivileges`, `ProtectSystem=strict` + `ReadWritePaths`,
 `PrivateTmp`/`PrivateDevices`, `ProtectKernel*`, `RestrictNamespaces`,
