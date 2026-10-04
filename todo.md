@@ -57,8 +57,9 @@ Contract between client and server:
       `User=opencode-agent`, `Group=agent-workspace` (only for the sidecar's
       group read), `EnvironmentFile=/etc/opencode-agent/password`,
       `ExecStartPre=write-sidecar`, `serve --hostname 127.0.0.1 --port 4096`,
-      hardening block verified on 2026-09-24 (incl. `MemoryDenyWriteExecute`
-      + `SystemCallFilter=@system-service`), `RuntimeDirectory=opencode-agent`
+      hardening block verified on 2026-09-24 (`SystemCallFilter=@system-service`;
+      `MemoryDenyWriteExecute` later dropped — see `AGENTS.md`),
+      `RuntimeDirectory=opencode-agent`
       (`0750`, `RuntimeDirectoryPreserve=yes`), `ReadWritePaths=/var/lib/opencode-agent`
       (agent home state; the tmpfs coding root is implicitly writable).
 - [x] `write-sidecar` (`packaging/write-sidecar`): writes

@@ -10,7 +10,7 @@
 
 pkgname=opencode-skybox
 pkgver=1.0.0
-pkgrel=7
+pkgrel=8
 pkgdesc="OpenCode agent server (systemd service) with the skybox client command"
 arch=('any')
 url='https://github.com/corrodedHash/configs'
@@ -22,11 +22,9 @@ source=(
     'write-sidecar'
     'opencode-agent.service'
 )
-sha256sums=(
-    'd3d202653527b5887ea48d1f3004c34a3fa96cc3d83c668ff559b51b97598566'
-    'd52d7b20ca9df3743eb78eb325f3f1b12c82a232686c989e2e11fb2ec1b7908f'
-    'f0a67413ac7469b0c6255a71da836aa89e227666c2d6003f3e7f05ee69c4b858'
-)
+sha256sums=('d3d202653527b5887ea48d1f3004c34a3fa96cc3d83c668ff559b51b97598566'
+            'd52d7b20ca9df3743eb78eb325f3f1b12c82a232686c989e2e11fb2ec1b7908f'
+            '9861db196a3fd091f101ba575a5a5fd3416a582c60012032888595a9ff543e49')
 
 package() {
     install -Dm755 "$srcdir/skybox" "$pkgdir/usr/bin/skybox"

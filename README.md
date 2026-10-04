@@ -90,7 +90,7 @@ Revisions ≤ 4 used a root-run `bindfs` FUSE mount. rev. 5 moves to
 
 | Piece | Where | What it does |
 |---|---|---|
-| Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, heavily hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `MemoryDenyWriteExecute`, `SystemCallFilter`, …). |
+| Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see `AGENTS.md`. |
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
 | Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, and execs `opencode --server … <agent-side-path>`. |
@@ -240,6 +240,10 @@ issue — see limitations.
   point: "do changes as the user, for this worktree."
 - **`nosuid,nodev`** keep setuid/setgid and device nodes inert on the mount; the
   service additionally sets `RestrictSUIDSGID=true`.
+- **W^X is intentionally off** (`MemoryDenyWriteExecute=false`). It is not the
+  boundary (the OS user + mount is), the agent already runs code from the
+  export, and it hard-breaks Node/WASM (V8 aborts; `--jitless` removes
+  WebAssembly), `hk`, and `gdb`. Rationale and evidence: `AGENTS.md`.
 - **Non-recursive bind:** nested mounts under the exported directory are not
   exposed (same as bindfs), which is good for containment.
 - **Guardrail on top:** the OS user is the boundary; a deny-by-default

@@ -43,11 +43,18 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Bun/JavaScriptCore JIT is W^X-compatible on opencode 2.0.15:
-# MemoryDenyWriteExecute and SystemCallFilter=@system-service were verified
-# working (connect + session create/list/delete) on 2026-09-24 — both included.
-MemoryDenyWriteExecute=true
+# MemoryDenyWriteExecute: deliberately OFF. It is not the containment boundary
+# (the OS user + idmapped mount is), it does not stop the agent from running
+# code it writes into the export, and it hard-breaks real tooling: Node/V8
+# aborts on WASM/JIT (--jitless removes WebAssembly entirely), hk's GNU/BOLT
+# build has no PT_GNU_STACK so pthread_create gets EACCES, and gdb's Guile JIT
+# aborts. Bun/JSC is W^X-clean, which is why the old server-only check passed.
+# Rationale + evidence: AGENTS.md ("Sandbox design decisions").
+MemoryDenyWriteExecute=false
 SystemCallFilter=@system-service
+# gdb also needs ptrace for actual debugging, which @system-service omits. Add
+# it only if in-sandbox debugging is wanted:
+# SystemCallFilter=@system-service ptrace
 SystemCallErrorNumber=EPERM
 
 [Install]
