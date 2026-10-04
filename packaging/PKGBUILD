@@ -3,14 +3,14 @@
 # opencode-skybox — run the OpenCode server for opencode-agent as a systemd
 # service in its private home, expose it through the `skybox` command
 # (/usr/bin/skybox), and export projects on demand via a kernel idmapped bind
-# mount (rev. 5: no bindfs/FUSE, no AUR dependency, no /etc/fuse.conf, no
-# shared workspace on /srv, no persisted mounts).
+# mount (no bindfs/FUSE, no AUR dependency, no /etc/fuse.conf, no shared
+# workspace on /srv, no persisted mounts).
 # Sources are plain files next to this PKGBUILD — they move to their own git
 # repo later.
 
 pkgname=opencode-skybox
 pkgver=1.0.0
-pkgrel=8
+pkgrel=9
 pkgdesc="OpenCode agent server (systemd service) with the skybox client command"
 arch=('any')
 url='https://github.com/corrodedHash/configs'
@@ -22,8 +22,8 @@ source=(
     'write-sidecar'
     'opencode-agent.service'
 )
-sha256sums=('d3d202653527b5887ea48d1f3004c34a3fa96cc3d83c668ff559b51b97598566'
-            'd52d7b20ca9df3743eb78eb325f3f1b12c82a232686c989e2e11fb2ec1b7908f'
+sha256sums=('f79d4a4d2779fcf2f8c4e2c7983b1af96874aaaa9ec1d696a58218eeba51c4dc'
+            'dcca7d2445d827f97338d421e87f9d401fd3c48e712ea1d3f10a90b3882a97b7'
             '9861db196a3fd091f101ba575a5a5fd3416a582c60012032888595a9ff543e49')
 
 package() {

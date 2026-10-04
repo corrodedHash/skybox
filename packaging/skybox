@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# skybox — connect to the shared opencode agent server (rev. 5).
+# skybox — connect to the shared opencode agent server.
 #
 #  1. reads the sidecar the service rewrites on every start:
 #        /run/opencode-agent/server.json  ->  {"url","password","projects_root"}
@@ -13,7 +13,7 @@
 #  3. runs opencode against the AGENT-SIDE path — the server resolves files
 #     relative to the path you give it, so your own ~ path must never be passed.
 #
-# Why an idmapped mount instead of bindfs (rev. 4):
+# Why an idmapped mount instead of bindfs:
 #   `mount -o bind,X-mount.idmap=...` reproduces exactly the one bindfs feature
 #   in use (--map=$USER/opencode-agent), in the kernel. mount(8):
 #       inner ID = the starting ID as stored in the filesystem   (you, e.g. 1000)

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# opencode-skybox.install — pacman install hooks (rev. 5).
+# opencode-skybox.install — pacman install hooks.
 #
 # post_install / post_upgrade: scaffold the agent server (idempotent;
 #   converging the same state on reinstall/upgrade is a no-op).

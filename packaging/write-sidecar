@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# write-sidecar — refresh the skybox sidecar on every service start (rev. 5).
+# write-sidecar — refresh the skybox sidecar on every service start.
 #
 # Executed by opencode-agent.service as User=opencode-agent Group=agent-workspace,
 # so the file lands opencode-agent:agent-workspace 0640 (umask 027) — readable

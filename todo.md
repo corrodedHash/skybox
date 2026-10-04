@@ -93,12 +93,11 @@ Contract between client and server:
       refreshed.
 - [x] `README.md` rewritten as the design doc.
 - [x] `.install` hook comment updated.
-- [ ] Strip the residual `(rev. N)` labels from the packaging tree
+- [x] Stripped the residual `(rev. N)` labels from the packaging tree
       (`PKGBUILD`, `packaging/skybox`, `packaging/write-sidecar`,
       `packaging/opencode-skybox.install`). Comment-only → packaging-only, so it
-      rides the next `pkgrel` bump rather than a silent checksum re-cut; the
-      labels are already gone from the non-shipped docs. See `AGENTS.md`
-      ("Versioning & releases").
+      went out with a `pkgrel` bump (8 → 9), not a silent checksum re-cut. See
+      `AGENTS.md` ("Versioning & releases").
 - [x] `scripts/release` (bash; `mise.toml` exposes it as `mise run release`):
       delegates the checksum refresh to `updpkgsums` (which regenerates the
       block from the files in `source=()` order — makepkg matches sums to
