@@ -2,10 +2,11 @@
 # opencode-skybox.install — pacman install hooks.
 #
 # post_install / post_upgrade: scaffold the agent server (idempotent;
-#   converging the same state on reinstall/upgrade is a no-op).
+#   converging the same state on reinstall/upgrade is a no-op). Upgrades from
+#   the old tmpfs layout migrate the home first (below).
 # pre_remove:          stop + disable the service before pacman removes files.
 # post_remove:         teardown — config, sidecar, service account, group;
-#                      user work (agent home) is kept.
+#                      the package dir (agent home + coding root) is kept.
 
 # --- shared helpers (available in every hook; no top-level side effects) ---
 
@@ -15,6 +16,29 @@ group_exists() {
 
 user_exists() {
     getent passwd opencode-agent >/dev/null 2>&1
+}
+
+agent_home() {
+    getent passwd opencode-agent | cut -d: -f6
+}
+
+# Old layout: the package dir *was* the agent home. Detected by the passwd home
+# still pointing at it while the directory exists.
+old_home_layout() {
+    user_exists || return 1
+    [ "$(agent_home)" = /var/lib/opencode-agent ] && [ -d /var/lib/opencode-agent ]
+}
+
+tmfiles_conf=/usr/lib/tmpfiles.d/opencode-skybox.conf
+
+# Create the package dir, the private home, and the shared coding root, with
+# their canonical owner/mode. Requires the account and group to exist already.
+create_workspace_dirs() {
+    if [ -f "$tmfiles_conf" ]; then
+        systemd-tmpfiles --create "$tmfiles_conf"
+    else
+        echo "  warning: $tmfiles_conf not found — workspace dirs not created" >&2
+    fi
 }
 
 ensure_password() {
@@ -48,12 +72,15 @@ scaffold() {
     if user_exists; then
         echo "  user 'opencode-agent': already exists"
     else
-        useradd -r -m -d /var/lib/opencode-agent -s /usr/bin/nologin opencode-agent
-        echo "  user 'opencode-agent': created (system account, home /var/lib/opencode-agent)"
+        # The package dir must exist for `useradd -m -d .../home`; the tmpfiles
+        # fragment then sets its final owner/mode once the account exists.
+        install -d -m 0750 -o root -g root /var/lib/opencode-agent
+        useradd -r -m -d /var/lib/opencode-agent/home -s /usr/bin/nologin opencode-agent
+        echo "  user 'opencode-agent': created (system account, home /var/lib/opencode-agent/home)"
     fi
     # 2. membership: the agent needs the group so write-sidecar's file carries
     #    it (chgrp-free, via Group= in the unit); humans need it to read the
-    #    sidecar's password. Nothing else uses the group.
+    #    sidecar's password and traverse the package dir to the coding root.
     if ! id -nG opencode-agent | grep -qw agent-workspace; then
         usermod -aG agent-workspace opencode-agent
         echo "  opencode-agent: added to agent-workspace"
@@ -62,15 +89,54 @@ scaffold() {
     ensure_password
 }
 
+# Converge the account, dirs and password; reload systemd for the new unit.
+setup() {
+    scaffold || return 1
+    create_workspace_dirs
+    systemctl daemon-reload
+}
+
+# Upgrade from the old layout: the agent home was the package dir
+# (/var/lib/opencode-agent). Move it to .../home, freeing .../coding for the
+# disk-backed workspace. All moves are same-subvolume renames under /var/lib —
+# instant, not a multi-GB copy. Must run before the service starts.
+migrate_home() {
+    echo "opencode-skybox: migrating agent home to /var/lib/opencode-agent/home"
+    systemctl stop opencode-agent 2>/dev/null || true
+
+    staging=/var/lib/.opencode-agent.migrate
+    if [ -e "$staging" ]; then
+        echo "opencode-skybox: $staging already exists — resolve it and reinstall" >&2
+        return 1
+    fi
+    if ! mv /var/lib/opencode-agent "$staging"; then
+        echo "opencode-skybox: could not move /var/lib/opencode-agent aside" >&2
+        return 1
+    fi
+    if ! install -d -m 0750 -o root -g root /var/lib/opencode-agent; then
+        echo "opencode-skybox: could not recreate /var/lib/opencode-agent" >&2
+        return 1
+    fi
+    if ! mv "$staging" /var/lib/opencode-agent/home; then
+        echo "opencode-skybox: could not move home into /var/lib/opencode-agent/home" >&2
+        return 1
+    fi
+    if ! usermod -d /var/lib/opencode-agent/home opencode-agent; then
+        echo "opencode-skybox: could not update the passwd home for opencode-agent" >&2
+        return 1
+    fi
+    # Empty leftover from the very old /var/lib/opencode-agent/coding design.
+    rmdir /var/lib/opencode-agent/home/coding 2>/dev/null || true
+}
+
 post_install() {
     echo "opencode-skybox: setting up agent server"
-    scaffold || {
+    setup || {
         echo "opencode-skybox: setup failed — fix the error above, then run:" >&2
         echo "  sudo pacman -Sf opencode-skybox" >&2
         exit 1
     }
 
-    systemctl daemon-reload
     systemctl enable --now opencode-agent
     echo "opencode-skybox: opencode-agent.service enabled and started"
     echo "  add yourself with:  sudo usermod -aG agent-workspace <user>"
@@ -78,10 +144,25 @@ post_install() {
 }
 
 post_upgrade() {
-    # Same converging steps as post_install; restart only if it was running so
-    # a freshly installed unit file takes effect.
+    was_active=false
+    systemctl is-active --quiet opencode-agent && was_active=true
+
+    migrated=false
+    if old_home_layout; then
+        migrate_home || {
+            echo "opencode-skybox: home migration failed — fix the error above" >&2
+            exit 1
+        }
+        migrated=true
+    fi
+
+    # Converging steps + start (also brings the service back after a migration).
     post_install
-    if systemctl is-active --quiet opencode-agent; then
+
+    # If it was already running and we did not migrate (which stops it), restart
+    # so the freshly installed unit file takes effect. A migration already
+    # started a fresh process via enable --now.
+    if [ "$was_active" = true ] && [ "$migrated" = false ]; then
         systemctl restart opencode-agent
         echo "opencode-skybox: opencode-agent.service restarted"
     fi
@@ -100,12 +181,13 @@ pre_remove() {
 }
 
 post_remove() {
-    # Service account: gone, but the home (opencode config + credentials) stays.
+    # Service account: gone, but the package dir (agent home + coding root) stays.
     if user_exists; then
         userdel opencode-agent
         echo "opencode-skybox: user 'opencode-agent' removed"
-        echo "  leftover home /var/lib/opencode-agent kept (config + credentials) —"
-        echo "  clean up deliberately with:  sudo rm -rf /var/lib/opencode-agent"
+        echo "  leftover package dir /var/lib/opencode-agent kept (home: config +"
+        echo "  credentials; coding: workspace) — clean up deliberately with:"
+        echo "  sudo rm -rf /var/lib/opencode-agent"
     fi
 
     # Shared group: only if nobody (a human) is left in it.
@@ -119,7 +201,8 @@ post_remove() {
         fi
     fi
 
-    # Config + tmpfs sidecar/mount root. No shared workspace directory exists.
+    # Config + tmpfs runtime state (sidecar / old mount root). The coding root
+    # now lives under the package dir, which is kept above.
     rm -rf /etc/opencode-agent
     rm -f /run/opencode-agent/server.json
     rmdir /run/opencode-agent/coding 2>/dev/null || true

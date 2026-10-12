@@ -82,6 +82,50 @@ If re-enabled, every consumer needs a workaround again (Node `--jitless` kills
 WASM; hk → musl asset; gdb → `GUILE_JIT_THRESHOLD=-1` + `ptrace`), which is the
 friction that motivated turning it off.
 
+### Decision: coding root is disk-backed, not the tmpfs `RuntimeDirectory`
+
+Moved the coding root off `/run` (2026-10-12, `pkgver 1.1.0`). Layout:
+
+```
+/var/lib/opencode-agent/            0750 opencode-agent:agent-workspace  package dir
+├── home/                           0700 opencode-agent                 $HOME
+└── coding/                         0750 …, flushed at every boot        mounts
+/run/opencode-agent/                RuntimeDirectory: server.json only
+```
+
+Why:
+
+- **`/run` is tmpfs with a compiled-in cap.** systemd v262 sets
+  `size=20%,nr_inodes=800k` for `/run`; on the box that was 6.1 GiB shared with
+  everything else, and there is no per-unit size knob (only logind's
+  `RuntimeDirectorySize=` for `/run/user/$UID`). Disk is the fix, not a bigger
+  tmpfs — a size knob would still burn RAM on `target/` dirs (a single Rust
+  worktree held ~700 MB, observed 2026-10-11).
+- **Same reboot lifetime, preserved.** tmpfiles.d `D` empties the directory
+  when `systemd-tmpfiles` runs with `--remove`; the only such invocation is
+  `systemd-tmpfiles-setup.service` at boot (`--create --remove --boot`; the
+  daily `--clean` does not touch `D`). `rm_rf` stops at mount points, so it can
+  never delete through a live export.
+- **Private home kept.** `home/` stays `0700`; only the parent (`0750`) and
+  `coding/` are shared, so the group's job stays "sidecar + coding root". The
+  no-migration alternative (widen the home to `0750`, put `coding/` inside)
+  was rejected: it makes the home itself the shared root.
+- **No unit changes needed.** `ReadWritePaths=/var/lib/opencode-agent` already
+  covered it; `$HOME` follows the passwd entry (`SetLoginEnvironment`), which
+  the `.install` hook updates via `usermod -d`. `RuntimeDirectoryPreserve=yes`
+  is now vestigial but harmless.
+
+Rejected: `/var/lib/opencode-agent-coding` (off-convention, one identifier per
+package), `/var/lib/opencode-skybox` (a second dir for the same service),
+`/var/tmp` + `/tmp` (FHS reboot-survival semantics; `PrivateTmp=true` hides host
+mounts), `/var/cache` (cache is regenerable, worktrees are not), and a bind
+mount of `coding/` at the old `/run` path (extra `.mount` unit for a boundary
+that buys little).
+
+Existing installs migrate in `post_upgrade` (stop → rename home to `home/` →
+`usermod -d`) before the service starts; the moves are same-subvolume renames,
+so they are instant.
+
 ### Open: gdb still needs `ptrace`
 
 With MDWE off, gdb *starts*, but `SystemCallFilter=@system-service` omits

@@ -40,7 +40,7 @@ which (after one `sudo` prompt) runs the equivalent of:
 
 ```sh
 mount -o bind,nosuid,nodev,X-mount.idmap=u:<you>:<agent-uid>:1 g:<you>:<agent-gid>:1 \
-      "$PWD" /run/opencode-agent/coding/<basename>
+      "$PWD" /var/lib/opencode-agent/coding/<basename>
 ```
 
 The idmap is the whole trick. `mount(8)` defines it as:
@@ -91,21 +91,24 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Piece | Where | What it does |
 |---|---|---|
 | Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see `AGENTS.md`. |
-| Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs). Owner `opencode-agent:agent-workspace`, mode `0640`. |
+| Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
 | Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, and execs `opencode --server … <agent-side-path>`. |
-| Coding root | `/run/opencode-agent/coding` | Mount targets live here. It is the service's tmpfs `RuntimeDirectory` (`opencode-agent:agent-workspace 0750`), so both the human and the agent can traverse it, and the mounts share its reboot lifetime. |
+| Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. Disk-backed (a package directory under `/var/lib`, not tmpfs), `opencode-agent:agent-workspace 0750`, flushed at every boot by a `tmpfiles.d` `D` entry — so it has the same reboot lifetime the tmpfs `RuntimeDirectory` had. |
 
 The shared group `agent-workspace` has two jobs: letting **you** read the
-sidecar's password and traverse the tmpfs coding root. There is no shared
-workspace directory, no setgid, no default ACLs, and no `/srv`.
+sidecar's password and traverse the (0750) package directory to reach the coding
+root. There is no shared *home* directory, no setgid, no default ACLs, and no
+`/srv`.
 
-The mount root deliberately lives under the service's `RuntimeDirectory=`, not
-the agent's home: the home is `0700 opencode-agent`, so a path inside it is
-unreachable by the human client, whose `opencode` process must `chdir()` into
-the mount. `/run` also matches the mount lifetime (tmpfs, cleared at reboot),
-and `RuntimeDirectoryPreserve=yes` keeps the directory across service restarts
-so live mounts are not orphaned.
+The coding root deliberately does **not** live under the agent's `0700` home:
+the human client's `opencode` process must `chdir()` into the mount, and the
+package dir is the only shared surface. Earlier it was the service's tmpfs
+`RuntimeDirectory` (`/run/opencode-agent/coding`); that spent RAM/swap on
+worktree checkouts and build dirs and was capped by systemd's compiled-in `/run`
+size (`size=20%`), so it moved to disk. The private home stays `0700` and the
+boot flush is preserved via `D` (the sidecar stays in the tmpfs runtime dir: it
+is regenerated on every start).
 
 The agent-side path is what `skybox` passes to `opencode` — the server resolves
 files relative to that path, so your own `~` path is never handed to the agent.
@@ -207,24 +210,33 @@ message is the release note.
 systemctl status opencode-agent
 ls -l /run/opencode-agent/server.json      # opencode-agent agent-workspace 0640
 id -nG opencode-agent "$USER"              # both list agent-workspace
+ls -ld /var/lib/opencode-agent          # 0750 opencode-agent agent-workspace
+ls -ld /var/lib/opencode-agent/home     # 0700 opencode-agent opencode-agent
+ls -ld /var/lib/opencode-agent/coding   # 0750 opencode-agent agent-workspace
+# $HOME comes from the passwd entry:
+tr '\0' '\n' < "/proc/$(pgrep -f 'opencode serve')/environ" | grep '^HOME='
+#   -> HOME=/var/lib/opencode-agent/home
 ```
 
 In a project, after `skybox`:
 
 ```sh
-findmnt -T /run/opencode-agent/coding/<basename> -o TARGET,SOURCE,FSTYPE,OPTIONS
-mountpoint /run/opencode-agent/coding/<basename>
+findmnt -T /var/lib/opencode-agent/coding/<basename> -o TARGET,SOURCE,FSTYPE,OPTIONS
+mountpoint /var/lib/opencode-agent/coding/<basename>
 
 # idmap direction: agent-side file shows the agent's uid:gid …
 stat -c '%u:%g %n' <your-project>/some-file \
-                   /run/opencode-agent/coding/<basename>/some-file
+                   /var/lib/opencode-agent/coding/<basename>/some-file
 # … and a file created there is stored as YOU. Reproduce the *service*
 # identity (Group=agent-workspace), not the passwd primary group —
 # plain `sudo -u opencode-agent` uses the primary group and hides a broken
 # gid mapping (creation would keep failing with EOVERFLOW for the service):
-sudo -u opencode-agent -g agent-workspace touch /run/opencode-agent/coding/<basename>/probe
+sudo -u opencode-agent -g agent-workspace touch /var/lib/opencode-agent/coding/<basename>/probe
 stat -c '%u:%g %n' <your-project>/probe
 ```
+
+After a reboot, `/var/lib/opencode-agent/coding` is empty again (the tmpfiles
+`D` entry) while `home/` is intact.
 
 If the agent-side path does not appear in the server at all, that is a mount
 *propagation* issue (the unit runs in its own mount namespace), not a mapping
@@ -267,6 +279,9 @@ issue — see limitations.
   btrfs, which supports it.
 - **Mounted subtree is owner-power**, as described above — idmapped mounts do not
   give a *narrower* privilege than bindfs did.
+- **Coding root consumes disk.** Worktrees and build artifacts under
+  `/var/lib/opencode-agent/coding` live on disk (the root subvolume) instead of
+  RAM/swap, but they are not quota-limited and are only cleared at reboot.
 - **Mount namespaces.** The service runs under systemd hardening
   (`ProtectSystem=strict`), i.e. its own mount namespace. Host mounts are
   expected to propagate in (the namespace is a slave of the host); confirm this
@@ -284,6 +299,7 @@ sudo pacman -R opencode-skybox
 ```
 
 Stops and disables the service, removes `/etc/opencode-agent` and the sidecar,
-and removes the service account (the agent's home — config + credentials — is
-kept; clean it deliberately). Any live exports under
-`/run/opencode-agent/coding` are unmounted on reboot.
+and removes the service account. The package dir `/var/lib/opencode-agent` is
+kept (the agent home — config + credentials — and the coding root); clean it
+deliberately with `sudo rm -rf /var/lib/opencode-agent`. Any live exports are
+unmounted on reboot.
