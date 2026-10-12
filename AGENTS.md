@@ -124,7 +124,9 @@ that buys little).
 
 Existing installs migrate in `post_upgrade` (stop → rename home to `home/` →
 `usermod -d`) before the service starts; the moves are same-subvolume renames,
-so they are instant.
+so they are instant. The migration is resumable: re-running it (e.g. `pacman -S`
+to reinstall) resumes from the last completed step — keyed on the staging dir
+and a "package dir holds only `home/`" check — and cannot double-nest `home/`.
 
 ### Open: gdb still needs `ptrace`
 

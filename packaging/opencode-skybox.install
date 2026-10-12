@@ -3,7 +3,7 @@
 #
 # post_install / post_upgrade: scaffold the agent server (idempotent;
 #   converging the same state on reinstall/upgrade is a no-op). Upgrades from
-#   the old tmpfs layout migrate the home first (below).
+#   the previous layout (home = the package dir) migrate the home first (below).
 # pre_remove:          stop + disable the service before pacman removes files.
 # post_remove:         teardown — config, sidecar, service account, group;
 #                      the package dir (agent home + coding root) is kept.
@@ -22,11 +22,26 @@ agent_home() {
     getent passwd opencode-agent | cut -d: -f6
 }
 
-# Old layout: the package dir *was* the agent home. Detected by the passwd home
-# still pointing at it while the directory exists.
-old_home_layout() {
+pkgdir=/var/lib/opencode-agent
+newhome=$pkgdir/home
+staging=/var/lib/.opencode-agent.migrate
+
+# The migration has work to do while the passwd home still points at the old
+# layout (the package dir itself). Once it points at .../home, it is done — so a
+# reinstall/upgrade becomes a no-op, and a forced re-run cannot double-migrate.
+home_needs_migration() {
     user_exists || return 1
-    [ "$(agent_home)" = /var/lib/opencode-agent ] && [ -d /var/lib/opencode-agent ]
+    [ "$(agent_home)" = "$pkgdir" ] || return 1
+    [ -d "$pkgdir" ] || [ -e "$staging" ]
+}
+
+# True once the directory moves have happened: the package dir holds nothing but
+# the migrated home/. Distinguishes a half-finished migration (only the passwd
+# update left) from a genuine old-layout home — which always has the skel
+# dotfiles useradd copies, so it never looks like "only home/".
+home_already_moved() {
+    [ -d "$newhome" ] || return 1
+    [ -z "$(find "$pkgdir" -mindepth 1 -maxdepth 1 ! -name home -print -quit 2>/dev/null)" ]
 }
 
 tmfiles_conf=/usr/lib/tmpfiles.d/opencode-skybox.conf
@@ -74,9 +89,9 @@ scaffold() {
     else
         # The package dir must exist for `useradd -m -d .../home`; the tmpfiles
         # fragment then sets its final owner/mode once the account exists.
-        install -d -m 0750 -o root -g root /var/lib/opencode-agent
-        useradd -r -m -d /var/lib/opencode-agent/home -s /usr/bin/nologin opencode-agent
-        echo "  user 'opencode-agent': created (system account, home /var/lib/opencode-agent/home)"
+        install -d -m 0750 -o root -g root "$pkgdir"
+        useradd -r -m -d "$newhome" -s /usr/bin/nologin opencode-agent
+        echo "  user 'opencode-agent': created (system account, home $newhome)"
     fi
     # 2. membership: the agent needs the group so write-sidecar's file carries
     #    it (chgrp-free, via Group= in the unit); humans need it to read the
@@ -98,35 +113,39 @@ setup() {
 
 # Upgrade from the old layout: the agent home was the package dir
 # (/var/lib/opencode-agent). Move it to .../home, freeing .../coding for the
-# disk-backed workspace. All moves are same-subvolume renames under /var/lib —
-# instant, not a multi-GB copy. Must run before the service starts.
+# disk-backed workspace. Same-subvolume renames under /var/lib: instant. Runs
+# before the service starts, and is resumable: a re-run after a partial failure
+# resumes from wherever it stopped instead of nesting home/ inside itself.
 migrate_home() {
-    echo "opencode-skybox: migrating agent home to /var/lib/opencode-agent/home"
+    echo "opencode-skybox: migrating agent home to $newhome"
     systemctl stop opencode-agent 2>/dev/null || true
 
-    staging=/var/lib/.opencode-agent.migrate
     if [ -e "$staging" ]; then
-        echo "opencode-skybox: $staging already exists — resolve it and reinstall" >&2
-        return 1
+        # Interrupted between the two renames: finish moving home/ into place.
+        echo "  resuming an interrupted migration ($staging present)"
+        if [ -e "$newhome" ]; then
+            echo "opencode-skybox: $staging and $newhome both exist — resolve manually" >&2
+            return 1
+        fi
+        install -d -m 0750 -o root -g root "$pkgdir" || return 1
+        mv "$staging" "$newhome" || return 1
+    elif home_already_moved; then
+        # Directory moves done; only the passwd update is left.
+        :
+    else
+        # Fresh old-layout migration (also the state if a previous run stopped
+        # before the first rename).
+        mv "$pkgdir" "$staging" || return 1
+        install -d -m 0750 -o root -g root "$pkgdir" || return 1
+        mv "$staging" "$newhome" || return 1
     fi
-    if ! mv /var/lib/opencode-agent "$staging"; then
-        echo "opencode-skybox: could not move /var/lib/opencode-agent aside" >&2
-        return 1
-    fi
-    if ! install -d -m 0750 -o root -g root /var/lib/opencode-agent; then
-        echo "opencode-skybox: could not recreate /var/lib/opencode-agent" >&2
-        return 1
-    fi
-    if ! mv "$staging" /var/lib/opencode-agent/home; then
-        echo "opencode-skybox: could not move home into /var/lib/opencode-agent/home" >&2
-        return 1
-    fi
-    if ! usermod -d /var/lib/opencode-agent/home opencode-agent; then
+
+    if ! usermod -d "$newhome" opencode-agent; then
         echo "opencode-skybox: could not update the passwd home for opencode-agent" >&2
         return 1
     fi
     # Empty leftover from the very old /var/lib/opencode-agent/coding design.
-    rmdir /var/lib/opencode-agent/home/coding 2>/dev/null || true
+    rmdir "$newhome/coding" 2>/dev/null || true
 }
 
 post_install() {
@@ -148,7 +167,7 @@ post_upgrade() {
     systemctl is-active --quiet opencode-agent && was_active=true
 
     migrated=false
-    if old_home_layout; then
+    if home_needs_migration; then
         migrate_home || {
             echo "opencode-skybox: home migration failed — fix the error above" >&2
             exit 1
