@@ -14,9 +14,9 @@ Contract between client and server:
 | Item | Value |
 |---|---|
 | Sidecar | `/run/opencode-agent/server.json` → `{"url","password","projects_root"}` |
-| Sidecar owner/mode | `opencode-agent:agent-workspace`, `0640` — **the group's only job** is letting the human account read the password (no other shared surface exists) |
+| Sidecar owner/mode | `opencode-agent:agent-workspace`, `0640` — the group lets the human read the password and traverse the package dir to the coding root |
 | Password source of truth | `/etc/opencode-agent/password` → `OPENCODE_SERVER_PASSWORD=...` (root:root `0600`) |
-| Projects root (agent side) | `/run/opencode-agent/coding` (tmpfs, the service's `RuntimeDirectory`) — mount targets live under here; it is `0750 opencode-agent:agent-workspace` so both the human and the agent can traverse it. It **cannot** live under the agent's `0700` home: the human's `opencode` client must `chdir()` into the mount |
+| Projects root (agent side) | `/var/lib/opencode-agent/coding` (disk-backed package dir, flushed at every boot by a tmpfiles.d `D` entry) — mount targets live under here; it is `0750 opencode-agent:agent-workspace` under a `0750` package dir, so both the human and the agent can traverse it. It **cannot** live under the agent's `0700` home: the human's `opencode` client must `chdir()` into the mount |
 | Mount mechanism | idmapped bind mount: `mount -o bind,nosuid,nodev,X-mount.idmap=u:<me>:<agent-uid>:1 g:<me>:<agent-gid>:1` (`b:` when uid/gid pairs match) — `inner` = on disk, `outer` = as it appears in the mount (mount(8)). `<agent-uid>` = opencode-agent; `<agent-gid>` = the service's **effective** group (`Group=agent-workspace`), read from the sidecar |
 | Server address | `http://127.0.0.1:4096` (localhost only) |
 
@@ -59,9 +59,9 @@ Contract between client and server:
       `ExecStartPre=write-sidecar`, `serve --hostname 127.0.0.1 --port 4096`,
       hardening block verified on 2026-09-24 (`SystemCallFilter=@system-service`;
       `MemoryDenyWriteExecute` later dropped — see `AGENTS.md`),
-      `RuntimeDirectory=opencode-agent`
-      (`0750`, `RuntimeDirectoryPreserve=yes`), `ReadWritePaths=/var/lib/opencode-agent`
-      (agent home state; the tmpfs coding root is implicitly writable).
+      `RuntimeDirectory=opencode-agent` (`0750`; runtime state only — the
+      sidecar), `ReadWritePaths=/var/lib/opencode-agent`
+      (agent home + the disk-backed coding root, both under the package dir).
 - [x] `write-sidecar` (`packaging/write-sidecar`): writes
       `/run/opencode-agent/server.json` (tmpfs, recreated per boot/start → always
       in sync after password rotation), `umask 027` → `0640` under `Group=`.
@@ -70,7 +70,7 @@ Contract between client and server:
       propagate in. Confirm on a fresh install that a host-side mount is visible
       to the server.
 - [ ] Agent-user config (manual, not automated): deny-by-default `permissions`
-      policy in `/var/lib/opencode-agent/.config/opencode/opencode.json`;
+      policy in `/var/lib/opencode-agent/home/.config/opencode/opencode.json`;
       provider credentials via `sudo -u opencode-agent -H opencode auth login`
       (direct exec works despite the `nologin` shell; `-H` sets `$HOME`).
 - [x] Fix agent file creation on the idmapped mount: map the **effective**
@@ -108,9 +108,15 @@ Contract between client and server:
       after makepkg succeeds, so a failure leaves it untouched. Commit/tag stay
       manual. Lives in `scripts/`, not next to the `PKGBUILD`, since it edits
       the packaging rather than shipping with it.
-- [ ] Build `1.0.0-3` and re-test: fresh install, sidecar mode/group,
-      skybox mount/idmap-direction/reuse/unmount, upgrade run, remove run
-      (service stopped, config gone, group policy, agent home kept).
+- [x] Disk-backed coding root (`pkgver 1.1.0`): package dir
+      `/var/lib/opencode-agent` with `home/` (0700) + `coding/` (0750, tmpfiles
+      `D` boot-flushed); `skybox`/`write-sidecar` point at the new path;
+      `.install` migrates old-layout installs (home → `home/`) before start.
+      Reboot + `pacman -U` upgrade tests still pending.
+- [ ] Build `1.1.0-1` and re-test: fresh install, sidecar mode/group,
+      skybox mount/idmap-direction/reuse/unmount, upgrade run (incl. the
+      old-layout migration), remove run, reboot flush
+      (coding/ empty, home/ intact).
 - [ ] `.install` teardown per policy (see open decisions).
 - [x] Earlier-design leftovers removed: `packaging/setup-agent-workspace.py`, top-level
       `setup_agent_workspace.py`, stale `opencode-skybox-1.0.0-{1,2}-any.pkg.tar.zst`.
@@ -119,12 +125,13 @@ Contract between client and server:
 
 ## Acceptance criteria
 
-- [ ] Fresh box → `sudo pacman -U opencode-skybox-1.0.0-3-any.pkg.tar.zst` →
+- [ ] Fresh box → `sudo pacman -U opencode-skybox-1.1.0-1-any.pkg.tar.zst` →
       unit active; `ls -l /run/opencode-agent/server.json` shows
       `opencode-agent agent-workspace` `0640`; `id -nG opencode-agent lukas`
-      both list `agent-workspace`.
+      both list `agent-workspace`; `ls -ld /var/lib/opencode-agent{,/home,/coding}`
+      shows `0750 opencode-agent:agent-workspace`, `0700 …`, `0750 …`.
 - [ ] In `~/documents/coding/rust`: `skybox` → one sudo prompt → mounted at
-      `/run/opencode-agent/coding/rust`; **idmap direction verified**:
+      `/var/lib/opencode-agent/coding/rust`; **idmap direction verified**:
       agent-side file shows the agent's uid:gid, and a file created there is
       stored as `1000:1000` (the human); second `skybox` prints
       "already mounted"; sessions scoped to the agent-side path; a second

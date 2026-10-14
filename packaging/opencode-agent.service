@@ -5,18 +5,21 @@ After=network.target
 [Service]
 Type=simple
 User=opencode-agent
-# Group= exists solely so the sidecar lands opencode-agent:agent-workspace 0640
-# — the group's only job is letting the human account read the server password
-# from /run/opencode-agent/server.json.
+# Group= exists so (a) the sidecar lands opencode-agent:agent-workspace 0640 —
+# letting the human account read the server password from
+# /run/opencode-agent/server.json — and (b) the human can traverse the package
+# directory (0750) to reach the disk-backed coding root. It is the only shared
+# surface.
 Group=agent-workspace
 # /run is read-only under ProtectSystem=strict, and systemd needs every
 # ReadWritePaths= target to exist when it sets up the mount namespace.
 # Let systemd create/manage /run/opencode-agent (owned opencode-agent:agent-workspace)
 # instead of relying on write-sidecar's mkdir, which runs too late and sandboxed.
-# The skybox mount root lives at /run/opencode-agent/coding: same 0750
-# traversal for the human (group) and the agent, and the same tmpfs lifetime
-# as the mounts (cleared at reboot). RuntimeDirectoryPreserve=yes keeps the
-# directory — and any live mountpoints in it — across service restarts.
+# This holds runtime state only (the sidecar, regenerated on every start): the
+# skybox mount root is disk-backed at /var/lib/opencode-agent/coding
+# (tmpfiles.d `D`, flushed at boot), which ReadWritePaths= already covers.
+# RuntimeDirectoryPreserve=yes is no longer load-bearing (it existed so live
+# mounts under the runtime dir were not orphaned) but is harmless.
 RuntimeDirectory=opencode-agent
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
@@ -31,6 +34,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
+# The agent home and the disk-backed coding root both live under the package
+# directory; this also lets write-sidecar create the coding root if needed.
 ReadWritePaths=/var/lib/opencode-agent
 ProtectKernelTunables=true
 ProtectKernelModules=true

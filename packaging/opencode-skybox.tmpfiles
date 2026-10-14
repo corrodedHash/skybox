@@ -1,0 +1,19 @@
+# opencode-skybox tmpfiles fragment -> /usr/lib/tmpfiles.d/opencode-skybox.conf
+#
+# The service's coding root used to be its tmpfs RuntimeDirectory
+# (/run/opencode-agent/coding), which lived in RAM/swap and was capped by
+# systemd's compiled-in /run size. It is now disk-backed under the package
+# directory (/var/lib/opencode-agent), keeping the same reboot lifetime: `D`
+# empties the directory when systemd-tmpfiles runs with --remove, which happens
+# at boot only (systemd-tmpfiles-setup.service: --create --remove --boot).
+# systemd's rm_rf stops at mount points, so it can never delete through a live
+# export.
+
+# Package directory: 0750 so the human (group agent-workspace) can traverse it
+# to reach the coding root, and the agent can own its home and workspace.
+d /var/lib/opencode-agent         0750 opencode-agent agent-workspace
+# Private agent home: 0700, so the only shared surface below the package dir is
+# coding/. $HOME comes from the passwd entry (SetLoginEnvironment).
+d /var/lib/opencode-agent/home    0700 opencode-agent opencode-agent
+# Shared coding root: 0750 opencode-agent:agent-workspace, flushed at every boot.
+D /var/lib/opencode-agent/coding  0750 opencode-agent agent-workspace
