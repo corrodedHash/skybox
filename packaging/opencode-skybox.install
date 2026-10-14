@@ -81,7 +81,10 @@ scaffold() {
     if group_exists; then
         echo "  group 'agent-workspace': already exists"
     else
-        groupadd agent-workspace
+        # -r keeps the shared group in the system GID range (SYS_GID_MIN..MAX,
+        # <1000 here), consistent with the system account created below and out
+        # of the pool a future human account could be assigned.
+        groupadd -r agent-workspace
         echo "  group 'agent-workspace': created"
     fi
     if user_exists; then

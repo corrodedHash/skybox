@@ -10,7 +10,7 @@
 
 pkgname=opencode-skybox
 pkgver=1.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="OpenCode agent server (systemd service) with the skybox client command"
 arch=('any')
 url='https://github.com/corrodedHash/configs'
