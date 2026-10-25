@@ -4,7 +4,9 @@
 note changed because of it.
 **Captured:** 2026-10-23, against `pkgver 1.1.0` (`pkgrel 2`).
 **Related:** `README.md` ("Security model", "Known limitations"), `AGENTS.md`
-("Sandbox design decisions"), `todo.md` ("Open decisions").
+("Sandbox design decisions"), `todo.md` ("Open decisions"),
+[vm-boundary.md](vm-boundary.md) (a KVM guest is the stronger option for the
+Docker/opaque-code case this note refuses to weaken the uid for).
 
 ---
 
@@ -312,6 +314,11 @@ principle, B contradicts it). ~`pkgver 2.0.0`.
 ---
 
 ## 10. Recommendation as captured
+
+> **Sequencing:** if the motivation is Docker or running code you do not trust,
+> read [vm-boundary.md](vm-boundary.md) first. A KVM guest dominates B and C for
+> that case, and it needs neither `--uidmap` nor `:idmap`; A1 then only remains
+> interesting for the live-worktree path this note's B/C would replace.
 
 1. Prototype **A1** first — it may dissolve the whole question.
 2. If it does not, prototype **C** (keep the uid boundary, gain the image), with
