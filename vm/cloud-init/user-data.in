@@ -1,0 +1,33 @@
+#cloud-config
+# Rendered by vm/bin/vm-boot from this .in file — @ID@ and @PUBKEY@ are
+# substituted per run. Do not make this file depend on network access: M1 runs
+# with egress closed (vm/nft/agent-vm.nft).
+hostname: opencode-vm-@ID@
+fqdn: opencode-vm-@ID@
+prefer_fqdn_over_hostname: false
+
+users:
+  - name: agent
+    gecos: agent
+    shell: /bin/bash
+    lock_passwd: true
+    # Root inside the guest is explicitly fine (docs/ideas/vm-boundary.md).
+    # The guest is disposable and holds nothing the host trusts.
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys:
+      - @PUBKEY@
+
+ssh_pwauth: false
+disable_root: true
+package_update: false
+package_upgrade: false
+
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
+
+runcmd:
+  - [sh, -c, "install -d -m 0755 /srv"]
+
+final_message: "opencode-vm @ID@: cloud-init done after $UPTIME seconds"

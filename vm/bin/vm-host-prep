@@ -1,0 +1,44 @@
+#!/usr/bin/env sh
+# vm-host-prep — M0: create the system users and directories the guest needs,
+# and install the default-deny egress table.
+#
+#   ./vm/bin/vm-host-prep [--dry-run]
+#
+# Packages are not installed here on purpose (pacman as a side effect of a
+# script is worse than a one-line instruction); see vm/README.md, M0.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../lib/common.sh"
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage_header "$0"; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+
+have getent || die "getent not found"
+nologin=$(command -v nologin || true)
+[ -n "$nologin" ] || die "nologin not found"
+
+say "directories under $VM_ROOT (root-owned, human-readable)"
+run $SUDO install -d -m 0755 -o root -g root "$VM_ROOT" "$VM_IMG_DIR" "$VM_RUN_DIR"
+
+# qemu-agent owns the guest process; llm-proxy and relay own the shim and the
+# relay sshd (M5/M3). Creating them now keeps this idempotent step in one place.
+for user in "$VM_USER" llm-proxy relay; do
+    if getent passwd "$user" >/dev/null 2>&1; then
+        say "user $user exists"
+    else
+        say "creating system user $user"
+        run $SUDO useradd --system --no-create-home --shell "$nologin" \
+            --comment "opencode-vm $user" "$user"
+    fi
+done
+
+say "installing the egress table (affects only uid $VM_USER)"
+run $SUDO nft -f "$here/../nft/agent-vm.nft"
+
+say "done. next: ./vm/build/base-image.sh"

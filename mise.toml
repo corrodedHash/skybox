@@ -13,3 +13,19 @@
 [tasks.release]
 description = "Bump pkgver/pkgrel and regenerate sha256sums in packaging/PKGBUILD"
 run = "./scripts/release"
+
+[tasks."vm:host-prep"]
+description = "M0: create the vm system users/dirs and load the egress table"
+run = "./vm/bin/vm-host-prep"
+
+[tasks."vm:base"]
+description = "M1: fetch and verify the pinned Debian cloud image"
+run = "./vm/build/base-image.sh"
+
+[tasks."vm:boot"]
+description = "M1: boot a disposable guest and wait for ssh"
+run = "./vm/bin/vm-boot"
+
+[tasks."vm:stop"]
+description = "Stop and destroy a run (default: the last one)"
+run = "./vm/bin/vm-stop"
