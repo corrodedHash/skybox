@@ -3,8 +3,8 @@
 **Status:** idea, undecided. Nothing here is implemented; no file outside this
 note changed because of it.
 **Captured:** 2026-10-23, against `pkgver 1.1.0` (`pkgrel 2`).
-**Related:** `README.md` ("Security model", "Known limitations"), `AGENTS.md`
-("Sandbox design decisions"), `todo.md` ("Open decisions").
+**Related:** `README.md` ("Security model", "Known limitations"), `docs/decisions.md`
+(D1 — the boundary, D3 — the coding root), `commitments.md`.
 
 ---
 
@@ -67,7 +67,7 @@ Not "a sandbox" in general — this specific machine, with its costs:
 | Export semantics | `mount -o bind,nosuid,nodev,X-mount.idmap=…` (`skybox:166-175`) | idmap direction is subtle: gid must be the *effective* `Group=` (`skybox:155-167`) |
 | Export bookkeeping | `mounted_from`/`agent_target` device:inode compare, basename collision → `-<sha256[:8]>` (`skybox:57-84`) | ~30 lines |
 | Teardown | `--unmount` + `/proc/*/{cwd,root,fd}` busy-holder scan + lazy-umount stale-idmap warning (`skybox:86-148`) | ~60 lines, the most arcane in the tree |
-| Mount root | `/var/lib/opencode-agent/coding`, `0750`, tmpfiles `D` boot flush (`opencode-skybox.tmpfiles:14-19`) | whole `AGENTS.md` "coding root is disk-backed" decision |
+| Mount root | `/var/lib/opencode-agent/coding`, `0750`, tmpfiles `D` boot flush (`opencode-skybox.tmpfiles:14-19`) | whole D3 |
 | Shared surface | group `agent-workspace` (sidecar readability + traversal) (`.install:81-105`) | a group with two jobs |
 | Client/server handshake | `write-sidecar` → `/run/opencode-agent/server.json` (`write-sidecar:22-27`) | sidecar contract + rotation procedure |
 | Toolchain | whatever the host has, or whatever the agent installs into the export | host pollution, non-reproducible |
@@ -108,9 +108,9 @@ container makes unnecessary.
    failure fails *safe* (`opencode-agent` cannot touch `~/.ssh` regardless of
    what you mount). With `keep-id`: the namespace **only**, and a failure fails
    *open* — `-v $HOME`, a forwarded ssh-agent socket, `--privileged`, and
-   containment is gone with nothing underneath saying no. `AGENTS.md`'s stated
-   threat model is a "confused or malicious" agent; the uid is the half that
-   survives a bad command line.
+   containment is gone with nothing underneath saying no. The stated threat model
+   (D1) is a "confused or malicious" agent; the uid is the half that survives a
+   bad command line.
 2. **"One server, many mounts" breaks.** Podman cannot add a volume to a running
    container (`podman container update` adjusts resources, not mounts). Today N
    terminals share one server and each `skybox` adds a mount. The container
@@ -135,7 +135,7 @@ container makes unnecessary.
 6. **Hardening finds a new home.** `SystemCallFilter=@system-service`
    (`opencode-agent.service:59`) does not transfer: containers have their own
    seccomp profile. `gdb` needs `--cap-add=SYS_PTRACE` *and* a relaxed seccomp
-   profile; the `hk`/V8/JIT lessons recorded in `AGENTS.md` are about
+   profile; the `hk`/V8/JIT lessons recorded in D2 are about
    `MemoryDenyWriteExecute`, which containers do not set, so that part is moot —
    but the *reasoning* would have to be redone for the new profile, and
    "unconfined seccomp" is a common, silent regression.
@@ -204,7 +204,8 @@ export with `--mount type=bind,src=…,dst=/workspace,idmap` so your files appea
 owned by that uid inside (and files it creates reverse-map to you). Requires
 kernel ≥ 5.12 and podman ≥ 4.3 (verify with `podman --version` on the target
 box), and `podman unshare`-level debugging when the mapping is wrong — the same
-class of failure that cost a day under `EOVERFLOW` in `todo.md`.
+class of failure that cost a day under `EOVERFLOW` (`README.md` "How the export
+works").
 
 **Verdict:** the only variant that is honestly "not the current user, but a
 container". Most faithful, most fiddly. Worth a prototype *before* committing,
@@ -227,7 +228,7 @@ A remains the status quo.
 | Code deleted | 0 | `coding/`, tmpfiles, sidecar, group, ~90 lines of `skybox` | same |
 | Code added | ~5 lines / ~200 lines helper | Containerfile, quadlet, image build/update | + mapping logic |
 | Debuggability | kernel mount, well documented | podman standard | podman + idmap + uidmap |
-| Matches `AGENTS.md` "boundary is the OS user" | yes | **no** (needs a rewrite) | yes, in spirit |
+| Matches D1 (boundary is the OS user) | yes | **no** (needs a rewrite) | yes, in spirit |
 
 ---
 
@@ -260,7 +261,7 @@ A remains the status quo.
       *Default: linger, so behaviour matches today ("server is just there").*
 - [ ] **gdb / ptrace.** Add `--cap-add=SYS_PTRACE` + relaxed seccomp, or leave
       debugging to the host. *Default: leave it; nobody has needed in-container
-      gdb yet (`AGENTS.md` "Open: gdb still needs `ptrace`").*
+      gdb yet (one-line entry in `docs/ideas/README.md`).*
 - [ ] **Migration.** Does any of this need to be a migration path from
       `/var/lib/opencode-agent`, or is "uninstall the package, start over" fine
       for a single-user box? *Default: no migration; document it.*
@@ -284,8 +285,8 @@ and each answers a question that would otherwise be answered by guessing.
    multiply by the number of projects you realistically have open.
 5. **Does the container need `RestrictNamespaces`-level privileges we refuse to
    grant?** Check the quadlet starts with `--cap-drop=all` and the default
-   seccomp profile, and that Node/WASM/hk still work inside (the `AGENTS.md`
-   surprises were all tooling, not the server).
+   seccomp profile, and that Node/WASM/hk still work inside (the D2 surprises
+   were all tooling, not the server).
 6. **Is the host TUI compatible with an older/newer image server?** Pin the
    image's `opencode` to the host's version and see whether skew matters.
 
@@ -305,9 +306,9 @@ it, `skybox` rewritten to talk to the socket. ~`pkgver 1.2.0`.
 deleted or reduced to a template; `.install` loses the account/group/password
 scaffolding and gains image build; `Containerfile` + quadlet added; `PKGBUILD`
 `depends=('opencode' 'curl' 'jq' 'podman')`; `README.md` largely rewritten;
-`AGENTS.md` loses "Decision: coding root is disk-backed…" and needs its
-"Principle: the boundary is the OS user" paragraph re-scoped (C keeps that
-principle, B contradicts it). ~`pkgver 2.0.0`.
+`docs/decisions.md` gains an entry superseding D1 (and D3, which retires with
+the coding root; C keeps that principle, B contradicts it); the `AGENTS.md`
+invariants are rewritten. ~`pkgver 2.0.0`.
 
 ---
 
@@ -318,7 +319,7 @@ principle, B contradicts it). ~`pkgver 2.0.0`.
    **B** as the fallback if `--uidmap` + `:idmap` misbehaves.
 3. Only go **B** if you decide the uid boundary is aspirational. That is a
    deliberate downgrade of the first sentence of `README.md`, and should be
-   recorded in `AGENTS.md` as such, not discovered later.
+   recorded as a new `Dn` superseding D1, not discovered later.
 
 **Kill criteria:** if experiments 1–3 show the idmap/`--uidmap` path works and
 the server's RSS is modest, C is strictly better than the status quo except for
