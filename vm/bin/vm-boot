@@ -1,0 +1,203 @@
+#!/usr/bin/env sh
+# vm-boot — M1 spike: boot the pinned cloud image as qemu-agent, wait for ssh,
+# and print how to get in. Nothing is shared with the host but the console log.
+#
+#   ./vm/bin/vm-boot [--id ID] [--port PORT] [--mem SIZE] [--dry-run]
+#
+# Run this as your normal user, not with sudo: it promotes only the steps that
+# need root, and keeps the per-run ssh key in your state dir ($VM_STATE).
+#
+# Preconditions (vm/README.md, M0/M1): /dev/kvm, qemu-desktop,
+# cloud-image-utils, the qemu-agent user, $VM_ROOT, and the base image.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../lib/common.sh"
+
+usage() {
+    cat <<EOF
+usage: ./vm/bin/vm-boot [options]
+
+  --id ID        run id, [A-Za-z0-9-] (default: <date>-<random>)
+  --port PORT    host ssh forward (default: $VM_SSH_PORT)
+  --mem SIZE     guest memory (default: $VM_MEM)
+  --dry-run      print the commands instead of running them
+  -h, --help
+
+After boot:
+  ./vm/bin/vm-stop [ID] [--keep]
+
+See vm/README.md and docs/ideas/vm-boundary.md.
+EOF
+}
+
+id=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --id) [ $# -ge 2 ] || die "--id needs a value"; id=$2; shift 2 ;;
+        --id=*) id=${1#--id=}; shift ;;
+        --port) [ $# -ge 2 ] || die "--port needs a value"; VM_SSH_PORT=$2; shift 2 ;;
+        --port=*) VM_SSH_PORT=${1#--port=}; shift ;;
+        --mem) [ $# -ge 2 ] || die "--mem needs a value"; VM_MEM=$2; shift 2 ;;
+        --mem=*) VM_MEM=${1#--mem=}; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; die "unknown argument: $1" ;;
+    esac
+done
+
+if [ -z "$id" ]; then
+    id="$(date +%Y%m%d-%H%M%S)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+fi
+valid_id "$id" || die "bad --id '$id': use [A-Za-z0-9-], at most 48 chars"
+
+run_dir=$VM_RUN_DIR/$id
+unit=opencode-vm-$id
+key_dir=$VM_STATE/keys/$id
+key=$key_dir/id_ed25519
+
+say "run:  $id"
+say "dir:  $run_dir"
+say "unit: $unit"
+
+# --- preflight -------------------------------------------------------------
+# Everything here is read-only, so --dry-run reports the same problems a real
+# run would hit without creating anything.
+[ -e /dev/kvm ] || fail "/dev/kvm is missing — M1 needs KVM (there is no fallback)"
+# qemu-agent, not you, opens /dev/kvm: the unit sets SupplementaryGroups=kvm.
+have qemu-system-x86_64 || fail "qemu-system-x86_64 not found (pacman -S qemu-desktop)"
+have qemu-img || fail "qemu-img not found"
+have cloud-localds || fail "cloud-localds not found (pacman -S cloud-image-utils)"
+have ssh || fail "ssh not found"
+have od || fail "od not found"
+have getent || fail "getent not found"
+getent passwd "$VM_USER" >/dev/null 2>&1 \
+    || fail "system user '$VM_USER' does not exist (./vm/bin/vm-host-prep)"
+getent group kvm >/dev/null 2>&1 || fail "group 'kvm' does not exist"
+[ -d "$VM_IMG_DIR" ] || fail "$VM_IMG_DIR is missing (./vm/bin/vm-host-prep)"
+[ -f "$VM_BASE" ] || fail "$VM_BASE is missing (./vm/build/base-image.sh)"
+if [ -e "$run_dir" ]; then
+    fail "$run_dir already exists — pick another --id"
+fi
+
+if have ss && ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$VM_SSH_PORT$"; then
+    fail "port $VM_SSH_PORT is already in use on 127.0.0.1 — use --port"
+fi
+if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    fail "unit $unit is already running — ./vm/bin/vm-stop $id first"
+fi
+
+# --- per-run ssh key (the human keeps the private half) --------------------
+if [ "$DRY_RUN" = 1 ]; then
+    pub='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDryRunDryRunDryRunDryRunDryRunDryRun0 dry-run@vm'
+else
+    umask 077
+    mkdir -p "$key_dir"
+    rm -f "$key" "$key.pub"
+    ssh-keygen -q -t ed25519 -N '' -C "opencode-vm-$id" -f "$key"
+    pub=$(cat "$key.pub")
+    umask 022
+fi
+
+# --- cloud-init seed -------------------------------------------------------
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/opencode-vm.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+sed -e "s|@ID@|$id|g" -e "s|@PUBKEY@|$pub|g" \
+    "$here/../cloud-init/user-data.in" >"$tmp/user-data"
+sed -e "s|@ID@|$id|g" \
+    "$here/../cloud-init/meta-data.in" >"$tmp/meta-data"
+
+if [ "$DRY_RUN" = 0 ]; then
+    cloud-localds "$tmp/seed.iso" "$tmp/user-data" "$tmp/meta-data"
+fi
+
+# --- run directory and overlay --------------------------------------------
+run $SUDO install -d -m 0755 -o root -g root "$VM_ROOT" "$VM_IMG_DIR" "$VM_RUN_DIR"
+run $SUDO install -d -m 0755 -o "$VM_USER" -g "$VM_USER" "$run_dir"
+run $SUDO install -m 0644 "$tmp/seed.iso" "$tmp/user-data" "$run_dir/"
+
+cat >"$tmp/meta.env" <<EOF
+id=$id
+unit=$unit
+ssh_port=$VM_SSH_PORT
+mem=$VM_MEM
+base_sha512=$VM_BASE_SHA512
+created=$(date -Is)
+EOF
+run $SUDO install -m 0644 "$tmp/meta.env" "$run_dir/meta.env"
+
+# The overlay is owned by qemu-agent: QEMU writes it, the human never does.
+run $SUDO -u "$VM_USER" qemu-img create -q -f qcow2 -F qcow2 \
+    -b "$VM_BASE" "$run_dir/run.qcow2" "$VM_DISK"
+
+# --- start ---------------------------------------------------------------
+# A transient *system* service, not `systemd-run --user`: the uid is what makes
+# the nft skuid rules meaningful, and it is what keeps the memory cap honest.
+# MemoryHigh > guest size on purpose: guest pages cannot be reclaimed.
+start=$(date +%s)
+run $SUDO systemd-run --system --unit="$unit" --collect \
+    --uid="$VM_USER" --gid="$VM_USER" \
+    -p SupplementaryGroups=kvm \
+    -p "MemoryHigh=$VM_MEM_HIGH" -p "MemoryMax=$VM_MEM_MAX" \
+    -p TasksMax=2048 -p Nice=5 -p OOMPolicy=stop \
+    -- qemu-system-x86_64 \
+    -name "opencode-vm-$id" \
+    -machine q35,accel=kvm,memory-backend=mem \
+    -cpu host -smp "$VM_VCPUS" \
+    -m "$VM_MEM" \
+    -object "memory-backend-memfd,id=mem,size=$VM_MEM,share=on" \
+    -device virtio-balloon-pci,free-page-reporting=on \
+    -device virtio-rng-pci \
+    -drive "file=$run_dir/run.qcow2,if=virtio,format=qcow2" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$VM_SSH_PORT-:22" \
+    -device virtio-net-pci,netdev=n0 \
+    -display none \
+    -serial "file:$run_dir/serial.log" \
+    -qmp "unix:$run_dir/qmp.sock,server=on,wait=off" \
+    -no-reboot
+
+if [ "$DRY_RUN" = 0 ]; then
+    mkdir -p "$VM_STATE"
+    printf '%s\n' "$id" >"$VM_STATE/last-id"
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+    say "would wait up to ${VM_BOOT_TIMEOUT}s for ssh on 127.0.0.1:$VM_SSH_PORT"
+    say "ssh:  ssh -i $key -p $VM_SSH_PORT agent@127.0.0.1"
+    exit 0
+fi
+
+# QEMU can refuse to start (KVM denial, bad memory backend); don't wait 3 min.
+sleep 3
+if systemctl is-failed --quiet "$unit"; then
+    $SUDO journalctl -u "$unit" -n 30 --no-pager >&2 || true
+    die "unit $unit failed to start — clean up with ./vm/bin/vm-stop $id --keep"
+fi
+
+# --- wait for ssh --------------------------------------------------------
+say "waiting for ssh (up to ${VM_BOOT_TIMEOUT}s)"
+deadline=$((start + VM_BOOT_TIMEOUT))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    if vm_ssh "$key" "$VM_SSH_PORT" true 2>/dev/null; then
+        elapsed=$(( $(date +%s) - start ))
+        say "ready in ${elapsed}s"
+        say "serial: $run_dir/serial.log"
+        say "ssh:    ssh -i $key -p $VM_SSH_PORT agent@127.0.0.1"
+        say "stop:   $here/vm-stop $id"
+        say ""
+        say "E1 measurements (docs/ideas/vm-boundary.md §9):"
+        say "  ssh -i $key -p $VM_SSH_PORT agent@127.0.0.1 'cloud-init status; free -m'"
+        say "  systemctl show -p MemoryCurrent $unit"
+        exit 0
+    fi
+    sleep 2
+done
+
+warn "ssh did not answer within ${VM_BOOT_TIMEOUT}s"
+$SUDO journalctl -u "$unit" -n 30 --no-pager >&2 || true
+if [ -r "$run_dir/serial.log" ]; then
+    echo '--- serial.log (tail) ---' >&2
+    tail -n 30 "$run_dir/serial.log" >&2
+fi
+die "boot failed; inspect $run_dir, then ./vm/bin/vm-stop $id --keep"

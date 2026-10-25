@@ -1,0 +1,27 @@
+#!/usr/sbin/nft -f
+# Default-deny egress for the guest's host-side process.
+#
+# Only uid qemu-agent is affected; the human's traffic is untouched. The guest
+# can reach the host only on the two ports that will hold trusted services
+# (relay sshd, LLM key shim) — and in M1 nothing listens there yet, which is
+# fine: M1 needs no guest network at all.
+#
+# Deliberate choices (docs/ideas/vm-boundary.md §5.5):
+#   - `reject`, not `drop`: a closed port must fail in milliseconds, or every
+#     negative test turns into a timeout and DNS looks like a hang.
+#   - SSH into the guest still works: hostfwd is inbound to QEMU, not egress.
+#   - The shim (uid llm-proxy) is trusted code with ordinary egress; it is not
+#     restricted here, because pinning provider IPs behind a CDN does not work.
+#
+# Reload idempotently with:  sudo nft -f vm/nft/agent-vm.nft
+table inet agent-vm
+flush table inet agent-vm
+
+table inet agent-vm {
+    chain output {
+        type filter hook output priority filter; policy accept;
+
+        meta skuid qemu-agent ip daddr 127.0.0.1 tcp dport { 8080, 2200 } accept
+        meta skuid qemu-agent reject
+    }
+}
