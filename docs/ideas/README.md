@@ -15,5 +15,6 @@ earned a file yet; give it one once it outgrows the cell.
 | Doc | Question | Next |
 |---|---|---|
 | [containers-vs-os-user.md](containers-vs-os-user.md) | Run the agent in a container image instead of under a dedicated OS user? | decide — prototype A1 (drop the sudo prompt, keep the uid boundary) first; it may dissolve the question |
+| [vm-boundary.md](vm-boundary.md) | Run the agent in a disposable KVM guest — and does it replace `skybox` or sit beside it? | Open — coexist is leading; prototype M0–M1 (boot time, idle RAM) first |
 | [github-pr-access.md](github-pr-access.md) | Let the agent see the PR it is working on via `gh`, and nothing more? | decide — fine-grained PAT (personal repos) vs GitHub App broker (org-owned) |
 | — | Do we want in-sandbox `gdb`? It needs `ptrace` added to `SystemCallFilter=@system-service`; today debugging fails with EPERM. | decide — only if someone actually asks for in-sandbox debugging |
