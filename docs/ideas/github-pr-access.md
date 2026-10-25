@@ -15,7 +15,7 @@ config, password file it can read — is fully usable by it (`curl -H
 
 - A `gh` wrapper script, `gh` alias, or deny-by-default policy is a **guardrail**,
   not a boundary (same reasoning as the OpenCode `permissions` policy in
-  `AGENTS.md`).
+  `README.md` "Security model").
 - Real limits come from GitHub-side scope (repo + permission), token lifetime,
   or a broker/proxy that holds the token and never hands it to the agent.
 

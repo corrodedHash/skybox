@@ -90,7 +90,7 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 
 | Piece | Where | What it does |
 |---|---|---|
-| Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see `AGENTS.md`. |
+| Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see D2. |
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
 | Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, and execs `opencode --server … <agent-side-path>`. |
@@ -160,7 +160,7 @@ keeps failing creation with `EOVERFLOW`).
 ## Install
 
 ```sh
-sudo pacman -U opencode-skybox-1.0.0-3-any.pkg.tar.zst
+sudo pacman -U opencode-skybox-1.1.0-2-any.pkg.tar.zst
 sudo usermod -aG agent-workspace "$USER"   # then re-login (or: newgrp agent-workspace)
 skybox                                     # from any project directory
 ```
@@ -169,7 +169,7 @@ The package creates the `agent-workspace` group and the `opencode-agent` system
 account (a package owns its service account — cf. `postgres`, `mysql`), generates
 `/etc/opencode-agent/password`, and enables/starts the service. The agent user
 must be configured once with a deny-by-default `permissions` policy and provider
-credentials (see `todo.md`).
+credentials (see `commitments.md`).
 
 Everything in `packaging/` installs under `/usr`; sources are plain files next
 to the `PKGBUILD` and will move to their own git repo later. Maintenance
@@ -189,7 +189,8 @@ mise run release                   # refresh the sums, pkgrel + 1
 mise run release --pkgver 1.1.0    # a real version change (resets pkgrel to 1)
 ```
 
-The full rule and rationale live in `AGENTS.md` ("Versioning & releases").
+The rule lives in `AGENTS.md` ("Versioning & releases"); why the `PKGBUILD` is
+the version and not a `rev. N`: D4.
 
 The task body is `scripts/release`, a small bash script that leans on
 `updpkgsums`: that regenerates the checksum block from the files in `source=()`
@@ -244,6 +245,25 @@ issue — see limitations.
 
 ---
 
+## Rotating the password
+
+The password is generated once by the `.install` hook, lives in
+`/etc/opencode-agent/password` (root:root `0600`, read by systemd as root), and
+is never read by the agent. Rotation is manual:
+
+```sh
+sudo systemctl stop opencode-agent
+sudo sh -c 'umask 077; printf "OPENCODE_SERVER_PASSWORD=%s\n" "$(head -c 32 /dev/urandom | base64)" > /etc/opencode-agent/password'
+sudo systemctl start opencode-agent
+```
+
+`write-sidecar` rewrites `/run/opencode-agent/server.json` on every start, so a
+new `skybox` picks the password up immediately. Already-running clients keep the
+old one in their environment and fail to authenticate until restarted; web
+sessions are signed out.
+
+---
+
 ## Security model
 
 - **Containment:** the agent runs as `opencode-agent`; it gets none of your
@@ -259,7 +279,8 @@ issue — see limitations.
 - **W^X is intentionally off** (`MemoryDenyWriteExecute=false`). It is not the
   boundary (the OS user + mount is), the agent already runs code from the
   export, and it hard-breaks Node/WASM (V8 aborts; `--jitless` removes
-  WebAssembly), `hk`, and `gdb`. Rationale and evidence: `AGENTS.md`.
+  WebAssembly), `hk`, and `gdb`. Rationale and evidence: D2 in
+  `docs/decisions.md`.
 - **Non-recursive bind:** nested mounts under the exported directory are not
   exposed (same as bindfs), which is good for containment.
 - **Guardrail on top:** the OS user is the boundary; a deny-by-default
@@ -302,4 +323,15 @@ Stops and disables the service, removes `/etc/opencode-agent` and the sidecar,
 and removes the service account. The package dir `/var/lib/opencode-agent` is
 kept (the agent home — config + credentials — and the coding root); clean it
 deliberately with `sudo rm -rf /var/lib/opencode-agent`. Any live exports are
-unmounted on reboot.
+unmounted on reboot. Policy and rationale: D6.
+
+---
+
+## Where the design lives
+
+| File | Contents |
+|---|---|
+| `docs/decisions.md` | append-only `Dn` records: the choice, why, and what would change it |
+| `commitments.md` | work in flight, each with an exit condition |
+| `docs/ideas/` | open questions, deleted once decided |
+| `AGENTS.md` | conventions and invariants for anyone (or anything) changing this repo |
