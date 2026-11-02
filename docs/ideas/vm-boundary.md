@@ -205,6 +205,11 @@ Deltas from the draft, each for a reason:
    registry mirror on the host (an allowlisted port, like the shim) is the
    escape hatch when "bake it" stops scaling.
 
+Alternative substrates — krunvm, Brig, Firecracker, Docker Sandboxes and Cloud
+Hypervisor — are compared in §13. The short answer is that a guest which runs
+Docker, podman and possibly k3s needs a normal distro userland; only a full
+cloud-image VM supplies that without rebuilding it.
+
 ### 5.1 Base image
 
 Pinned Debian cloud image (`genericcloud`, sha256) for cloud-init maturity, or
@@ -450,3 +455,105 @@ there; use containers C and say the boundary is weaker.
       latency is irrelevant; if it is per task, it is the whole design.
 - [ ] Is a two-mode maintenance burden acceptable, or should the guest wait
       until it can fully replace the uid path?
+
+---
+
+## 13. Prior art and VMM selection
+
+Captured 2026-11-02, when the requirement became explicit: the agent needs
+**Docker/podman, system packages, opaque builds, and possibly a Kubernetes
+cluster inside a disposable guest**. A guest that cannot do those is not the
+"strong mode" §3 selects.
+
+### 13.1 The shortlist
+
+| Option | What it is | Docker daemon in guest | Pacman |
+|---|---|---|---|
+| **krunvm** | CLI: OCI image → microVM, libkrun/TSI networking | **No.** Docker-in-Docker unsupported; podman with Docker-compat socket, host networking only | `extra/krunvm`, `extra/krun`, `extra/libkrun` |
+| **Brig** | Agent harness: `brig` + `hull` + `hvi` (macOS) / urunc + Cloud Hypervisor (Linux); one OCI image per sandbox | **No by explicit non-goal** | install script; no official package |
+| **Firecracker** | AWS microVM VMM: kernel + rootfs + TAPs, no firmware | **Yes, but you build the guest**: dockerd/k3s, init, networking, image pipeline | `extra/firecracker` |
+| **Docker Sandboxes (`sbx`)** | Closed-source product: microVM per sandbox, own Docker daemon, host proxy for egress and credentials | **Yes** — that is the product's whole point | AUR `docker-sbx-bin`; not official |
+| **QEMU + cloud-init** | This note's design: standard cloud image, KVM, virtio-fs | **Yes**, normal distro install | `extra/qemu-desktop`, `extra/virtiofsd`, `extra/cloud-image-utils` |
+| **Cloud Hypervisor** | Rust VMM, smaller than QEMU; virtio-fs/PCI/UEFI; used by Brig on Linux | **Yes**, standard image | AUR `cloud-hypervisor`; not official |
+
+**Decision: stay with QEMU + cloud-init for v1.** It is the official-pacman
+option already in the M0/M1 spike, and it gives a normal Debian userland where
+`docker`, `podman`, `k3s` and `apt` behave as they do on a host. The image is
+the place to add them (§5.1), not the VMM.
+
+### 13.2 Why not Firecracker
+
+Firecracker is not disqualified because it cannot run Docker; BuildBuddy and
+`firecracker-containerd` do exactly that. It is the wrong *layer* for a local
+dev guest:
+
+- **It is a VMM, not a guest.** You supply kernel, rootfs, init, image build
+  and updates. Cloud images and cloud-init are not drop-in; there is no UEFI.
+- **No virtio-fs or 9p.** Only virtio-block, virtio-net, vsock, pmem,
+  vhost-user-block. Sharing the worktree or cache means a block device, a
+  network FS, or a custom vsock protocol — not the live-worktree path this
+  design wants.
+- **No NAT/DHCP/DNS/bridge.** TAP setup and per-run networking are yours.
+- **Minimal devices.** No PCI by default (PCI hotplug is a developer preview),
+  no GPU, no nested virtualization. A single-node k3s can boot, but you own the
+  image and the networking, and k3s startup dwarfs the 125 ms boot advantage.
+- **No agent layer.** No project mount, credential scoping, egress policy,
+  session or relay. You would rebuild Brig or Docker Sandboxes around it.
+
+Firecracker's optimizations — sub-125 ms boot, under 5 MiB VMM overhead, high
+density — matter for AWS Lambda, Fly.io and E2B, not for a laptop guest where
+Docker and k8s startup dominate and compatibility is the constraint. If this
+grows into a hosted multi-tenant platform, Firecracker via Kata or
+`firecracker-containerd` becomes the right substrate; it is not the first move
+here.
+
+### 13.3 What Brig gets right, and why it still does not fit
+
+Brig is the closest *agent-specific* design reviewed:
+
+- one OCI image per sandbox, with an init wrapper and `urunit`, not systemd;
+- `brig` (Go) resolves profile, guest home, credentials and policy; `hull`
+  pulls the image and starts the VMM; `hvi` is a Rust VMM on
+  Hypervisor.framework, with virtio-blk/net/vsock/fs on virtio-mmio and no PCI;
+- on Linux it drives `nerdctl` + containerd + `urunc`, booting on Cloud
+  Hypervisor;
+- a per-sandbox network gateway (gVisor TCP/IP stack, DHCP/DNS) enforces egress
+  on `hvi`; nftables on the Linux bridge;
+- credentials by name from a keychain, image and boot-asset cosign verification,
+  and symlink-safe host writes.
+
+But its non-goals say, in as many words:
+
+> Brig refuses nested containers, and a Docker daemon inside the guest, for
+> lack of demand and not on principle.
+
+That is the requirement here. Its Kubernetes and compose work is orchestration
+(one sandbox per service), not a Docker host inside one guest. Adopt Brig's
+ideas — project-only mount, named credentials, egress outside the guest,
+signed images — not its substrate. Brig is Apache-2.0 but pre-1.0; the design
+is more settled than the project.
+
+### 13.4 The alternatives, briefly
+
+- **krunvm** is the pacman-native "OCI image → microVM" primitive. It fits
+  "run one image with VM isolation", but Docker-in-Docker is unsupported and
+  networking is TSI/vsock-based, with host networking only. Not a dev box.
+- **Docker Sandboxes** exactly matches this requirement: microVM per sandbox,
+  its own Docker daemon, host-side proxy with credential injection and egress
+  rules. It is closed source (licence: all rights reserved; local use free) and
+  AUR-only. Worth testing as the off-the-shelf comparison, not as the thing to
+  vendor.
+- **Cloud Hypervisor** is the middle ground if QEMU feels too large: virtio-fs,
+  PCI, UEFI, standard images; Brig uses it on Linux. AUR-only, so it cannot be a
+  package dependency today.
+
+### 13.5 Consequence for the milestones
+
+- M1 stays QEMU; do not add a second VMM before E1 is measured.
+- Add `docker`/`podman` (and a k3s option) to the base image in M2, not to the
+  host; the guest's disposable disk is where they belong.
+- The negative test "`podman run` works for a baked image; `podman pull` fails"
+  (§7) already covers the first half. Add one for `docker`/`k3d` once the image
+  carries them.
+- Revisit Cloud Hypervisor only if QEMU's boot time or footprint fails E1; it
+  changes the VMM, not the architecture.
