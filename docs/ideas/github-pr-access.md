@@ -3,6 +3,10 @@
 Status: **open — not implemented**. Written 2026-10-23 while evaluating whether
 the agent can be given GitHub PR context at all.
 
+This note is about **read** scope. Write actions — pushing a branch and opening
+a PR — are a different problem because they need a credential that can *do*
+something; the design for those is in `agent-capabilities.md`.
+
 Question that started it: *can an agent in a skybox see the PR it is working on,
 but not more, using the `gh` CLI?* Short answer: yes, but the thing that limits
 "not more" is the **credential's scope**, not `gh` configuration.
