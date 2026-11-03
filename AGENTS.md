@@ -6,7 +6,7 @@ flight is in `commitments.md`; open questions are in `docs/ideas/`.
 
 ## Before changing the sandbox
 
-Read `docs/decisions.md` before touching `packaging/skybox`, the unit,
+Read `docs/decisions.md` before touching `crates/skybox-cli`, the unit,
 `write-sidecar`, the tmpfiles rule, or the `.install` hook. D1–D3 are
 load-bearing, and each exists because the obvious change broke something real —
 twice in a way that looked like a bug somewhere else (file creation failing with
@@ -51,10 +51,11 @@ One line each; the ID is where the reasoning is.
 - **A behavior change bumps `pkgver`** — new features, fixes, changed defaults.
   Run `mise run release --pkgver X.Y.Z`, which resets `pkgrel` to 1.
 - **A packaging-only change bumps `pkgrel`** — dependencies, build/install
-  hooks, checksum refresh, or comment-only edits to files that ship in the
-  package. Run `mise run release`. Editing `skybox`/`write-sidecar` invalidates
-  `sha256sums`, so such edits still need a revision — never re-cut an existing
-  `pkgrel` silently.
+  hooks, checksum refresh, or an implementation-only rewrite. Run
+  `mise run release`. The Rust workspace is copied in `prepare()` and is not in
+  `source=()`; edits to `write-sidecar`, the unit or the tmpfiles still
+  invalidate `sha256sums`, and any change to shipped code needs a revision —
+  never re-cut an existing `pkgrel` silently.
 - **Docs change nothing.** `README.md`, `AGENTS.md`, `commitments.md` and
   `docs/` are not in `source=()`, so a commit touching only them needs no
   revision at all.

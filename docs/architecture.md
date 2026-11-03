@@ -208,11 +208,12 @@ or CI:
 
 ## Packaging and versions
 
-- `Cargo.lock` is committed. The package builds with
-  `cargo build --release --locked --offline` after a `cargo fetch` in
-  `prepare()`, so `PKGBUILD` gains `makedepends=('cargo')` and loses `python`
-  and `jq` from `depends`. `git` stays (the bridge runs it); `github-cli` and
-  `openssh` stay optional.
+- `Cargo.lock` is committed. `prepare()` copies the workspace from the
+  repository root (makepkg would flatten a local `source=()` tree) and runs
+  `cargo fetch`; the build is `cargo build --release --locked --offline`.
+  `PKGBUILD` gains `makedepends=('cargo')` and loses `python` and `jq` from
+  `depends`. `git` stays (the bridge runs it); `github-cli` and `openssh` stay
+  optional.
 - `packaging/PKGBUILD` is still the only version (D4). Cargo package versions
   are placeholders; `serverInfo.version` stays informational ("unversioned")
   unless it is injected from the package version at build time.
