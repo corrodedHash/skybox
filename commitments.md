@@ -48,9 +48,12 @@ Anything without a test or a date is a wish, and wishes start as a question in
 
 ## VM MVP — a guest the agent can ssh into
 
-- [ ] `vm-up` boots the pinned image, and the agent runs a command over
-      `ssh vm` against a fresh guest.
-- [ ] `vm-down` stops the unit, removes the run dir and the per-run key, and
-      removes the agent's `Host vm` block.
-- [ ] `vm-up --dry-run` names missing `qemu-base` / `qemu-img` /
-      `cloud-image-utils` before touching anything.
+- [ ] `vm-up` defines and starts the pinned image as the libvirt domain
+      `opencode-vm-<id>`, and the agent runs a command over `ssh vm` against a
+      fresh guest.
+- [ ] `vm-down` powers the guest off, undefines the domain, removes the run dir
+      and the per-run key, and removes the agent's `Host vm` block.
+- [ ] No `qemu-agent` account and no `libvirt` group membership: `virsh` works
+      through sudo, and QEMU runs as `libvirt-qemu`.
+- [ ] `vm-up --dry-run` names missing `libvirt` / `qemu-base` / `qemu-img` /
+      `cloud-image-utils` / `passt` before touching anything.

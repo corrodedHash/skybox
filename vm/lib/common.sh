@@ -1,18 +1,27 @@
 #!/usr/bin/env sh
 # Shared constants and helpers for the vm/ MVP.
 #
-# POSIX sh only; sourced by bin/vm-up and bin/vm-down. The design is
-# deliberately one-directional: a pinned Debian cloud image, a per-run cloud-init
-# seed, a per-run ssh key that the agent can read, and QEMU on the host. Nothing
-# inside the guest is shared with the host.
+# POSIX sh only; sourced by bin/vm-up and bin/vm-down. The guest is a libvirt
+# domain on the system connection: libvirt owns the QEMU process (and starts it
+# as its own role account), so nothing here needs to fork a daemon, create a
+# user, or wait for a unit.
 
 # --- layout ---------------------------------------------------------------
-# Root-owned and readable by the human; QEMU runs as qemu-agent and must not be
-# able to rewrite its own overlay or the base image.
+# Root-owned and readable by the human. The base image is only ever opened
+# read-only; the per-run overlay is yours to delete.
 VM_ROOT=${VM_ROOT:-/var/lib/opencode-vm}
 VM_IMG_DIR=$VM_ROOT/images
 VM_RUN_DIR=$VM_ROOT/runs
 VM_BASE=$VM_IMG_DIR/base.qcow2
+
+# --- libvirt --------------------------------------------------------------
+# The system connection, so the guest does not run as the human: a guest escape
+# must not hold the human's ssh keys, because the human is the review gate.
+# Every virsh call goes through sudo, which the human already uses here; that
+# needs no `libvirt` group membership and no polkit rule.
+LIBVIRT_URI=${LIBVIRT_URI:-qemu:///system}
+VM_QEMU_USER=${VM_QEMU_USER:-libvirt-qemu}
+VM_DOMAIN_PREFIX=${VM_DOMAIN_PREFIX:-opencode-vm}
 
 # --- pinned base image ----------------------------------------------------
 # Debian 13 (trixie) genericcloud, 2026-11-03 build. A dated URL is the pin:
@@ -22,7 +31,6 @@ VM_BASE_SHA512=${VM_BASE_SHA512:-d25999de0770d4cde1be72c299ba3ad94eac7ea8fd4d18f
 VM_BASE_SIZE=${VM_BASE_SIZE:-341180416}
 
 # --- guest defaults -------------------------------------------------------
-VM_USER=${VM_USER:-qemu-agent}
 VM_SSH_PORT=${VM_SSH_PORT:-4097}   # 4096 is the live opencode-agent service
 VM_MEM=${VM_MEM:-4G}
 VM_VCPUS=${VM_VCPUS:-4}
@@ -70,6 +78,21 @@ run() {
     fi
 }
 
+# virsh on the system connection. Prints the equivalent command (including
+# sudo) under --dry-run instead of prompting; callers that inspect output must
+# guard with `[ "$DRY_RUN" = 0 ]`.
+virsh_() {
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '+ %svirsh -c %s' "${SUDO:+$SUDO }" "$LIBVIRT_URI"
+        printf ' %s' "$@"
+        printf '\n'
+        return 0
+    fi
+    # LC_ALL=C: vm-down matches libvirt's "no such domain" message, so the
+    # wording must not depend on the caller's locale.
+    LC_ALL=C $SUDO virsh -c "$LIBVIRT_URI" "$@"
+}
+
 # ssh into the run's guest with the human's copy of the per-run key. Host key
 # checking is off here on purpose: this copy is used before the host key has
 # been pinned in the agent's known_hosts (vm-up does that afterwards).
@@ -83,7 +106,8 @@ vm_ssh() {
         -i "$_key" -p "$_port" agent@127.0.0.1 "$@"
 }
 
-# A run id is a path component and a systemd unit name: keep it boring.
+# A run id is a path component, a libvirt domain name and an ssh host alias
+# suffix: keep it boring.
 valid_id() {
     case $1 in
         ''|-*|*[!A-Za-z0-9-]*) return 1 ;;

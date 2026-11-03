@@ -1,12 +1,13 @@
 #!/usr/bin/env sh
-# vm-up — boot one disposable Debian guest and hand the agent an ssh key.
+# vm-up — boot one disposable Debian guest as a libvirt domain and give the
+# agent an ssh key.
 #
 #   ./vm/bin/vm-up [--id ID] [--port PORT] [--mem SIZE] [--cpus N]
 #                  [--disk SIZE] [--timeout SECONDS] [--dry-run]
 #
 # Run this as your normal user, not with sudo: it promotes only the steps that
-# need root and keeps the per-run key in your state dir. When it finishes, the
-# agent can simply run `ssh vm`.
+# need root and keeps the per-run key in your state dir. libvirt owns the QEMU
+# process from then on. When it finishes, the agent can simply run `ssh vm`.
 #
 # The guest is disposable: a qcow2 overlay on a pinned base image, a per-run
 # cloud-init seed, and a per-run ed25519 key. Nothing is shared with the host.
@@ -62,53 +63,68 @@ if [ -z "$id" ]; then
 fi
 valid_id "$id" || die "bad --id '$id': use [A-Za-z0-9-], at most 48 chars"
 
+name=$VM_DOMAIN_PREFIX-$id
 run_dir=$VM_RUN_DIR/$id
-unit=opencode-vm-$id
 key_dir=$VM_STATE/keys/$id
 key=$key_dir/id_ed25519
 mem_mb=$(to_mb "$VM_MEM")
 
-say "run:  $id"
-say "unit: $unit"
+say "run:    $id"
+say "domain: $name"
 
 # --- preflight -------------------------------------------------------------
 # Read-only, so --dry-run reports the same problems a real run would hit.
 [ -e /dev/kvm ] || fail "/dev/kvm is missing — load kvm_amd/kvm_intel and check that /dev/kvm is not hidden"
+have virsh || fail "virsh not found — sudo pacman -S --needed libvirt"
 have qemu-system-x86_64 || fail "qemu-system-x86_64 not found — sudo pacman -S --needed qemu-base"
 have qemu-img || fail "qemu-img not found — sudo pacman -S --needed qemu-img"
 have cloud-localds || fail "cloud-localds not found — sudo pacman -S --needed cloud-image-utils"
+have passt || fail "passt not found — sudo pacman -S --needed passt (libvirt forwards ports only with the passt backend)"
+have virt-xml-validate || fail "virt-xml-validate not found (it ships with libvirt)"
 have ssh || fail "ssh not found"
 have ssh-keygen || fail "ssh-keygen not found"
 have ssh-keyscan || fail "ssh-keyscan not found"
 getent group kvm >/dev/null 2>&1 || fail "group 'kvm' does not exist"
+getent passwd "$VM_QEMU_USER" >/dev/null 2>&1 \
+    || fail "libvirt's qemu user '$VM_QEMU_USER' does not exist (is libvirt installed? override with VM_QEMU_USER)"
 getent passwd "$VM_AGENT_USER" >/dev/null 2>&1 \
     || fail "user '$VM_AGENT_USER' does not exist (is the opencode-agent package installed?)"
-getent passwd "$VM_USER" >/dev/null 2>&1 || have useradd \
-    || fail "user '$VM_USER' does not exist and useradd is not available"
+
+# libvirt is socket-activated; if neither socket is enabled, `virsh` would start
+# nothing. This is a host setup step, like installing qemu.
+if ! systemctl is-enabled --quiet libvirtd.socket 2>/dev/null \
+   && ! systemctl is-active --quiet libvirtd.socket 2>/dev/null \
+   && ! systemctl is-enabled --quiet virtqemud.socket 2>/dev/null \
+   && ! systemctl is-active --quiet virtqemud.socket 2>/dev/null; then
+    fail "libvirt's socket is not enabled — sudo systemctl enable --now libvirtd.socket"
+fi
 
 if [ -e "$run_dir" ]; then
     fail "$run_dir already exists — pick another --id or ./vm/bin/vm-down $id"
-fi
-if systemctl is-active --quiet "$unit" 2>/dev/null; then
-    fail "unit $unit is already running — ./vm/bin/vm-down $id first"
 fi
 if have ss && ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$VM_SSH_PORT$"; then
     fail "port $VM_SSH_PORT is already in use on 127.0.0.1 — use --port"
 fi
 
+if [ "$DRY_RUN" = 0 ]; then
+    # The first privileged call: proves sudo and libvirt are both usable before
+    # anything is written. Also warms the sudo timestamp for the steps below.
+    virsh_ version >/dev/null 2>&1 \
+        || die "cannot talk to $LIBVIRT_URI through sudo — is libvirtd.socket running? (sudo systemctl status libvirtd.socket)"
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+    # /etc/libvirt/qemu is world-readable, so this needs no privilege.
+    if [ -e "/etc/libvirt/qemu/$name.xml" ]; then
+        fail "domain $name is already defined — ./vm/bin/vm-down $id or sudo virsh undefine $name"
+    fi
+elif virsh_ dominfo "$name" >/dev/null 2>&1; then
+    fail "domain $name is already defined — ./vm/bin/vm-down $id"
+fi
+
 # --- host preparation (idempotent) ----------------------------------------
+# No user or group: libvirt already has one for the QEMU process.
 run $SUDO install -d -m 0755 -o root -g root "$VM_ROOT" "$VM_IMG_DIR" "$VM_RUN_DIR"
-if ! getent group "$VM_USER" >/dev/null 2>&1; then
-    say "creating system group $VM_USER"
-    run $SUDO groupadd --system "$VM_USER"
-fi
-if ! getent passwd "$VM_USER" >/dev/null 2>&1; then
-    nologin=$(command -v nologin || true)
-    [ -n "$nologin" ] || die "nologin not found"
-    say "creating system user $VM_USER"
-    run $SUDO useradd --system --gid "$VM_USER" --no-create-home --shell "$nologin" \
-        --comment "opencode-vm guest" "$VM_USER"
-fi
 
 # --- base image ------------------------------------------------------------
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/opencode-vm.XXXXXX")
@@ -159,40 +175,50 @@ if [ "$DRY_RUN" = 0 ]; then
 fi
 
 # --- run directory and overlay --------------------------------------------
-run $SUDO install -d -m 0755 -o "$VM_USER" -g "$VM_USER" "$run_dir"
+run $SUDO install -d -m 0755 -o "$VM_QEMU_USER" -g "$VM_QEMU_USER" "$run_dir"
 run $SUDO install -m 0644 "$tmp/seed.iso" "$tmp/user-data" "$run_dir/"
-run $SUDO -u "$VM_USER" qemu-img create -q -f qcow2 -F qcow2 \
+run $SUDO -u "$VM_QEMU_USER" qemu-img create -q -f qcow2 -F qcow2 \
     -b "$VM_BASE" "$run_dir/run.qcow2" "$VM_DISK"
 
 cat >"$tmp/meta.env" <<EOF
 id=$id
-unit=$unit
+domain=$name
 ssh_port=$VM_SSH_PORT
 mem=$VM_MEM
 created=$(date -Is)
 EOF
 run $SUDO install -m 0644 "$tmp/meta.env" "$run_dir/meta.env"
 
+# --- domain XML ------------------------------------------------------------
+# memtune replaces the old systemd MemoryHigh/MemoryMax pair: one spare gig for
+# soft pressure, two before the kernel kills the guest (and not the host).
+sed -e "s|@ID@|$id|g" \
+    -e "s|@RUN_DIR@|$run_dir|g" \
+    -e "s|@PORT@|$VM_SSH_PORT|g" \
+    -e "s|@MEM_MB@|$mem_mb|g" \
+    -e "s|@SOFT_KB@|$(( (mem_mb + 1024) * 1024 ))|g" \
+    -e "s|@HARD_KB@|$(( (mem_mb + 2048) * 1024 ))|g" \
+    -e "s|@VCPUS@|$VM_VCPUS|g" \
+    "$here/../lib/domain.xml.in" >"$tmp/domain.xml"
+
+# No daemon needed: this only checks the rendered file against the schema that
+# ships with libvirt. A template typo is caught before anything is defined.
+if have virt-xml-validate; then
+    virt-xml-validate "$tmp/domain.xml" domain >/dev/null \
+        || die "rendered $tmp/domain.xml is not a valid libvirt domain"
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+    say "--- domain.xml ---"
+    cat "$tmp/domain.xml"
+    say "--- end domain.xml ---"
+fi
+
 # --- start ----------------------------------------------------------------
-# A transient *system* service: QEMU runs as qemu-agent (not you), gets
-# SupplementaryGroups=kvm for /dev/kvm, and lives under a memory cap. The
-# system unit also means the guest does not die with your login session.
 start=$(date +%s)
-run $SUDO systemd-run --system --unit="$unit" --collect \
-    --uid="$VM_USER" --gid="$VM_USER" \
-    -p SupplementaryGroups=kvm \
-    -p "MemoryHigh=$((mem_mb + 1024))M" -p "MemoryMax=$((mem_mb + 2048))M" \
-    -p TasksMax=2048 -p Nice=5 -p OOMPolicy=stop \
-    -- qemu-system-x86_64 \
-    -name "opencode-vm-$id" \
-    -machine q35,accel=kvm \
-    -cpu host -smp "$VM_VCPUS" -m "$VM_MEM" \
-    -device virtio-rng-pci \
-    -drive "file=$run_dir/run.qcow2,if=virtio,format=qcow2" \
-    -drive "file=$run_dir/seed.iso,if=virtio,format=raw,readonly=on" \
-    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$VM_SSH_PORT-:22" \
-    -device virtio-net-pci,netdev=n0 \
-    -display none -serial "file:$run_dir/serial.log"
+run $SUDO install -m 0644 "$tmp/domain.xml" "$run_dir/domain.xml"
+virsh_ define "$run_dir/domain.xml"
+virsh_ start "$name"
 
 if [ "$DRY_RUN" = 1 ]; then
     say "would wait up to ${VM_BOOT_TIMEOUT}s for ssh on 127.0.0.1:$VM_SSH_PORT"
@@ -203,11 +229,19 @@ fi
 mkdir -p "$VM_STATE"
 printf '%s\n' "$id" >"$VM_STATE/last-id"
 
-# QEMU can refuse to start (KVM denial, bad memory backend); don't wait 5 min.
+# libvirt returns success only once QEMU is running, but it can still exit a
+# moment later (a bad backing chain, a device failure). One cheap check, while
+# the sudo timestamp is warm, beats waiting out the full timeout.
 sleep 3
-if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
-    $SUDO journalctl -u "$unit" -n 30 --no-pager >&2 || true
-    die "unit $unit failed to start — ./vm/bin/vm-down $id"
+state=$(virsh_ domstate "$name" 2>/dev/null || true)
+if [ "$state" != "running" ]; then
+    warn "domain $name is ${state:-gone}, not running"
+    $SUDO virsh -c "$LIBVIRT_URI" domstate "$name" >&2 2>&1 || true
+    if $SUDO test -r "$run_dir/serial.log"; then
+        echo '--- serial.log (tail) ---' >&2
+        $SUDO tail -n 30 "$run_dir/serial.log" >&2
+    fi
+    die "boot failed; inspect $run_dir, then ./vm/bin/vm-down $id --keep"
 fi
 
 # --- wait for ssh ---------------------------------------------------------
@@ -219,18 +253,15 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
         ready=1
         break
     fi
-    if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
-        break
-    fi
     sleep 2
 done
 
 if [ "$ready" = 0 ]; then
     warn "ssh did not answer within ${VM_BOOT_TIMEOUT}s"
-    $SUDO journalctl -u "$unit" -n 30 --no-pager >&2 || true
-    if [ -r "$run_dir/serial.log" ]; then
+    $SUDO virsh -c "$LIBVIRT_URI" domstate "$name" >&2 2>&1 || true
+    if $SUDO test -r "$run_dir/serial.log"; then
         echo '--- serial.log (tail) ---' >&2
-        tail -n 30 "$run_dir/serial.log" >&2
+        $SUDO tail -n 30 "$run_dir/serial.log" >&2
     fi
     die "boot failed; inspect $run_dir, then ./vm/bin/vm-down $id --keep"
 fi
@@ -285,7 +316,7 @@ fi
 
 cat >"$tmp/status" <<EOF
 id=$id
-unit=$unit
+domain=$name
 ssh_port=$VM_SSH_PORT
 started=$(date -Is)
 EOF
@@ -303,7 +334,7 @@ run $SUDO install -m 0600 -o "$VM_AGENT_USER" -g "$VM_AGENT_USER" \
     "$tmp/ssh_config" "$VM_AGENT_HOME/.ssh/config"
 
 say ""
-say "ready: opencode-vm-$id"
+say "ready: $name"
 say "agent:  ssh vm"
 say "human:  sudo -u $VM_AGENT_USER -H ssh vm"
 say "copy:   rsync -az -e ssh ./ vm:/srv/ws/"

@@ -208,7 +208,7 @@ superseded).
 ## D7 — The test VM is a human-booted QEMU guest reached over ssh
 
 **Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
-**Superseded by:** none
+**Superseded by:** D8
 
 **Decision:** `vm/bin/vm-up` boots one pinned Debian 13 genericcloud qcow2 as a
 transient system unit under `qemu-agent` (KVM, 4G, ssh forwarded to
@@ -248,3 +248,71 @@ narrow helper, not `/dev/kvm`).
 the earlier M0–M1 spike is on `spike/vm-m0-m1`. The base pin is
 `debian-13-genericcloud-amd64-20261103-2651`; its sha512 was checked against
 Debian's `SHA512SUMS` and a full download.
+
+---
+
+## D8 — The guest is a libvirt domain, not a hand-rolled QEMU process
+
+**Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
+**Superseded by:** none
+
+**Decision:** `vm-up` renders `vm/lib/domain.xml.in` and runs `virsh define` +
+`virsh start` on `qemu:///system` through sudo. QEMU runs as libvirt's own role
+account, `libvirt-qemu`. `vm-down` powers the guest off, destroys and undefines
+the domain, and removes the run dir and the per-run key. No `systemd-run`, no
+`qemu-agent` account, no `libvirt` group membership. Everything D7 decided about
+the guest itself still holds: disposable overlay on a pinned image, per-run
+NoCloud seed and ed25519 key, `ssh vm` for the agent, human-run boot.
+
+**Why:**
+
+- **The third account was the objection, and libvirt already has one.** On this
+  host `libvirt-qemu` is `nologin`, has no home, and is a member of `kvm` — the
+  exact shape of `qemu-agent`, created by a package the host already trusts.
+  Reusing it adds no passwd entry and nothing to maintain, and the guest still
+  cannot run as the human (the review gate depends on that).
+- **libvirt does what the transient unit was doing, better.** A uid, a cgroup
+  (`memtune` soft/hard limits), a lifetime owned by `libvirtd` rather than the
+  human's shell, a serial console that is just a file, and one object to delete
+  (`virsh undefine`). The launch becomes two `virsh` calls plus a rendered
+  domain XML, and that XML is the one place the guest is described. What is
+  lost is systemd's `TasksMax`, `Nice` and `OOMPolicy=stop`: the guest kernel
+  already contains its own tasks, and `hard_limit` is what protects the host.
+- **The host already had the daemon.** `libvirtd.socket` was already enabled on
+  this host, so "run a daemon" was not a new cost here (the package does not
+  enable it by default, so `vm-up` checks and names the command). `sudo virsh`
+  needs no `libvirt` group and no polkit rule, and is less privilege than the
+  group.
+- **passt carries the forward without host network state.** `portForward` on a
+  `<interface type='user'>` exists only for the passt backend (libvirt does not
+  emit QEMU's `hostfwd` for SLIRP), so the XML sets `<backend type='passt'/>`.
+  That costs one more package, but it gives `127.0.0.1:4097 -> :22` with no
+  bridge, no dnsmasq, and no root-owned network, and passt itself runs as the
+  qemu user.
+
+**Rejected:**
+
+- **`qemu:///session` (run as the human).** Simplest — no sudo at all — but a
+  guest escape would hold the human's ssh keys, and the review gate in
+  `docs/ideas/vm-boundary.md` §5 assumes the push key never enters the guest's
+  blast radius. The spike rejected `--user` for nft `skuid` reasons that no
+  longer apply; the blast-radius reason does.
+- **Joining the `libvirt` group.** Root-equivalent, and unnecessary when sudo
+  already works.
+- **Keeping `qemu-agent`.** It works, but it is a second hypervisor account for
+  no added boundary.
+- **`DynamicUser=yes` or `nobody`.** Both are account-free, but the dynamic uid
+  needs a shipped unit template and a state-directory dance to place the
+  overlay, and `nobody` is a shared uid that systemd flags. libvirt already did
+  this work.
+
+**Would change if:** libvirt is not wanted on the host at all, in which case a
+system template unit with `DynamicUser=yes` is the account-free fallback; or
+user-mode networking cannot carry the boundary the earlier spike wanted, in
+which case the template unit and the nft rules come back together.
+
+**Evidence:** `vm/lib/domain.xml.in` (checked with `virt-xml-validate`),
+`vm/bin/vm-up`, `vm/bin/vm-down`, `vm/README.md`; `/usr/lib/sysusers.d/libvirt-qemu.conf`
+(`u! libvirt-qemu ...`, `m libvirt-qemu kvm`); `libvirt-qemu` in
+`/etc/passwd` on this host; libvirt 12.9, and `formatdomain.html` documenting
+`<portForward>` under the passt backend rather than SLIRP.
