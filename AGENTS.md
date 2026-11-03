@@ -40,8 +40,9 @@ One line each; the ID is where the reasoning is.
   (`open_pr`), argv-only, live-mount allowlist, remote recorded by `skybox`.
   Never add `gh_api`/`git(args)` or a shell to it. → D12
 - Remote egress lives only in `skybox-egress`, and only `skybox-bridge` may
-  depend on it. `skybox-mcp` and `skybox` stay free of egress, `Command`, and
-  non-AF_UNIX/non-loopback sockets. → D14
+  depend on it. `skybox` may run local host commands but must not depend on the
+  egress crate; `skybox-mcp` and `skybox-policy` stay free of egress and
+  `Command`. → D14
 
 ## Versioning & releases
 

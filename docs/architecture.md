@@ -192,8 +192,10 @@ or CI:
 
 - `cargo tree -p skybox-mcp --edges normal` must contain no `skybox-egress`,
   `reqwest`, `hyper`, `rustls`, `openssl`, or `ureq`.
-- A source check over `skybox-mcp`, `skybox-policy` and `skybox-cli` rejects
-  `Command::new`, `TcpStream`, `UdpSocket`, and `std::net`.
+- A source check over `skybox-mcp` and `skybox-policy` rejects `Command::new`,
+  `TcpStream`, `UdpSocket`, and `std::net`. `skybox-cli` may run local host
+  commands, but a check rejects `skybox-egress`, HTTP/TLS crates, and any
+  address other than `127.0.0.1`.
 - Unit tests for the policy crate port the Python cases: mountinfo escaping,
   export containment, symlink escape, foreign owner, SSH remote forms, branch
   prefixes, git storage symlinks/alternates, repo-local `url.*` rewrites.
