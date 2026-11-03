@@ -9,6 +9,9 @@ agent's home so the agent can run
 ssh vm
 ```
 
+The bins are Rust scripts run by `rust-script`; each has a `STAGES` table of
+named stages, and the output labels each stage as it runs.
+
 Nothing is shared with the host. The guest is an overlay on a read-only base
 image; `vm-down` undefines the domain and destroys the overlay. Edit/copy files
 over `scp`/`rsync`, run whatever the project needs inside, throw it away.
@@ -16,10 +19,12 @@ over `scp`/`rsync`, run whatever the project needs inside, throw it away.
 ## One-time host setup
 
 ```nu
-sudo pacman -S --needed libvirt qemu-base cloud-image-utils passt
+sudo pacman -S --needed rust rust-script libvirt qemu-base cloud-image-utils passt
 ```
 
-`/dev/kvm` must exist (it is udev-created; load `kvm_amd`/`kvm_intel` if not).
+`rust-script` runs the bins; it needs `cargo`/`rustc` from `rust` (or a
+`rustup` toolchain on `PATH`). `/dev/kvm` must exist (it is udev-created; load
+`kvm_amd`/`kvm_intel` if not).
 libvirt already ships the account QEMU runs as (`libvirt-qemu`, a member of
 `kvm`); **no new user and no group changes are needed**. The libvirt package
 does not enable its socket by default (it is already on this host); if it is
@@ -64,6 +69,10 @@ rsync -az -e ssh ./ vm:/srv/ws/
 Useful options: `--mem 8G`, `--cpus 8`, `--disk 60G`, `--port 4098`,
 `--id NAME`.
 
+Both scripts print `[n/N]` before each stage (`preflight`, `base image`,
+`start domain`, `wait for ssh`, …) and a short timing line after it, so a slow
+or failed step is named rather than inferred from the last command.
+
 ## Stop it
 
 ```nu
@@ -79,6 +88,19 @@ restarts the same overlay.
 `--keep` keeps the run directory and your copy of the key. The libvirt domain is
 always undefined, because a leftover definition would collide with the next run
 with the same id.
+
+## How the bins are laid out
+
+`vm/bin/vm-up` and `vm/bin/vm-down` are Rust scripts executed by
+`rust-script`. Both `include!` `vm/lib/common.rs`, which holds the `VM_*`
+configuration, command/sudo/libvirt helpers, and the template rendering. Each
+bin keeps its run state in one context struct (`Up` / `Down`) and its stage
+functions take `&mut` that struct; `main` walks the `STAGES` table.
+
+`rust-script` caches a script by the script's own bytes only, so the shebang
+passes `--force --debug`. That is what makes an edit to `vm/lib/common.rs` take
+effect; run the scripts directly (`./vm/bin/vm-up`) rather than
+`rust-script vm/bin/vm-up`.
 
 ## Looking at a guest
 

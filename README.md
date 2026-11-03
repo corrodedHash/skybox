@@ -251,11 +251,13 @@ For work that wants a machine of its own — Docker/podman, system packages, an
 opaque build script — the host can boot a disposable Debian guest:
 
 ```nu
-sudo pacman -S --needed libvirt qemu-base cloud-image-utils passt
+sudo pacman -S --needed rust rust-script libvirt qemu-base cloud-image-utils passt
 mise run vm:up          # or ./vm/bin/vm-up
 ```
 
-`vm-up` creates a per-run ed25519 key, bakes the public half into a cloud-init
+`vm-up` and `vm-down` are Rust scripts run by `rust-script`; each prints
+`[n/N]` stage headers, so a slow or failed step is named. `vm-up` creates a
+per-run ed25519 key, bakes the public half into a cloud-init
 seed, and defines a libvirt domain (`qemu:///system`, KVM, 4G, ssh forwarded to
 `127.0.0.1:4097`) booting a pinned Debian 13 cloud image. QEMU runs as libvirt's
 own `libvirt-qemu` account, so there is no extra user to create and no `kvm`

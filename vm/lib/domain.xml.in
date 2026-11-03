@@ -1,8 +1,8 @@
 <!--
   One disposable guest, rendered by vm/bin/vm-up and fed to `virsh define`.
 
-  @ID@, @RUN_DIR@, @PORT@, @MEM_MB@, @SOFT_KB@, @HARD_KB@ and @VCPUS@ are
-  substituted per run; everything else is fixed on purpose.
+  @ID@, @DOMAIN@, @RUN_DIR@, @PORT@, @MEM_MB@, @SOFT_KB@, @HARD_KB@ and @VCPUS@
+  are substituted per run; everything else is fixed on purpose.
 
   - kvm/q35/host-passthrough mirrors the old hand-rolled QEMU command.
   - the overlay is vda; the NoCloud seed is a read-only sata cdrom (q35 has no
@@ -16,7 +16,7 @@
   - serial goes to a file in the run dir: it is the only boot log there is.
 -->
 <domain type='kvm'>
-  <name>opencode-vm-@ID@</name>
+  <name>@DOMAIN@</name>
   <description>opencode disposable test guest (@ID@)</description>
 
   <memory unit='MiB'>@MEM_MB@</memory>

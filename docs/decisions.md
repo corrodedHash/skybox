@@ -316,3 +316,52 @@ which case the template unit and the nft rules come back together.
 (`u! libvirt-qemu ...`, `m libvirt-qemu kvm`); `libvirt-qemu` in
 `/etc/passwd` on this host; libvirt 12.9, and `formatdomain.html` documenting
 `<portForward>` under the passt backend rather than SLIRP.
+
+---
+
+## D9 — The VM bins are rust-script programs with named stages
+
+**Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
+**Superseded by:** none
+
+**Decision:** `vm/bin/vm-up` and `vm/bin/vm-down` are Rust scripts run by
+`rust-script`, with no build step and no installed binary. Each bin has a `STAGES`
+table of named stages (`preflight`, `base image`, `start domain`, …); each stage
+is a function over the run context, and the output prints `[n/N] <stage>` plus a
+timing line. Configuration, command plumbing and the shared helpers live in
+`vm/lib/common.rs`, included by both bins.
+
+**Why:**
+
+- **The stages were already there, but only in comments and variable names.**
+  The shell script was one long `set -eu` body with section comments; a failure
+  printed the failing command but not which phase it belonged to, and
+  `--dry-run` mixed planned commands with prose. The stage table makes the order
+  reviewable in one place and the output names the phase.
+- **Rust removes the shell's quoting and error-handling traps** without adding a
+  package: a `Command` argument vector has no word splitting, `Result` makes
+  every `|| die` explicit, and template substitution is `String::replace`
+  instead of `sed` with `|` delimiters.
+- **`rust-script` keeps the "no build, no install" property.** A compiled binary
+  would need a `Cargo.toml`, a build step and an install path; `vm/` is
+  deliberately unpackaged (D7). `rust-script` adds one host package, next to the
+  `rust` toolchain it already needs.
+
+**Rejected:**
+
+- **Keep POSIX sh.** It works, but the stage structure stays implicit and the
+  new stages would add more `if` nesting to a 300-line function.
+- **A shared library crate with a path dependency.** Cargo resolves it, but
+  `rust-script` caches the script by its own bytes and keeps running the old
+  library after an edit. `--force` on each run (the shebang) is the smaller fix;
+  duplicating `common.rs` in both bins was the other option.
+- **A single `vm` script with `vm-up`/`vm-down` symlinks.** It would avoid the
+  include and the forced rebuild, but hides two entry points behind `argv[0]`
+  dispatch and makes the bins less obvious.
+
+**Would change if:** `rust`/`cargo` is not acceptable on the host, or
+`rust-script`'s compile cost stops being worth it; then the fallback is a small
+compiled binary or a return to sh.
+
+**Evidence:** `vm/bin/vm-up`, `vm/bin/vm-down` (stage tables),
+`vm/lib/common.rs`; `./vm/bin/vm-up --dry-run` output.
