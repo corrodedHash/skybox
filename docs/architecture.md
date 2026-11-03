@@ -95,11 +95,11 @@ Dependency direction (an arrow means "may depend on"):
 ```text
 types ──▶ proto ──▶ mcp
   │
-  ├────▶ policy ──▶ bridge ──▶ egress
-  │                   ▲
-  └───────────────────┘
-  │
-  └────▶ policy ──▶ cli
+  └──▶ policy ──▶ egress
+           ▲          ▲
+           └─ bridge ─┘
+
+cli (bin `skybox`) is standalone: local host commands only, no egress crate.
 ```
 
 The load-bearing edges:

@@ -50,16 +50,6 @@ Anything without a test or a date is a wish, and wishes start as a question in
 
 ## `1.2.0-2` — Rust tools
 
-- [ ] `cargo test --workspace` green; `cargo build --release --locked`
-      produces `skybox`, `skybox-mcp` and `skybox-bridge`.
-- [ ] Differential parity with the Python tools: mountinfo/export/branch/remote
-      refusals, the `not-exported` routing between sessions, and the
-      no-bridge-yet `tools/list` behaviour.
-- [ ] `cargo tree -p skybox-mcp` contains no `skybox-egress` or HTTP/TLS crate;
-      the source check over `skybox-mcp`/`skybox-policy`/`skybox-cli` finds no
-      `Command`, `TcpStream` or `UdpSocket`.
-- [ ] `PKGBUILD` builds `--offline --locked`, installs the same three paths,
-      and drops `python`/`jq` from `depends`.
 - [ ] Fresh-box acceptance pass from `1.2.0-1` repeated with the Rust
       binaries; then delete `packaging/skybox_mcp.py`,
       `packaging/skybox_bridge.py` and `tests/test_*.py`.

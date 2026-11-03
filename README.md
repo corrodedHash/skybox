@@ -122,6 +122,13 @@ trustworthy record of what you exported (D13). Its writable scratch space is
 The agent-side path is what `skybox` passes to `opencode` — the server resolves
 files relative to that path, so your own `~` path is never handed to the agent.
 
+`skybox`, `skybox-mcp` and `skybox-bridge` are Rust binaries from one workspace.
+The runtime split is the security boundary; the Cargo dependency graph is the
+audit trail. `skybox-egress` is the only crate that names a remote destination
+or builds a `git push`/`gh` command line, and only `skybox-bridge` may link it.
+The full component map, egress table and enforcement checks are in
+[`docs/architecture.md`](docs/architecture.md).
+
 ---
 
 ## How `skybox` decides where to mount
@@ -282,9 +289,11 @@ a restart.
 
 - Linux with idmapped-mount support (kernel ≥ 5.12; btrfs ≥ 5.15, ext4/xfs/fat
   and others). The **source** filesystem must support it.
-- util-linux ≥ 2.39 (`mount -o X-mount.idmap=…`, `setsid`), `coreutils`
-  (`stat`), `jq`, `curl`, `git`, `python` — all in `base`/official repos.
+- util-linux ≥ 2.39 (`mount -o X-mount.idmap=…`, `setsid`), `coreutils`,
+  `curl`, `git` — all in `base`/official repos.
 - `sudo` for the one-time mount per project.
+- Building the package needs `cargo` (`makedepends`); the installed binaries
+  need no Python or Rust runtime.
 - For `open_pr`: `gh` (github-cli) authenticated as you for `github.com`, and
   an SSH remote for `origin` (for example an alias from your `~/.ssh/config`).
   Both are optional if you do not use capabilities.
@@ -294,7 +303,7 @@ a restart.
 ## Install
 
 ```sh
-sudo pacman -U opencode-skybox-1.2.0-1-any.pkg.tar.zst
+sudo pacman -U opencode-skybox-1.2.0-2-x86_64.pkg.tar.zst
 sudo usermod -aG agent-workspace "$USER"   # then re-login (or: newgrp agent-workspace)
 skybox                                     # from any project directory
 ```
@@ -307,10 +316,12 @@ credentials (see `commitments.md`). If you want the agent to open pull requests,
 also add the `skybox` MCP entry from "Capabilities" to the agent's OpenCode
 config and run `gh auth login` as yourself — both are manual by design.
 
-Everything in `packaging/` installs under `/usr`; sources are plain files next
-to the `PKGBUILD` and will move to their own git repo later. Maintenance
-scripts live outside it, in `scripts/`, and are wired up as
-[mise](https://mise.jdx.dev/) tasks (`mise tasks`).
+Everything in `packaging/` installs under `/usr`. The three binaries are built
+from the Rust workspace at the repository root; `scripts/release` packs
+`Cargo.toml`, `Cargo.lock` and `crates/` into `skybox-$pkgver.tar.gz` before
+refreshing the checksums. The service, tmpfiles and sidecar remain plain files
+next to the `PKGBUILD`. Maintenance scripts live outside it, in `scripts/`, and
+are wired up as [mise](https://mise.jdx.dev/) tasks (`mise tasks`).
 
 ---
 
@@ -332,12 +343,18 @@ The task body is `scripts/release`, a small bash script that leans on
 `updpkgsums`: that regenerates the checksum block from the files in `source=()`
 order, which is what makepkg itself expects (sums are matched to sources
 **positionally**, so a hand-pasted block that is reordered or partly updated
-verifies the wrong file against the wrong hash). The script only adds the part
-`updpkgsums` has no tool for — the version bump: `pkgrel` goes up by one, and
-`pkgver` only when you pass `--pkgver`. `updpkgsums` writes the `PKGBUILD` only
-after makepkg succeeds, so a failure leaves it untouched. Inspect the result with
-`git diff packaging/PKGBUILD`; committing and tagging stay manual — the commit
-message is the release note.
+verifies the wrong file against the wrong hash). Before `updpkgsums`, the script
+packs the Rust workspace into `packaging/skybox-$pkgver.tar.gz` — makepkg
+flattens local `source=()` entries to their basenames, so a crate tree of
+`lib.rs` files has to travel as one archive. It then bumps the version:
+`pkgrel` goes up by one, and `pkgver` only when you pass `--pkgver`.
+`updpkgsums` writes the `PKGBUILD` only after makepkg succeeds, so a failure
+leaves it untouched. Inspect the result with `git diff packaging/PKGBUILD`;
+committing and tagging stay manual — the commit message is the release note.
+
+After changing the tools, run `mise run test-rust` and `mise run check-egress`.
+The package build itself fetches crates in `prepare()` and builds with
+`--locked --offline`; `Cargo.lock` is committed.
 
 ---
 
@@ -517,6 +534,7 @@ live export it can do nothing. Policy and rationale: D6.
 | File | Contents |
 |---|---|
 | `docs/decisions.md` | append-only `Dn` records: the choice, why, and what would change it |
+| `docs/architecture.md` | component map: trust zones, crate graph, egress rules |
 | `commitments.md` | work in flight, each with an exit condition |
 | `docs/ideas/` | open questions, deleted once decided |
 | `AGENTS.md` | conventions and invariants for anyone (or anything) changing this repo |
