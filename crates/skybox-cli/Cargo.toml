@@ -9,7 +9,6 @@ name = "skybox"
 path = "src/main.rs"
 
 [dependencies]
-skybox-types.workspace = true
 serde_json.workspace = true
 rustix.workspace = true
 sha2.workspace = true

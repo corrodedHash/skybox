@@ -5,6 +5,530 @@
 //! is no HTTP client here: `git` and `gh` own the network and the credentials,
 //! and this crate only decides the argv and the child environment.
 //!
+//! Every argument is an argv element. There is no `sh -c` here, and no caller
+//! string is ever concatenated into a script.
+//!
 //! See `docs/architecture.md` and D9.
 
 #![forbid(unsafe_code)]
+
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use skybox_policy::OpenPrPlan;
+
+/// The options from the Python bridge: hooks, filesystem monitor, SSH command,
+/// pager, editor, askpass, credential helper, and the `ext::`/`file`
+/// protocols are all pinned for the child.
+pub const GIT_SAFE_OPTS: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.sshCommand=ssh",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.editor=false",
+    "-c",
+    "core.askPass=/bin/true",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+];
+
+/// The git child gets no ambient repository configuration and cannot prompt.
+const GIT_SET_ENV: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", "/bin/true"),
+    ("SSH_ASKPASS", "/bin/true"),
+    ("SSH_ASKPASS_REQUIRE", "never"),
+];
+
+/// Variables that would make the child operate on a repository other than
+/// the one in `cwd`, or read config we did not inspect.
+const GIT_SCRUB_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+/// `gh` is pinned to github.com and cannot prompt, update, page or colour.
+const GH_SET_ENV: &[(&str, &str)] = &[
+    ("GH_HOST", "github.com"),
+    ("GH_PROMPT_DISABLED", "1"),
+    ("GH_NO_UPDATE_NOTIFIER", "1"),
+    ("GH_PAGER", "cat"),
+    ("NO_COLOR", "1"),
+    ("CLICOLOR", "0"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
+/// Default for a plain `git` read.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// `git push` may wait for a slow SSH connection.
+pub const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
+/// `gh auth status` is local and must not hang.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PR_LIST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PR_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// `git ls-remote` talks to the recorded remote.
+pub const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(120);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// A completed child process. stdout/stderr are UTF-8 lossy, as in Python's
+/// `text=True, errors="replace"`.
+#[derive(Clone, Debug)]
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    pub fn success(&self) -> bool {
+        self.status.success()
+    }
+
+    /// The last non-empty line of stderr (or of stdout when stderr is empty),
+    /// else `exit <code>`. This mirrors the Python `_gh_output` used in the
+    /// bridge's failure messages.
+    pub fn detail(&self) -> String {
+        let text = if self.stderr.is_empty() {
+            &self.stdout
+        } else {
+            &self.stderr
+        };
+        if text.trim().is_empty() {
+            return match self.status.code() {
+                Some(code) => format!("exit {code}"),
+                None => match self.status.signal() {
+                    Some(signal) => format!("exit -{signal}"),
+                    None => "exit -1".to_owned(),
+                },
+            };
+        }
+        text.lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_owned())
+            .unwrap_or_else(|| text.trim().to_owned())
+    }
+}
+
+/// A failure of the executor itself, not a non-zero child exit. A non-zero
+/// exit is an [`Output`] the bridge turns into a capability error.
+#[derive(Debug)]
+pub enum EgressError {
+    /// `git` is not installed (or not on `PATH`).
+    GitMissing,
+    /// `gh` is not installed (or not on `PATH`).
+    GhMissing,
+    /// The child exceeded its deadline and was killed.
+    Timeout {
+        program: &'static str,
+        /// The git subcommand, so the message can say `git push timed out`.
+        argument: Option<String>,
+    },
+    /// Spawning or waiting for the child failed.
+    Io {
+        program: &'static str,
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for EgressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GitMissing => f.write_str("git is not installed"),
+            Self::GhMissing => {
+                f.write_str("gh is not installed; install github-cli to open pull requests")
+            }
+            Self::Timeout { program, argument } => match (*program, argument) {
+                ("git", Some(argument)) => write!(f, "git {argument} timed out"),
+                ("git", None) => f.write_str("git timed out"),
+                _ => f.write_str("gh timed out"),
+            },
+            Self::Io { program, source } => write!(f, "could not run {program}: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for EgressError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Copy the environment, then remove `scrub` and apply `set`.
+fn environment(set: &[(&str, &str)], scrub: &[&str]) -> Vec<(OsString, OsString)> {
+    let mut environment: Vec<(OsString, OsString)> = env::vars_os().collect();
+    environment.retain(|(key, _)| {
+        let key = key.as_os_str();
+        !scrub.iter().any(|name| key == OsStr::new(name))
+            && !set.iter().any(|(name, _)| key == OsStr::new(name))
+    });
+    environment.extend(
+        set.iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+    );
+    environment
+}
+
+fn read_async<R>(reader: Option<R>) -> thread::JoinHandle<Vec<u8>>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut reader) = reader {
+            let _ = reader.read_to_end(&mut buffer);
+        }
+        buffer
+    })
+}
+
+fn collect(handle: thread::JoinHandle<Vec<u8>>) -> String {
+    String::from_utf8_lossy(&handle.join().unwrap_or_default()).into_owned()
+}
+
+enum Finished {
+    Exited(ExitStatus),
+    TimedOut,
+    Failed(io::Error),
+}
+
+/// Run one child with a deadline, draining stdout and stderr concurrently.
+///
+/// Readers run on threads so a full pipe cannot deadlock the poll loop. On
+/// timeout the child is killed and reaped before its output is collected.
+fn run(
+    program: &'static str,
+    args: &[OsString],
+    child_environment: &[(OsString, OsString)],
+    input: Option<&str>,
+    timeout: Duration,
+    timeout_argument: Option<&str>,
+    missing: EgressError,
+) -> Result<Output, EgressError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .envs(child_environment.iter().map(|(key, value)| (key, value)))
+        // Python inherited stdin when there was no input; null is deliberate:
+        // a child must not be able to read another process's stdin.
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => missing,
+        _ => EgressError::Io {
+            program,
+            source: error,
+        },
+    })?;
+
+    let stdout_reader = read_async(child.stdout.take());
+    let stderr_reader = read_async(child.stderr.take());
+    let stdin_writer = input.map(|input| {
+        let mut stdin = child.stdin.take();
+        let bytes = input.as_bytes().to_vec();
+        thread::spawn(move || {
+            if let Some(stdin) = stdin.as_mut() {
+                let _ = stdin.write_all(&bytes);
+            }
+        })
+    });
+
+    let deadline = Instant::now().checked_add(timeout);
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Finished::Exited(status),
+            Ok(None) => {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Finished::TimedOut;
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Finished::Failed(error);
+            }
+        }
+    };
+
+    // On success the child is gone, so the pipe readers reach EOF. On a
+    // timeout or wait failure we deliberately do not join them: a killed
+    // `git` may have left `ssh` holding the inherited pipes, and the bridge
+    // must not wait for that grandchild. Dropping a JoinHandle detaches the
+    // thread; it exits when its pipe finally closes.
+    match finished {
+        Finished::Exited(status) => {
+            if let Some(stdin_writer) = stdin_writer {
+                let _ = stdin_writer.join();
+            }
+            Ok(Output {
+                status,
+                stdout: collect(stdout_reader),
+                stderr: collect(stderr_reader),
+            })
+        }
+        Finished::TimedOut => Err(EgressError::Timeout {
+            program,
+            argument: timeout_argument.map(str::to_owned),
+        }),
+        Finished::Failed(source) => Err(EgressError::Io { program, source }),
+    }
+}
+
+/// Run `git` with the pinned options and a scrubbed environment.
+///
+/// The argv is exactly `git --no-pager <GIT_SAFE_OPTS> -C <cwd> <args>`.
+pub fn git(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<Output, EgressError> {
+    let mut argv: Vec<OsString> = Vec::with_capacity(GIT_SAFE_OPTS.len() + args.len() + 4);
+    argv.push(OsString::from("--no-pager"));
+    argv.extend(GIT_SAFE_OPTS.iter().map(OsString::from));
+    argv.push(OsString::from("-C"));
+    argv.push(cwd.as_os_str().to_owned());
+    argv.extend(args.iter().map(OsString::from));
+
+    run(
+        "git",
+        &argv,
+        &environment(GIT_SET_ENV, GIT_SCRUB_ENV),
+        input,
+        timeout,
+        args.first().copied(),
+        EgressError::GitMissing,
+    )
+}
+
+/// Run `gh` pinned to github.com.
+pub fn gh(args: &[&str], input: Option<&str>, timeout: Duration) -> Result<Output, EgressError> {
+    let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+    run(
+        "gh",
+        &argv,
+        // Python did not scrub GIT_DIR for gh, but gh shells out to git for
+        // some commands; the same scrub is strictly narrower.
+        &environment(GH_SET_ENV, GIT_SCRUB_ENV),
+        input,
+        timeout,
+        None,
+        EgressError::GhMissing,
+    )
+}
+
+/// Push the plan's branch to the recorded SSH remote.
+pub fn push(plan: &OpenPrPlan) -> Result<Output, EgressError> {
+    let refspec = plan.refspec();
+    git(
+        &plan.top,
+        &[
+            "push",
+            "--no-verify",
+            "--porcelain",
+            "--recurse-submodules=no",
+            "--no-follow-tags",
+            "--signed=no",
+            plan.remote.url.as_str(),
+            refspec.as_str(),
+        ],
+        None,
+        PUSH_TIMEOUT,
+    )
+}
+
+/// Probe the branch on the recorded remote (`git ls-remote --heads`).
+pub fn ls_remote(plan: &OpenPrPlan) -> Result<Output, EgressError> {
+    let reference = format!("refs/heads/{}", plan.branch);
+    git(
+        &plan.top,
+        &[
+            "ls-remote",
+            "--heads",
+            plan.remote.url.as_str(),
+            reference.as_str(),
+        ],
+        None,
+        LS_REMOTE_TIMEOUT,
+    )
+}
+
+/// Check the human's `gh` login before pushing, so a successful push is not
+/// left without a pull request.
+pub fn auth_status() -> Result<Output, EgressError> {
+    gh(
+        &["auth", "status", "--hostname", "github.com"],
+        None,
+        AUTH_TIMEOUT,
+    )
+}
+
+/// Look for an open pull request for the plan's branch.
+pub fn pr_list(plan: &OpenPrPlan) -> Result<Output, EgressError> {
+    let slug = plan.slug();
+    gh(
+        &[
+            "pr",
+            "list",
+            "--repo",
+            slug.as_str(),
+            "--head",
+            plan.branch.as_str(),
+            "--state",
+            "open",
+            "--limit",
+            "1",
+            "--json",
+            "url",
+        ],
+        None,
+        PR_LIST_TIMEOUT,
+    )
+}
+
+/// Create the pull request; the body goes on stdin, never in the argv.
+pub fn pr_create(plan: &OpenPrPlan) -> Result<Output, EgressError> {
+    let slug = plan.slug();
+    let title = format!("--title={}", plan.title);
+    gh(
+        &[
+            "pr",
+            "create",
+            "--repo",
+            slug.as_str(),
+            "--head",
+            plan.branch.as_str(),
+            "--base",
+            plan.base.as_str(),
+            title.as_str(),
+            "--body-file",
+            "-",
+        ],
+        Some(&plan.body),
+        PR_CREATE_TIMEOUT,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skybox_types::{Egress, Field, CAPABILITIES, OPEN_PR};
+
+    /// One implementation per manifest egress variant. The exhaustive match
+    /// is the check: a new [`Egress`] variant stops this file compiling.
+    fn implementation(egress: Egress) -> &'static str {
+        match egress {
+            Egress::GitPushSsh => "push() uses GIT_SAFE_OPTS and the recorded SSH URL",
+            Egress::GithubApi => "gh() is pinned to github.com with prompts disabled",
+        }
+    }
+
+    #[test]
+    fn every_declared_egress_variant_has_an_implementation() {
+        for capability in CAPABILITIES {
+            for egress in capability.egress {
+                assert!(!implementation(*egress).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_open_pr_manifest_matches_the_implemented_egress_set() {
+        assert_eq!(OPEN_PR.egress.len(), 2);
+        assert!(OPEN_PR.egress.contains(&Egress::GitPushSsh));
+        assert!(OPEN_PR.egress.contains(&Egress::GithubApi));
+
+        // `repo` is an agent-side path and never leaves the machine.
+        assert!(OPEN_PR.outbound.contains(&Field::Branch));
+        assert!(OPEN_PR.outbound.contains(&Field::Title));
+        assert!(OPEN_PR.outbound.contains(&Field::Body));
+        assert!(!OPEN_PR.outbound.contains(&Field::Repo));
+    }
+
+    #[test]
+    fn safe_options_are_the_python_list() {
+        assert_eq!(
+            GIT_SAFE_OPTS,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.sshCommand=ssh",
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "core.editor=false",
+                "-c",
+                "core.askPass=/bin/true",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "protocol.file.allow=never",
+            ]
+        );
+    }
+
+    #[test]
+    fn detail_prefers_the_last_stderr_line() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = |stdout: &str, stderr: &str, code: i32| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        };
+        assert_eq!(
+            output("out\n", "first\nerror: nope\n", 1).detail(),
+            "error: nope"
+        );
+        assert_eq!(output("last out\n", "", 1).detail(), "last out");
+        // Python picks stderr when it is non-empty even if it is whitespace,
+        // then falls back to the exit code.
+        assert_eq!(output("last out\n", "  \n", 1).detail(), "exit 1");
+        assert_eq!(output("", "", 3).detail(), "exit 3");
+    }
+}

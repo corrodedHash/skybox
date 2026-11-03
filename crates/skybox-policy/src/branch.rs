@@ -1,0 +1,206 @@
+//! Branch policy: the lexical half. `git check-ref-format --branch` is run by
+//! the bridge (it spawns a process), and its result is passed to
+//! [`validate_branch_with_ref_check`].
+
+use crate::Refusal;
+use crate::MAX_BRANCH;
+use skybox_types::BRANCH_PREFIXES;
+
+/// `^[A-Za-z0-9._/-]+$`: a branch that cannot carry an option or a shell word
+/// into a later command.
+fn is_safe_branch_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'/' | b'-')
+}
+
+/// The pure predicate behind [`validate_branch`].
+pub fn branch_name_is_safe(branch: &str) -> bool {
+    0 < branch.chars().count()
+        && branch.chars().count() <= MAX_BRANCH
+        && !branch.starts_with('-')
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && branch.bytes().all(is_safe_branch_byte)
+        && !branch.contains("..")
+        && !branch.contains("@{")
+}
+
+/// Validate a branch without the `git check-ref-format` step.
+pub fn validate_branch(branch: &str, base: &str) -> Result<(), Refusal> {
+    validate_branch_checks(branch, base, None)
+}
+
+/// Validate a branch, including the bridge's `git check-ref-format --branch`
+/// result. `ref_format_ok == false` keeps the Python message.
+pub fn validate_branch_with_ref_check(
+    branch: &str,
+    base: &str,
+    ref_format_ok: bool,
+) -> Result<(), Refusal> {
+    validate_branch_checks(branch, base, Some(ref_format_ok))
+}
+
+fn validate_branch_checks(
+    branch: &str,
+    base: &str,
+    ref_format_ok: Option<bool>,
+) -> Result<(), Refusal> {
+    if branch.chars().count() > MAX_BRANCH {
+        return Err(Refusal::refused("branch is too long"));
+    }
+    if !branch_name_is_safe(branch) {
+        return Err(invalid_branch(branch));
+    }
+    if ref_format_ok == Some(false) {
+        return Err(invalid_branch(branch));
+    }
+    if branch == base {
+        return Err(Refusal::refused(
+            "refusing to open a PR from the default branch",
+        ));
+    }
+    if !BRANCH_PREFIXES
+        .iter()
+        .any(|prefix| branch.starts_with(prefix))
+    {
+        let allowed = BRANCH_PREFIXES.join(", ");
+        return Err(Refusal::refused(format!(
+            "branch must start with one of: {allowed}"
+        )));
+    }
+    Ok(())
+}
+
+fn invalid_branch(branch: &str) -> Refusal {
+    // Python uses `!r`; `{:?}` keeps the same intent (safe escaping) with
+    // double quotes instead of single quotes.
+    Refusal::refused(format!("invalid branch name: {branch:?}"))
+}
+
+/// The default branch from the bridge's git probes.
+///
+/// `symbolic_ref` is the stdout of
+/// `git symbolic-ref --quiet --short refs/remotes/origin/HEAD` on success.
+/// The fallback order is symbolic ref, `main`, `master`, `main`, as in the
+/// Python bridge.
+pub fn choose_default_branch(
+    symbolic_ref: Option<&str>,
+    has_main: bool,
+    has_master: bool,
+) -> String {
+    if let Some(name) = symbolic_ref {
+        let name = name.trim();
+        let name = name.strip_prefix("origin/").unwrap_or(name);
+        if branch_name_is_safe(name) {
+            return name.to_owned();
+        }
+    }
+    if has_main {
+        return "main".to_owned();
+    }
+    if has_master {
+        return "master".to_owned();
+    }
+    "main".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_every_allowed_prefix() {
+        for prefix in BRANCH_PREFIXES {
+            let branch = format!("{prefix}agent-capabilities");
+            validate_branch(&branch, "main").unwrap_or_else(|err| panic!("{branch}: {err}"));
+            validate_branch_with_ref_check(&branch, "main", true).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_the_default_branch() {
+        let refusal = validate_branch("main", "main").unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "refusing to open a PR from the default branch"
+        );
+    }
+
+    #[test]
+    fn rejects_an_unprefixed_branch() {
+        let refusal = validate_branch("topic/thing", "main").unwrap_err();
+        assert!(refusal
+            .message
+            .starts_with("branch must start with one of:"));
+        assert!(refusal.message.contains("feat/"));
+    }
+
+    #[test]
+    fn rejects_option_like_and_malformed_names() {
+        for branch in [
+            "-feat/x",
+            "/feat/x",
+            "feat/x/",
+            "feat/x..y",
+            "feat/x@{y}",
+            "feat/x y",
+            "feat/x\ny",
+            "feat/x\x7f",
+            "feat/x;rm",
+            "",
+        ] {
+            assert!(
+                validate_branch(branch, "main").is_err(),
+                "{branch:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_name_longer_than_the_limit() {
+        let branch = format!("feat/{}", "a".repeat(MAX_BRANCH));
+        let refusal = validate_branch(&branch, "main").unwrap_err();
+        assert_eq!(refusal.message, "branch is too long");
+        // Exactly at the limit is still fine.
+        let branch = format!("feat/{}", "a".repeat(MAX_BRANCH - "feat/".len()));
+        validate_branch(&branch, "main").unwrap();
+    }
+
+    #[test]
+    fn uses_the_git_ref_check_result() {
+        let refusal = validate_branch_with_ref_check("feat/ok", "main", false).unwrap_err();
+        assert!(refusal.message.starts_with("invalid branch name:"));
+    }
+
+    #[test]
+    fn chooses_the_symbolic_default() {
+        assert_eq!(
+            choose_default_branch(Some("origin/develop\n"), true, true),
+            "develop"
+        );
+        assert_eq!(
+            choose_default_branch(Some("origin/main\n"), false, false),
+            "main"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_main_then_master() {
+        assert_eq!(choose_default_branch(None, true, true), "main");
+        assert_eq!(choose_default_branch(None, false, true), "master");
+        assert_eq!(choose_default_branch(None, false, false), "main");
+        // An unsafe or empty symbolic ref is ignored.
+        assert_eq!(
+            choose_default_branch(Some("origin/-bad\n"), false, true),
+            "master"
+        );
+        assert_eq!(choose_default_branch(Some("  "), true, false), "main");
+    }
+
+    #[test]
+    fn safety_allows_dots_inside_the_name() {
+        assert!(branch_name_is_safe("feat/v1.2.3"));
+        assert!(!branch_name_is_safe("feat/v1..2"));
+        assert!(!branch_name_is_safe("feat/"));
+        assert!(!branch_name_is_safe(""));
+    }
+}

@@ -11,12 +11,7 @@ use std::io::{self, BufRead, Read, Write};
 
 use serde_json::{json, Map, Value};
 
-pub const SUPPORTED_PROTOCOLS: &[&str] = &[
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-    "2025-11-25",
-];
+pub const SUPPORTED_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 pub const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 /// Read one newline-terminated frame, at most `max` bytes of payload.

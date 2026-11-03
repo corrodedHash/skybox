@@ -257,7 +257,6 @@ dependencies = [
  "rustix",
  "serde_json",
  "sha2",
- "skybox-types",
  "tempfile",
 ]
 
@@ -266,6 +265,7 @@ name = "skybox-egress"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "skybox-policy",
  "skybox-types",
  "tempfile",
 ]

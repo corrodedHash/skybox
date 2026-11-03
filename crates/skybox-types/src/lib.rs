@@ -19,7 +19,16 @@ pub mod limits {
 }
 
 pub const BRANCH_PREFIXES: &[&str] = &[
-    "feat/", "fix/", "docs/", "chore/", "refactor/", "test/", "perf/", "build/", "ci/", "style/",
+    "feat/",
+    "fix/",
+    "docs/",
+    "chore/",
+    "refactor/",
+    "test/",
+    "perf/",
+    "build/",
+    "ci/",
+    "style/",
 ];
 
 /// Where a capability can send data. The egress crate implements one function

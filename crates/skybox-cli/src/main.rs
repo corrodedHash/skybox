@@ -1,6 +1,1035 @@
 //! `skybox` — export the cwd to the agent, unmount it, and start the bridge.
+//!
+//! This is a port of `packaging/skybox`. It runs local host commands
+//! (`sudo`, `mount`, `umount`, `curl`, `git`, `setsid`, `opencode`) but never
+//! constructs a shell command line: every argument is an argv element.
+
+#![forbid(unsafe_code)]
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+
+use sha2::{Digest, Sha256};
+
+const SIDECAR: &str = "/run/opencode-agent/server.json";
+const AGENT_USER: &str = "opencode-agent";
+const DEFAULT_BRIDGE: &str = "/usr/bin/skybox-bridge";
+const BUSY_HOLDERS: &str = "__busy-holders";
 
 fn main() {
-    eprintln!("skybox: not implemented yet");
-    std::process::exit(2);
+    let code = match run() {
+        Ok(()) => 0,
+        Err(code) => code,
+    };
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn run() -> Result<(), i32> {
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+
+    if args.first().and_then(|arg| arg.to_str()) == Some(BUSY_HOLDERS) {
+        return busy_holders_command(&args[1..]);
+    }
+
+    let (sidecar, agent_gid) = load_sidecar()?;
+    let Some(agent_uid) = resolve_agent_uid() else {
+        return Err(1);
+    };
+
+    let unmount = args
+        .first()
+        .is_some_and(|arg| arg == OsStr::new("--unmount"));
+    if unmount {
+        args.remove(0);
+    }
+
+    let src = match fs::canonicalize(".") {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("skybox: could not resolve the current directory: {error}");
+            return Err(1);
+        }
+    };
+
+    let mounts = SystemMounts;
+    let choice = resolve_target(&sidecar.projects_root, &src, &mounts);
+
+    if unmount {
+        return unmount_target(&choice.target);
+    }
+
+    if choice.mounted {
+        println!("skybox: already mounted: {}", choice.target.display());
+    } else {
+        mount(
+            &src,
+            &choice.target,
+            &idmap(
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+                agent_uid,
+                agent_gid,
+            ),
+        )?;
+    }
+
+    health_check(&sidecar.url, &sidecar.password)?;
+
+    if ensure_bridges(&sidecar.projects_root, agent_gid) {
+        let bridges = bridges_dir(&sidecar.projects_root);
+        if !record_origin(&bridges, &choice.target, &src) {
+            eprintln!("skybox: could not snapshot the repository remote — open_pr disabled");
+        }
+        start_bridge(&bridges, &sidecar.projects_root, agent_uid, agent_gid);
+    } else {
+        eprintln!(
+            "skybox: could not prepare {} — open_pr disabled",
+            bridges_root(&sidecar.projects_root).display()
+        );
+    }
+
+    exec_opencode(&sidecar.url, &choice.target, &sidecar.password, &args)
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar and identity
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+struct Sidecar {
+    url: String,
+    password: String,
+    projects_root: PathBuf,
+}
+
+/// Parse the service-sidecar JSON. Pure so the shape is testable without
+/// `/run`.
+fn parse_sidecar(text: &str) -> Result<Sidecar, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "expected a JSON object".to_owned())?;
+    let field = |name: &str| -> Result<String, String> {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("missing string field `{name}`"))
+    };
+    Ok(Sidecar {
+        url: field("url")?,
+        password: field("password")?,
+        projects_root: PathBuf::from(field("projects_root")?),
+    })
+}
+
+fn load_sidecar() -> Result<(Sidecar, u32), i32> {
+    let metadata = match fs::metadata(SIDECAR) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => {
+            eprintln!(
+                "skybox: no server sidecar at {SIDECAR} — start the server with: sudo systemctl start opencode-agent"
+            );
+            return Err(1);
+        }
+    };
+    let text = match fs::read_to_string(SIDECAR) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("skybox: could not read server sidecar at {SIDECAR}: {error}");
+            return Err(1);
+        }
+    };
+    let sidecar = parse_sidecar(&text).map_err(|error| {
+        eprintln!("skybox: invalid server sidecar at {SIDECAR}: {error}");
+        1
+    })?;
+    Ok((sidecar, metadata.gid()))
+}
+
+/// `id -u opencode-agent`, falling back to `/etc/passwd` when `id` is not
+/// installed. A failing `id` has already printed its own diagnostic, which is
+/// what the shell script exposed.
+fn resolve_agent_uid() -> Option<u32> {
+    match Command::new("id").arg("-u").arg(AGENT_USER).output() {
+        Ok(output) if output.status.success() => {
+            match String::from_utf8_lossy(&output.stdout).trim().parse() {
+                Ok(uid) => Some(uid),
+                Err(_) => {
+                    eprintln!("skybox: could not parse the uid of {AGENT_USER}");
+                    None
+                }
+            }
+        }
+        Ok(output) => {
+            if output.stderr.is_empty() {
+                eprintln!("skybox: could not resolve the uid of {AGENT_USER}");
+            } else {
+                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            }
+            None
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            match fs::read_to_string("/etc/passwd")
+                .ok()
+                .and_then(|passwd| find_passwd_uid(&passwd, AGENT_USER))
+            {
+                Some(uid) => Some(uid),
+                None => {
+                    eprintln!("skybox: user {AGENT_USER} not found");
+                    None
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("skybox: could not run id: {error}");
+            None
+        }
+    }
+}
+
+fn find_passwd_uid(passwd: &str, name: &str) -> Option<u32> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next()? != name {
+            return None;
+        }
+        let _password = fields.next()?;
+        fields.next()?.parse().ok()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Target selection
+// ---------------------------------------------------------------------------
+
+trait MountProbe {
+    fn is_mountpoint(&self, path: &Path) -> bool;
+    fn mounted_from(&self, target: &Path, src: &Path) -> bool;
+}
+
+struct SystemMounts;
+
+impl MountProbe for SystemMounts {
+    fn is_mountpoint(&self, path: &Path) -> bool {
+        match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(data) => mountinfo_contains(&data, path),
+            Err(_) => false,
+        }
+    }
+
+    fn mounted_from(&self, target: &Path, src: &Path) -> bool {
+        if !self.is_mountpoint(target) {
+            return false;
+        }
+        let (Ok(target), Ok(src)) = (fs::metadata(target), fs::metadata(src)) else {
+            return false;
+        };
+        target.dev() == src.dev() && target.ino() == src.ino()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TargetChoice {
+    target: PathBuf,
+    mounted: bool,
+}
+
+/// `basename(realpath)`, with the reserved names hashed. `worktrees` is the
+/// agent's scratch space and `.bridges` holds the capability sockets; neither
+/// may be a mount target (D8).
+fn target_name(src: &Path) -> OsString {
+    let base = src
+        .file_name()
+        .map(OsStr::to_os_string)
+        .unwrap_or_else(|| OsString::from("/"));
+    if base == OsStr::new("worktrees") || base == OsStr::new(".bridges") {
+        let mut hashed = base;
+        hashed.push(format!("-{}", short_hash(src)));
+        hashed
+    } else {
+        base
+    }
+}
+
+/// Append a basename to the root the way `"$root/$base"` does — a basename of
+/// `/` must not turn the target into `/` itself.
+fn target_path(root: &Path, name: &OsStr) -> PathBuf {
+    if name == OsStr::new("/") {
+        return root.to_path_buf();
+    }
+    let bytes = name.as_bytes();
+    if let Some(relative) = bytes.strip_prefix(b"/") {
+        return root.join(OsStr::from_bytes(relative));
+    }
+    root.join(name)
+}
+
+/// `$root/$base`, or `$root/$base-<sha256[:8]>` when the clean target is
+/// already a mount from another source (D5).
+fn resolve_target(root: &Path, src: &Path, mounts: &impl MountProbe) -> TargetChoice {
+    let base = target_name(src);
+    let mut target = target_path(root, &base);
+
+    if mounts.mounted_from(&target, src) {
+        return TargetChoice {
+            target,
+            mounted: true,
+        };
+    }
+
+    if mounts.is_mountpoint(&target) {
+        let mut hashed = base;
+        hashed.push(format!("-{}", short_hash(src)));
+        target = target_path(root, &hashed);
+        if mounts.mounted_from(&target, src) {
+            return TargetChoice {
+                target,
+                mounted: true,
+            };
+        }
+    }
+
+    TargetChoice {
+        target,
+        mounted: false,
+    }
+}
+
+fn short_hash(src: &Path) -> String {
+    let digest = Sha256::digest(src.as_os_str().as_bytes());
+    hex::encode(digest)[..8].to_owned()
+}
+
+fn mountinfo_paths(data: &str) -> Vec<PathBuf> {
+    data.lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(decode_mountinfo_path)
+        .collect()
+}
+
+fn mountinfo_contains(data: &str, path: &Path) -> bool {
+    mountinfo_paths(data)
+        .iter()
+        .any(|mount| mount.as_path() == path)
+}
+
+/// mountinfo escapes space, tab, newline and backslash as three octal digits.
+fn decode_mountinfo_path(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 3 < bytes.len() {
+            let digits = &bytes[index + 1..index + 4];
+            if digits.iter().all(|byte| (b'0'..=b'7').contains(byte)) {
+                let value = (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0');
+                decoded.push(value);
+                index += 4;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    PathBuf::from(OsString::from_vec(decoded))
+}
+
+/// Both directions, as the kernel stores them: `b:` when the two identities
+/// coincide, otherwise `u:` plus `g:`. The outer gid is the sidecar's gid (the
+/// service's effective `Group=`), never the agent's passwd primary group.
+fn idmap(me_uid: u32, me_gid: u32, agent_uid: u32, agent_gid: u32) -> String {
+    if me_uid == agent_uid && me_gid == agent_gid {
+        format!("b:{me_uid}:{agent_uid}:1")
+    } else {
+        format!("u:{me_uid}:{agent_uid}:1 g:{me_gid}:{agent_gid}:1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mounting
+// ---------------------------------------------------------------------------
+
+fn mount(src: &Path, target: &Path, idmap: &str) -> Result<(), i32> {
+    println!(
+        "skybox: mounting {} for the agent (sudo — one prompt per project)",
+        src.display()
+    );
+
+    let mut mkdir = Command::new("sudo");
+    mkdir.args(["mkdir", "-p"]).arg(target);
+    require_success(&mut mkdir)?;
+
+    let options = format!("bind,nosuid,nodev,X-mount.idmap={idmap}");
+    let mut mount = Command::new("sudo");
+    mount
+        .arg("mount")
+        .arg("-o")
+        .arg(options)
+        .arg(src)
+        .arg(target);
+    require_success(&mut mount)?;
+
+    println!("skybox: mounted: {}", target.display());
+    Ok(())
+}
+
+fn require_success(command: &mut Command) -> Result<(), i32> {
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(exit_code(status)),
+        Err(error) => {
+            eprintln!(
+                "skybox: could not run {}: {error}",
+                command.get_program().to_string_lossy()
+            );
+            Err(127)
+        }
+    }
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
+}
+
+fn unmount_target(target: &Path) -> Result<(), i32> {
+    if !SystemMounts.is_mountpoint(target) {
+        println!("skybox: nothing mounted at {}", target.display());
+        return Ok(());
+    }
+
+    println!("skybox: unmounting {}", target.display());
+    if sudo_umount(target, false) {
+        println!("skybox: unmounted {}", target.display());
+        return Ok(());
+    }
+
+    eprintln!(
+        "skybox: {} is busy — still referenced by:",
+        target.display()
+    );
+    print_busy_holders(target);
+    eprintln!("skybox: falling back to a lazy unmount (umount -l)");
+    if sudo_umount(target, true) {
+        eprintln!(
+            "skybox: lazy-unmounted. NOTE: `umount -l` only detaches the mount from the\n\
+             skybox: namespace — any process listed above keeps the OLD, detached mount,\n\
+             skybox: including its idmap. Re-run `skybox` for a fresh export, but quit or\n\
+             skybox: restart those processes first, or the session will keep using the stale\n\
+             skybox: mount (an old idmap keeps failing file creation with EOVERFLOW)."
+        );
+        Ok(())
+    } else {
+        eprintln!("skybox: lazy unmount failed too — nothing changed");
+        Err(1)
+    }
+}
+
+fn sudo_umount(target: &Path, lazy: bool) -> bool {
+    let mut command = Command::new("sudo");
+    command.arg("umount");
+    if lazy {
+        command.arg("-l");
+    }
+    command.arg(target);
+    match command.status() {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("skybox: could not run sudo: {error}");
+            false
+        }
+    }
+}
+
+/// The holder scan must run as root to see other users' descriptors, so
+/// re-exec ourselves through sudo rather than interpolating the target into a
+/// `sh -c` string.
+fn print_busy_holders(target: &Path) {
+    match std::env::current_exe() {
+        Ok(executable) => {
+            let _ = Command::new("sudo")
+                .arg(executable)
+                .arg(BUSY_HOLDERS)
+                .arg(target)
+                .status();
+        }
+        Err(error) => {
+            eprintln!("skybox: could not locate the skybox binary: {error}");
+            let mut stdout = io::stdout().lock();
+            let _ = scan_holders(target, &mut stdout);
+        }
+    }
+}
+
+fn busy_holders_command(args: &[OsString]) -> Result<(), i32> {
+    let Some(target) = args.first() else {
+        eprintln!("skybox: {BUSY_HOLDERS} requires a target");
+        return Err(2);
+    };
+    let mut stdout = io::stdout().lock();
+    if let Err(error) = scan_holders(Path::new(target), &mut stdout) {
+        eprintln!("skybox: could not scan for mount holders: {error}");
+        return Err(1);
+    }
+    Ok(())
+}
+
+/// Print every process whose cwd, root or open fd resolves to a path under the
+/// target. `fuser -m` cannot do this: a bind mount shares the source's
+/// `st_dev`, so fuser matches the whole filesystem.
+fn scan_holders(target: &Path, out: &mut impl Write) -> io::Result<()> {
+    let mut processes: Vec<(u32, PathBuf)> = fs::read_dir("/proc")?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+                .map(|pid| (pid, entry.path()))
+        })
+        .collect();
+    processes.sort_by_key(|(pid, _)| *pid);
+
+    for (pid, proc_dir) in processes {
+        let cmdline = process_cmdline(&proc_dir);
+        for kind in ["cwd", "root"] {
+            if let Ok(link) = fs::read_link(proc_dir.join(kind)) {
+                if link.starts_with(target) {
+                    writeln!(out, "  pid {pid:<8} {kind:<4} {cmdline}")?;
+                }
+            }
+        }
+
+        let Ok(entries) = fs::read_dir(proc_dir.join("fd")) else {
+            continue;
+        };
+        let mut descriptors: Vec<_> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_str().is_some())
+            .collect();
+        descriptors.sort_by_key(|entry| entry.file_name());
+        for descriptor in descriptors {
+            if let Ok(link) = fs::read_link(descriptor.path()) {
+                if link.starts_with(target) {
+                    writeln!(
+                        out,
+                        "  pid {pid:<8} fd{}  {cmdline}",
+                        descriptor.file_name().to_string_lossy()
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn process_cmdline(proc_dir: &Path) -> String {
+    let Ok(bytes) = fs::read(proc_dir.join("cmdline")) else {
+        return "?".to_owned();
+    };
+    if bytes.is_empty() {
+        return "?".to_owned();
+    }
+    String::from_utf8_lossy(&bytes).replace('\0', " ")
+}
+
+// ---------------------------------------------------------------------------
+// Capability bridge
+// ---------------------------------------------------------------------------
+
+fn bridges_root(projects_root: &Path) -> PathBuf {
+    projects_root.join(".bridges")
+}
+
+fn bridges_dir(projects_root: &Path) -> PathBuf {
+    bridges_root(projects_root).join(rustix::process::geteuid().as_raw().to_string())
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_expected_dir(path: &Path, uid: u32, gid: u32) -> bool {
+    fs::metadata(path)
+        .map(|metadata| {
+            metadata.is_dir()
+                && metadata.uid() == uid
+                && metadata.gid() == gid
+                && metadata.permissions().mode() & 0o7777 == 0o750
+        })
+        .unwrap_or(false)
+}
+
+fn ensure_bridges(projects_root: &Path, agent_gid: u32) -> bool {
+    let root = bridges_root(projects_root);
+    let user = bridges_dir(projects_root);
+    let me = rustix::process::geteuid().as_raw();
+
+    if is_symlink(&root) || is_symlink(&user) {
+        eprintln!(
+            "skybox: {} must not be a symlink — refusing",
+            root.display()
+        );
+        return false;
+    }
+
+    if !is_expected_dir(&root, 0, agent_gid) && !install_dir(&root, "root", agent_gid) {
+        return false;
+    }
+    if !is_expected_dir(&user, me, agent_gid) && !install_dir(&user, &me.to_string(), agent_gid) {
+        return false;
+    }
+    true
+}
+
+fn install_dir(path: &Path, owner: &str, group: u32) -> bool {
+    let mut command = Command::new("sudo");
+    command
+        .args(["install", "-d", "-m", "0750", "-o"])
+        .arg(owner)
+        .args(["-g", &group.to_string()])
+        .arg(path);
+    match command.status() {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("skybox: could not run sudo: {error}");
+            false
+        }
+    }
+}
+
+fn origin_record(source: &str, remote: &str) -> String {
+    format!(
+        "{{\"source\":{},\"remote\":{}}}\n",
+        serde_json::Value::String(source.to_owned()),
+        serde_json::Value::String(remote.to_owned())
+    )
+}
+
+/// Snapshot `remote.origin.url` while *we* read it. `.git/config` lives inside
+/// the export and is therefore agent-writable; the bridge trusts this record
+/// instead. The record lives in the human-owned `.bridges/<uid>/origins`.
+fn record_origin(bridges: &Path, target: &Path, src: &Path) -> bool {
+    let origins = bridges.join("origins");
+    if is_symlink(bridges) || is_symlink(&origins) {
+        return false;
+    }
+    let Some(key) = target.file_name() else {
+        return false;
+    };
+    let Some(source) = src.to_str() else {
+        return false;
+    };
+
+    if fs::create_dir_all(&origins).is_err() {
+        return false;
+    }
+    if fs::set_permissions(&origins, fs::Permissions::from_mode(0o700)).is_err() {
+        return false;
+    }
+
+    let remote = git_remote(src);
+    let record = origins.join(key);
+    let Some(remote) = remote else {
+        return match fs::remove_file(&record) {
+            Ok(()) => true,
+            Err(error) => error.kind() == ErrorKind::NotFound,
+        };
+    };
+
+    let contents = origin_record(source, &remote);
+
+    let mut temporary_name = key.to_os_string();
+    temporary_name.push(".tmp");
+    let temporary = origins.join(temporary_name);
+    let write = || -> io::Result<()> {
+        // `mode(0o600)` is the `umask 077` equivalent for the temporary file;
+        // the rename publishes it at the same mode.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    };
+    if write().is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    if fs::rename(&temporary, &record).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    true
+}
+
+fn git_remote(src: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(src)
+        .args(["config", "--get", "remote.origin.url"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let remote = String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches('\n')
+        .to_owned();
+    if remote.is_empty() {
+        None
+    } else {
+        Some(remote)
+    }
+}
+
+fn start_bridge(bridges: &Path, projects_root: &Path, agent_uid: u32, agent_gid: u32) {
+    let bridge = std::env::var_os("SKYBOX_BRIDGE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BRIDGE));
+    if !is_executable(&bridge) {
+        eprintln!("skybox: {} not found — open_pr disabled", bridge.display());
+        return;
+    }
+
+    let Some(setsid) = find_in_path("setsid") else {
+        eprintln!("skybox: setsid not found — open_pr disabled");
+        return;
+    };
+
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(bridges.join("bridge.log"));
+    let Ok(log) = log else {
+        return;
+    };
+    let Ok(log_error) = log.try_clone() else {
+        return;
+    };
+
+    let pid = std::process::id();
+    let socket = bridges.join(format!("bridge-{pid}.sock"));
+    let mut command = Command::new(setsid);
+    command
+        .arg("--fork")
+        .arg(&bridge)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--allow-uid")
+        .arg(agent_uid.to_string())
+        .arg("--allow-gid")
+        .arg(agent_gid.to_string())
+        .arg("--projects-root")
+        .arg(projects_root)
+        .arg("--parent-pid")
+        .arg(pid.to_string())
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_error));
+
+    // `setsid --fork` exits as soon as the bridge is reparented; reap it so it
+    // does not linger as a zombie after we exec opencode. A failure here only
+    // disables `open_pr`, like the shell's backgrounded subshell.
+    let _ = command.status();
+}
+
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let cwd = std::env::current_dir().ok();
+    std::env::split_paths(&path)
+        .map(|dir| {
+            if dir.is_absolute() {
+                dir
+            } else {
+                cwd.as_ref()
+                    .map(|cwd| cwd.join(&dir))
+                    .unwrap_or_else(|| dir.clone())
+            }
+        })
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+// ---------------------------------------------------------------------------
+// Health check and exec
+// ---------------------------------------------------------------------------
+
+/// `curl` stays the health check for parity with the shipped script: it is a
+/// loopback call, and it is not an HTTP client dependency.
+fn health_check(url: &str, password: &str) -> Result<(), i32> {
+    let code = Command::new("curl")
+        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-u"])
+        .arg(format!("opencode:{password}"))
+        .arg(format!("{url}/api/info"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+
+    if code == "200" {
+        Ok(())
+    } else {
+        eprintln!(
+            "skybox: agent server is not responding — start it with: sudo systemctl start opencode-agent"
+        );
+        Err(1)
+    }
+}
+
+fn exec_opencode(url: &str, target: &Path, password: &str, args: &[OsString]) -> Result<(), i32> {
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+
+    let error = Command::new("opencode")
+        .arg("--server")
+        .arg(url)
+        .arg(target)
+        .args(args)
+        .env("OPENCODE_SERVER_PASSWORD", password)
+        .exec();
+    eprintln!("skybox: could not run opencode: {error}");
+    Err(if error.kind() == ErrorKind::NotFound {
+        127
+    } else {
+        1
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeMounts {
+        mountpoints: Vec<PathBuf>,
+        sources: HashMap<PathBuf, PathBuf>,
+        unreadable: bool,
+    }
+
+    impl MountProbe for FakeMounts {
+        fn is_mountpoint(&self, path: &Path) -> bool {
+            !self.unreadable && self.mountpoints.iter().any(|mount| mount == path)
+        }
+
+        fn mounted_from(&self, target: &Path, src: &Path) -> bool {
+            self.is_mountpoint(target) && self.sources.get(target) == Some(&src.to_path_buf())
+        }
+    }
+
+    #[test]
+    fn target_name_is_the_basename_for_ordinary_projects() {
+        assert_eq!(
+            target_name(Path::new("/home/me/project")),
+            OsString::from("project")
+        );
+    }
+
+    #[test]
+    fn reserved_names_get_a_deterministic_hash_suffix() {
+        for name in ["worktrees", ".bridges"] {
+            let src = PathBuf::from(format!("/home/me/{name}"));
+            let expected = OsString::from(format!("{name}-{}", short_hash(&src)));
+            assert_eq!(target_name(&src), expected);
+            assert_eq!(target_name(&src), expected);
+            assert_eq!(short_hash(&src).len(), 8);
+        }
+    }
+
+    #[test]
+    fn short_hash_is_sha256_of_the_realpath() {
+        assert_eq!(short_hash(Path::new("/home/me/rust")), "328892c7");
+        assert_ne!(
+            short_hash(Path::new("/home/me/rust")),
+            short_hash(Path::new("/home/me/other"))
+        );
+    }
+
+    #[test]
+    fn unmounted_target_is_the_clean_name() {
+        let mounts = FakeMounts::default();
+        let choice = resolve_target(Path::new("/coding"), Path::new("/home/me/rust"), &mounts);
+        assert_eq!(choice.target, PathBuf::from("/coding/rust"));
+        assert!(!choice.mounted);
+    }
+
+    #[test]
+    fn target_mounted_from_this_source_is_reused() {
+        let src = PathBuf::from("/home/me/rust");
+        let target = PathBuf::from("/coding/rust");
+        let mounts = FakeMounts {
+            mountpoints: vec![target.clone()],
+            sources: HashMap::from([(target.clone(), src.clone())]),
+            unreadable: false,
+        };
+        let choice = resolve_target(Path::new("/coding"), &src, &mounts);
+        assert_eq!(choice.target, target);
+        assert!(choice.mounted);
+    }
+
+    #[test]
+    fn collision_switches_to_the_hashed_target() {
+        let src = PathBuf::from("/home/me/rust");
+        let clean = PathBuf::from("/coding/rust");
+        let hashed = PathBuf::from(format!("/coding/rust-{}", short_hash(&src)));
+        let mounts = FakeMounts {
+            mountpoints: vec![clean.clone()],
+            sources: HashMap::from([(clean, PathBuf::from("/home/other/rust"))]),
+            unreadable: false,
+        };
+        let choice = resolve_target(Path::new("/coding"), &src, &mounts);
+        assert_eq!(choice.target, hashed);
+        assert!(!choice.mounted);
+    }
+
+    #[test]
+    fn collision_reuses_a_hashed_target_for_this_source() {
+        let src = PathBuf::from("/home/me/rust");
+        let clean = PathBuf::from("/coding/rust");
+        let hashed = PathBuf::from(format!("/coding/rust-{}", short_hash(&src)));
+        let mounts = FakeMounts {
+            mountpoints: vec![clean.clone(), hashed.clone()],
+            sources: HashMap::from([
+                (clean, PathBuf::from("/home/other/rust")),
+                (hashed.clone(), src.clone()),
+            ]),
+            unreadable: false,
+        };
+        let choice = resolve_target(Path::new("/coding"), &src, &mounts);
+        assert_eq!(choice.target, hashed);
+        assert!(choice.mounted);
+    }
+
+    #[test]
+    fn reserved_names_still_avoid_a_live_collision() {
+        let src = PathBuf::from("/home/me/worktrees");
+        let base = format!("worktrees-{}", short_hash(&src));
+        let clean = PathBuf::from(format!("/coding/{base}"));
+        let hashed = PathBuf::from(format!("/coding/{base}-{}", short_hash(&src)));
+        let mounts = FakeMounts {
+            mountpoints: vec![clean.clone()],
+            sources: HashMap::from([(clean, PathBuf::from("/somewhere/else"))]),
+            unreadable: false,
+        };
+        let choice = resolve_target(Path::new("/coding"), &src, &mounts);
+        assert_eq!(choice.target, hashed);
+        assert!(!choice.mounted);
+    }
+
+    #[test]
+    fn target_path_keeps_a_rooted_basename_inside_the_root() {
+        assert_eq!(
+            target_path(Path::new("/coding"), OsStr::new("project")),
+            PathBuf::from("/coding/project")
+        );
+        assert_eq!(
+            target_path(Path::new("/coding"), OsStr::new("/")),
+            PathBuf::from("/coding")
+        );
+    }
+
+    #[test]
+    fn idmap_uses_b_only_when_both_ids_match() {
+        assert_eq!(idmap(1000, 1000, 1000, 1000), "b:1000:1000:1");
+        assert_eq!(idmap(1000, 1000, 1001, 1000), "u:1000:1001:1 g:1000:1000:1");
+        assert_eq!(idmap(1000, 1000, 1000, 1002), "u:1000:1000:1 g:1000:1002:1");
+        assert_eq!(idmap(0, 0, 1001, 1002), "u:0:1001:1 g:0:1002:1");
+    }
+
+    #[test]
+    fn sidecar_needs_all_three_string_fields() {
+        let parsed = parse_sidecar(
+            r#"{"url":"http://127.0.0.1:4096","password":"secret","projects_root":"/var/lib/opencode-agent/coding"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.url, "http://127.0.0.1:4096");
+        assert_eq!(parsed.password, "secret");
+        assert_eq!(
+            parsed.projects_root,
+            PathBuf::from("/var/lib/opencode-agent/coding")
+        );
+
+        assert!(parse_sidecar("not json").is_err());
+        assert!(parse_sidecar("[]").is_err());
+        assert!(parse_sidecar(r#"{"url":"u","password":"p"}"#).is_err());
+        assert!(parse_sidecar(r#"{"url":null,"password":"p","projects_root":"/c"}"#).is_err());
+    }
+
+    #[test]
+    fn origin_record_is_json_with_escaped_fields() {
+        let record = origin_record(r#"/home/me/"quoted""#, "git@github.com:me/repo.git");
+        let parsed: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(parsed["source"], r#"/home/me/"quoted""#);
+        assert_eq!(parsed["remote"], "git@github.com:me/repo.git");
+        assert!(record.ends_with('\n'));
+    }
+
+    #[test]
+    fn mountinfo_decodes_escaped_paths_without_prefix_matches() {
+        let data = concat!(
+            "36 35 98:0 /mnt1 /var/lib/opencode-agent/coding/rust rw,noatime - ext3 /dev/root rw\n",
+            "37 35 98:0 / /var/lib/opencode-agent/coding/with\\040space rw - ext4 /dev/sda rw\n"
+        );
+        assert!(mountinfo_contains(
+            data,
+            Path::new("/var/lib/opencode-agent/coding/rust")
+        ));
+        assert!(mountinfo_contains(
+            data,
+            Path::new("/var/lib/opencode-agent/coding/with space")
+        ));
+        assert!(!mountinfo_contains(
+            data,
+            Path::new("/var/lib/opencode-agent/coding/rust-extra")
+        ));
+    }
+
+    #[test]
+    fn passwd_uid_is_parsed_by_name() {
+        let passwd =
+            "root:x:0:0::/root:/bin/sh\nopencode-agent:x:953:952::/home/opencode-agent:/bin/sh\n";
+        assert_eq!(find_passwd_uid(passwd, "opencode-agent"), Some(953));
+        assert_eq!(find_passwd_uid(passwd, "missing"), None);
+    }
+
+    #[test]
+    fn holder_scan_matches_the_target_component_wise() {
+        assert!(Path::new("/coding/rust").starts_with(Path::new("/coding/rust")));
+        assert!(Path::new("/coding/rust/src").starts_with(Path::new("/coding/rust")));
+        assert!(!Path::new("/coding/rust-extra").starts_with(Path::new("/coding/rust")));
+    }
+
+    #[test]
+    fn a_missing_binary_is_not_executable() {
+        assert!(!is_executable(Path::new("/definitely/not/a/real/binary")));
+    }
 }
