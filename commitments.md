@@ -8,9 +8,9 @@ Anything without a test or a date is a wish, and wishes start as a question in
 `docs/ideas/`, not here. Contract facts (paths, sidecar, mount mechanism) are in
 `README.md`, and *why* is in `docs/decisions.md` — neither belongs here.
 
-## `1.2.0-1` — install and acceptance pass
+## `1.2.0-3` — install and acceptance pass
 
-- [ ] Build `pkgrel 1` (`makepkg -f` in `packaging/`) and install the tarball on a
+- [ ] Build `pkgrel 3` (`makepkg -f` in `packaging/`) and install the tarball on a
       fresh box, then:
       - unit active; `ls -l /run/opencode-agent/server.json` shows
         `opencode-agent agent-workspace` `0640`
@@ -32,7 +32,7 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] `pacman -R` → no processes, no `/etc/opencode-agent`, no sidecar; package
       dir kept (D6).
 
-## `1.2.0-1` — agent capabilities
+## `1.2.0-3` — agent capabilities
 
 - [ ] In an exported repo, `skybox` creates
       `coding/.bridges/<uid>/bridge-<pid>.sock` (`0660`, you:`agent-workspace`)
@@ -47,12 +47,9 @@ Anything without a test or a date is a wish, and wishes start as a question in
       answers "no skybox bridge" instead of failing the MCP server.
 - [ ] `skybox --unmount` removes the repository from the allowlist immediately;
       `open_pr` then refuses it even though the bridge keeps running.
-
-## `1.2.0-2` — Rust tools
-
-- [ ] Fresh-box acceptance pass from `1.2.0-1` repeated with the Rust
-      binaries; then delete `packaging/skybox_mcp.py`,
-      `packaging/skybox_bridge.py` and `tests/test_*.py`.
+- [ ] After the acceptance pass, delete `packaging/skybox_mcp.py`,
+      `packaging/skybox_bridge.py` and `tests/test_*.py`; `mise run test`
+      already runs the Rust suite.
 
 ## Untested paths
 

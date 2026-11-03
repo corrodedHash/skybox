@@ -7,13 +7,15 @@
 # workspace on /srv, no persisted mounts).
 #
 # The three binaries (`skybox`, `skybox-mcp`, `skybox-bridge`) come from the
-# Rust workspace at the repository root. `scripts/release` packs `Cargo.toml`,
-# `Cargo.lock` and `crates/` into `skybox-$pkgver.tar.gz` before `updpkgsums`;
-# the remaining sources are the plain files next to this PKGBUILD.
+# Rust workspace at the repository root. It cannot be listed in `source=()`:
+# makepkg flattens local entries to their basenames, so a crate tree of
+# `lib.rs` files would collide. `prepare()` copies the workspace from the
+# repository root instead; the remaining sources are plain files next to this
+# PKGBUILD.
 
 pkgname=opencode-skybox
 pkgver=1.2.0
-pkgrel=2
+pkgrel=3
 pkgdesc="OpenCode agent server (systemd service), the skybox client, and a human-owned capability bridge"
 arch=('x86_64' 'aarch64')
 url='https://github.com/corrodedHash/configs'
@@ -26,17 +28,19 @@ optdepends=(
 )
 install=opencode-skybox.install
 source=(
-    "skybox-$pkgver.tar.gz"
     'write-sidecar'
     'opencode-agent.service'
     'opencode-skybox.tmpfiles'
 )
-sha256sums=('586ccfff2b663dd018acf6ba91a292fc5941cf34f5bec9ce0307c52e25999032'
-            '2ecb2bdae3fd319c9fd323ef6620175f969b6a9efd555907316bce96b712b545'
+sha256sums=('2ecb2bdae3fd319c9fd323ef6620175f969b6a9efd555907316bce96b712b545'
             '55a5d490e44ced15f27322a3157781bc77398202ff92c77f78a5e4b8c008abe9'
             '17e2ae47b730e228b254eb963bb61076436196a6f7ce35727c369faa9d039264')
 
 prepare() {
+    rm -rf "$srcdir/skybox-$pkgver"
+    mkdir -p "$srcdir/skybox-$pkgver"
+    cp -a "$startdir/../Cargo.toml" "$startdir/../Cargo.lock" \
+        "$startdir/../crates" "$srcdir/skybox-$pkgver/"
     cd "$srcdir/skybox-$pkgver"
     export CARGO_HOME="$srcdir/cargo-home"
     cargo fetch --locked

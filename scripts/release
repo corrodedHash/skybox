@@ -16,16 +16,5 @@ else
     sed -i "s/^pkgrel=.*/pkgrel=$(( $(sed -n 's/^pkgrel=//p' PKGBUILD) + 1 ))/" PKGBUILD
 fi
 
-# The Rust workspace is a source archive: makepkg flattens local `source=()`
-# entries to their basenames, so the crate tree would collide (many lib.rs).
-pkgver=$(sed -n 's/^pkgver=//p' PKGBUILD)
-root=$(cd .. && pwd)
-tarball="skybox-$pkgver.tar.gz"
-rm -f "$tarball"
-tar --create --gzip --file "$tarball" --directory "$root" \
-    --transform "s,^,skybox-$pkgver/," --sort=name \
-    --exclude='*/target' \
-    Cargo.toml Cargo.lock crates
-
 updpkgsums
 git --no-pager diff --stat PKGBUILD
