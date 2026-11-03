@@ -5,7 +5,8 @@ the agent can be given GitHub PR context at all.
 
 This note is about **read** scope. Write actions — pushing a branch and opening
 a PR — are a different problem because they need a credential that can *do*
-something; the design for those is in `agent-capabilities.md`.
+something; D12 in `docs/decisions.md` and the README "Capabilities" section cover
+the human-owned bridge that now handles them.
 
 Question that started it: *can an agent in a skybox see the PR it is working on,
 but not more, using the `gh` CLI?* Short answer: yes, but the thing that limits

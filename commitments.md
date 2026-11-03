@@ -8,26 +8,45 @@ Anything without a test or a date is a wish, and wishes start as a question in
 `docs/ideas/`, not here. Contract facts (paths, sidecar, mount mechanism) are in
 `README.md`, and *why* is in `docs/decisions.md` — neither belongs here.
 
-## `1.1.0-2` — install and acceptance pass
+## `1.2.0-1` — install and acceptance pass
 
-- [ ] Build `pkgrel 2` (`makepkg -f` in `packaging/`) and install the tarball on a
+- [ ] Build `pkgrel 1` (`makepkg -f` in `packaging/`) and install the tarball on a
       fresh box, then:
       - unit active; `ls -l /run/opencode-agent/server.json` shows
         `opencode-agent agent-workspace` `0640`
       - `id -nG opencode-agent "$USER"` lists `agent-workspace` for both
-      - `ls -ld /var/lib/opencode-agent{,/home,/coding}` → `0750`, `0700`, `0750`
+      - `ls -ld /var/lib/opencode-agent{,/home,/coding}` → `root agent-workspace`
+        `0750`, `opencode-agent opencode-agent` `0700`, `root agent-workspace`
+        `0750`; `coding/worktrees` is `opencode-agent agent-workspace` `0750`
 - [ ] In a project: `skybox` → one sudo prompt → mounted at
       `coding/<basename>`; **idmap both directions** (an agent-side file shows the
       agent's uid:gid; a file created there is stored as you); a second `skybox`
       prints "already mounted"; a second terminal joins the same server.
 - [ ] Basename collision: two projects named `rust` → the second lands at
       `coding/rust-<sha256[:8]>`, and `skybox --unmount` in each directory removes
-      the right mount (D5).
+      the right mount (D5). A project named `worktrees` or `.bridges` is hashed
+      for the same reason.
 - [ ] `pacman -U` over an old-layout install migrates `home` → `home/` before the
       service starts, and a re-run is a no-op.
-- [ ] Reboot → `coding/` empty, `home/` intact.
+- [ ] Reboot → `coding/` empty except the recreated `worktrees/`, `home/` intact.
 - [ ] `pacman -R` → no processes, no `/etc/opencode-agent`, no sidecar; package
       dir kept (D6).
+
+## `1.2.0-1` — agent capabilities
+
+- [ ] In an exported repo, `skybox` creates
+      `coding/.bridges/<uid>/bridge-<pid>.sock` (`0660`, you:`agent-workspace`)
+      and `origins/` (`0700`); `bridge.log` has no startup error.
+- [ ] With the `skybox` MCP entry configured, `open_pr` on a `feat/` branch
+      pushes it and returns a PR URL; a second call returns the same PR.
+- [ ] `open_pr` refuses: a path that is not a live export; a prefixed branch
+      that does not exist locally; the default branch; an existing remote
+      branch at a different commit; a repository-local `url.*` rewrite; a URL
+      that is not a GitHub SSH remote.
+- [ ] Without a bridge (no `skybox` session), the shim still lists `open_pr` and
+      answers "no skybox bridge" instead of failing the MCP server.
+- [ ] `skybox --unmount` removes the repository from the allowlist immediately;
+      `open_pr` then refuses it even though the bridge keeps running.
 
 ## Untested paths
 
@@ -45,3 +64,6 @@ Anything without a test or a date is a wish, and wishes start as a question in
       credentials via
       `sudo -u opencode-agent -H opencode auth login`. Not automated by the
       package — the policy is the guardrail and is meant to be read.
+- [ ] If `open_pr` is wanted: `gh auth login` as yourself, an SSH `origin`, and
+      the `skybox` MCP entry in the agent's `opencode.json` (manual, like the
+      policy).

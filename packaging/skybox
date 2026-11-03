@@ -50,6 +50,11 @@ cfg=/run/opencode-agent/server.json
 url=$(jq -r .url "$cfg")
 pass=$(jq -r .password "$cfg")
 root=$(jq -r .projects_root "$cfg")
+ag_uid=$(id -u "$agent_user")
+# The service's effective gid (Group=agent-workspace), as reported by the
+# sidecar's owner group. The same value is the idmap's outer gid *and* the
+# group that must be able to reach the capability socket.
+ag_gid=$(stat -c '%g' "$cfg")
 
 unmount=0
 [ "${1:-}" = --unmount ] && { unmount=1; shift; }
@@ -57,6 +62,14 @@ unmount=0
 # Deterministic agent-side target for the current directory.
 src=$(realpath "$PWD")
 base=$(basename "$src")
+# `worktrees` is the agent's scratch dir and `.bridges` holds the capability
+# sockets; neither is a mount target. A project with one of those names gets
+# the same deterministic hash suffix a collision would get (D5, D13).
+case "$base" in
+    .bridges|worktrees)
+        base="$base-$(printf '%s' "$src" | sha256sum | cut -c1-8)"
+        ;;
+esac
 target="$root/$base"
 
 # True iff $1 is a mountpoint exposing exactly the directory $2. A bind mount
@@ -116,6 +129,81 @@ busy_holders() {
     ' sh "$1"
 }
 
+# --- capability bridge -----------------------------------------------------
+# The bridge runs as YOU and is the only process holding GitHub authority.
+# The agent talks to it through a socket in a shared directory; the live mount
+# table is the allowlist, so no registration step is needed. `.bridges/` is
+# root-owned and the per-user directory is yours, so the agent can reach the
+# socket but cannot write the state (or a forged remote record) next to it.
+bridges_root="$root/.bridges"
+bridges="$bridges_root/$(id -u)"
+origins="$bridges/origins"
+
+dir_is() {
+    [ -d "$1" ] && [ "$(stat -c '%u:%g:%a' "$1" 2>/dev/null)" = "$2:$3:750" ]
+}
+
+ensure_bridges() {
+    if [ -L "$bridges_root" ] || [ -L "$bridges" ]; then
+        echo "skybox: $bridges_root must not be a symlink — refusing" >&2
+        return 1
+    fi
+    if ! dir_is "$bridges_root" 0 "$ag_gid"; then
+        sudo install -d -m 0750 -o root -g "$ag_gid" "$bridges_root"
+    fi
+    if ! dir_is "$bridges" "$(id -u)" "$ag_gid"; then
+        sudo install -d -m 0750 -o "$(id -u)" -g "$ag_gid" "$bridges"
+    fi
+}
+
+# Snapshot `remote.origin.url` while *we* are reading it. `.git/config` is
+# inside the export, so the agent can edit it; the bridge compares the current
+# value to this record and refuses a remote that changed after the export. The
+# record lives under `bridges` (yours, 0700), which the agent cannot write.
+record_origin() {
+    if [ -L "$bridges" ] || [ -L "$origins" ]; then
+        return 1
+    fi
+    mkdir -p "$origins"
+    chmod 700 "$origins"
+    key=$(basename "$target")
+    remote=$(git -C "$src" config --get remote.origin.url 2>/dev/null || true)
+    if [ -n "$remote" ]; then
+        ( umask 077
+          jq -n --arg source "$src" --arg remote "$remote" \
+              '{source:$source,remote:$remote}' > "$origins/$key.tmp" )
+        mv -f "$origins/$key.tmp" "$origins/$key"
+    else
+        rm -f "$origins/$key"
+    fi
+}
+
+# Start a bridge detached, from / so it does not pin the export, with a
+# private log. The socket name includes this client's PID, so sessions do not
+# fight over one listener; the bridge exits when this `skybox` client does.
+start_bridge() {
+    bridge=${SKYBOX_BRIDGE:-/usr/bin/skybox-bridge}
+    if [ ! -x "$bridge" ]; then
+        echo "skybox: $bridge not found — open_pr disabled" >&2
+        return 0
+    fi
+    if ! command -v setsid >/dev/null 2>&1; then
+        echo "skybox: setsid not found — open_pr disabled" >&2
+        return 0
+    fi
+    (
+        umask 077
+        cd /
+        exec setsid --fork "$bridge" \
+            --socket "$bridges/bridge-$$.sock" \
+            --allow-uid "$ag_uid" \
+            --allow-gid "$ag_gid" \
+            --projects-root "$root" \
+            --parent-pid "$$" \
+            >> "$bridges/bridge.log" 2>&1 < /dev/null
+    ) &
+}
+
 if [ "$unmount" = 1 ]; then
     agent_target || true
     if ! mountpoint -q "$target" 2>/dev/null; then
@@ -164,7 +252,6 @@ else
     # The sidecar is written by write-sidecar as that same runtime identity, so
     # it reports the gid to map — staying in sync with the unit's Group=.
     me_uid=$(id -u);  me_gid=$(id -g)
-    ag_uid=$(id -u "$agent_user");  ag_gid=$(stat -c '%g' "$cfg")
     if [ "$me_uid" = "$ag_uid" ] && [ "$me_gid" = "$ag_gid" ]; then
         idmap="b:$me_uid:$ag_uid:1"
     else
@@ -184,5 +271,16 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -u "opencode:$pass" "$url/api/info
     echo "skybox: agent server is not responding — start it with: sudo systemctl start opencode-agent" >&2
     exit 1
 }
+
+# Optional: bring up the human-owned capability bridge. A failure here only
+# disables `open_pr`; the export itself is already usable.
+if ! ensure_bridges; then
+    echo "skybox: could not prepare $bridges_root — open_pr disabled" >&2
+else
+    if ! record_origin; then
+        echo "skybox: could not snapshot the repository remote — open_pr disabled" >&2
+    fi
+    start_bridge
+fi
 
 exec env OPENCODE_SERVER_PASSWORD="$pass" opencode --server "$url" "$target" "$@"

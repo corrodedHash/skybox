@@ -9,11 +9,19 @@
 # systemd's rm_rf stops at mount points, so it can never delete through a live
 # export.
 
-# Package directory: 0750 so the human (group agent-workspace) can traverse it
-# to reach the coding root, and the agent can own its home and workspace.
-d /var/lib/opencode-agent         0750 opencode-agent agent-workspace
+# Package directory: 0750 root:agent-workspace. It must be root-owned: the
+# agent can create scratch files in its home and in coding/worktrees, but must
+# not be able to rename the mount targets or `.bridges/` that the human's
+# root-side `skybox` relies on.
+d /var/lib/opencode-agent         0750 root       agent-workspace
 # Private agent home: 0700, so the only shared surface below the package dir is
 # coding/. $HOME comes from the passwd entry (SetLoginEnvironment).
 d /var/lib/opencode-agent/home    0700 opencode-agent opencode-agent
-# Shared coding root: 0750 opencode-agent:agent-workspace, flushed at every boot.
-D /var/lib/opencode-agent/coding  0750 opencode-agent agent-workspace
+# Shared coding root: 0750 root:agent-workspace, flushed at every boot. Mount
+# targets are created here by root; the agent can traverse and use the mounted
+# content but cannot replace a target with a symlink before `skybox` mounts it.
+D /var/lib/opencode-agent/coding  0750 root       agent-workspace
+# The agent's writable scratch space (git worktrees, build dirs). It is a
+# subdirectory so the root-owned coding root stays a trustworthy mount-target
+# parent. Recreated after the boot flush above.
+d /var/lib/opencode-agent/coding/worktrees 0750 opencode-agent agent-workspace

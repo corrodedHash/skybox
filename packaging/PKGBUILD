@@ -9,27 +9,37 @@
 # repo later.
 
 pkgname=opencode-skybox
-pkgver=1.1.0
-pkgrel=2
-pkgdesc="OpenCode agent server (systemd service) with the skybox client command"
+pkgver=1.2.0
+pkgrel=1
+pkgdesc="OpenCode agent server (systemd service), the skybox client, and a human-owned capability bridge"
 arch=('any')
 url='https://github.com/corrodedHash/configs'
 license=('MIT')
-depends=('opencode' 'curl' 'jq')
+depends=('opencode' 'curl' 'jq' 'python' 'git')
+optdepends=(
+    'github-cli: create pull requests from the agent through the capability bridge'
+    'openssh: push capability branches over SSH remotes'
+)
 install=opencode-skybox.install
 source=(
     'skybox'
+    'skybox_bridge.py'
+    'skybox_mcp.py'
     'write-sidecar'
     'opencode-agent.service'
     'opencode-skybox.tmpfiles'
 )
-sha256sums=('3290c8610f404b3143530dc9059658d83a751f37b6e9ed909771cb36cbb457ce'
-            '6077a37e2681801636d964fc0c00da7134e1679c4d2b22e8b11db78513c84c2b'
+sha256sums=('80d58323d9961ab26d87161e8f6a563f81188a474a4e3e6b533f84dcc930aa4a'
+            'dcc1210f399929d10eb64cf414d6a0a7fbd232088ec5f248a6ced18c07707780'
+            '72f006de012dfa8e36c491e480be6ea56d625211c5455a86f6a44f4aee3d81f3'
+            '2ecb2bdae3fd319c9fd323ef6620175f969b6a9efd555907316bce96b712b545'
             '55a5d490e44ced15f27322a3157781bc77398202ff92c77f78a5e4b8c008abe9'
-            'b1ec01be5bb3dd2035b11cea5a4580e82a7894ede31585f04fa9ea2fc6af22ef')
+            '17e2ae47b730e228b254eb963bb61076436196a6f7ce35727c369faa9d039264')
 
 package() {
     install -Dm755 "$srcdir/skybox" "$pkgdir/usr/bin/skybox"
+    install -Dm755 "$srcdir/skybox_bridge.py" "$pkgdir/usr/bin/skybox-bridge"
+    install -Dm755 "$srcdir/skybox_mcp.py" "$pkgdir/usr/bin/skybox-mcp"
     install -Dm644 "$srcdir/opencode-agent.service" "$pkgdir/usr/lib/systemd/system/opencode-agent.service"
     install -Dm755 "$srcdir/write-sidecar" "$pkgdir/usr/lib/opencode-agent/write-sidecar"
     install -Dm644 "$srcdir/opencode-skybox.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/opencode-skybox.conf"

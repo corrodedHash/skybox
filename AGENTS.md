@@ -22,6 +22,9 @@ One line each; the ID is where the reasoning is.
   the boundary and it breaks V8/WASM, `hk` and `gdb`. → D2
 - The coding root stays disk-backed at `/var/lib/opencode-agent/coding`,
   flushed by the tmpfiles `D` rule. → D3
+- Mount targets live in the root-owned coding root; only `coding/worktrees/` is
+  agent-writable. A target the agent can replace with a symlink is not a
+  trustworthy allowlist. → D13
 - `packaging/PKGBUILD`'s `pkgver`-`pkgrel` is the only version. → D4
 - `skybox` maps the service's **effective** gid (`Group=`, read from the
   sidecar), never `opencode-agent`'s passwd primary group. Mapping the wrong gid
@@ -33,6 +36,9 @@ One line each; the ID is where the reasoning is.
 - The libvirt domain keeps a `<video>` device. libvirt launches with
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11
+- Capability writes go through `skybox-bridge` only: one validated verb
+  (`open_pr`), argv-only, live-mount allowlist, remote recorded by `skybox`.
+  Never add `gh_api`/`git(args)` or a shell to it. → D12
 
 ## Versioning & releases
 

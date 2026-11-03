@@ -163,6 +163,9 @@ post_install() {
     echo "opencode-skybox: opencode-agent.service enabled and started"
     echo "  add yourself with:  sudo usermod -aG agent-workspace <user>"
     echo "  (effective in new login sessions) — grants sidecar password read"
+    echo "  optional: let the agent open PRs — add the 'skybox' MCP server to"
+    echo "  the agent's opencode.json and run 'gh auth login' as yourself;"
+    echo "  see README.md 'Capabilities'"
 }
 
 post_upgrade() {
