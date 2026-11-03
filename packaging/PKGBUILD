@@ -5,41 +5,54 @@
 # (/usr/bin/skybox), and export projects on demand via a kernel idmapped bind
 # mount (no bindfs/FUSE, no AUR dependency, no /etc/fuse.conf, no shared
 # workspace on /srv, no persisted mounts).
-# Sources are plain files next to this PKGBUILD — they move to their own git
-# repo later.
+#
+# The three binaries (`skybox`, `skybox-mcp`, `skybox-bridge`) come from the
+# Rust workspace at the repository root. `scripts/release` packs `Cargo.toml`,
+# `Cargo.lock` and `crates/` into `skybox-$pkgver.tar.gz` before `updpkgsums`;
+# the remaining sources are the plain files next to this PKGBUILD.
 
 pkgname=opencode-skybox
 pkgver=1.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc="OpenCode agent server (systemd service), the skybox client, and a human-owned capability bridge"
-arch=('any')
+arch=('x86_64' 'aarch64')
 url='https://github.com/corrodedHash/configs'
 license=('MIT')
-depends=('opencode' 'curl' 'jq' 'python' 'git')
+depends=('opencode' 'curl' 'git')
+makedepends=('cargo')
 optdepends=(
     'github-cli: create pull requests from the agent through the capability bridge'
     'openssh: push capability branches over SSH remotes'
 )
 install=opencode-skybox.install
 source=(
-    'skybox'
-    'skybox_bridge.py'
-    'skybox_mcp.py'
+    "skybox-$pkgver.tar.gz"
     'write-sidecar'
     'opencode-agent.service'
     'opencode-skybox.tmpfiles'
 )
-sha256sums=('80d58323d9961ab26d87161e8f6a563f81188a474a4e3e6b533f84dcc930aa4a'
-            'dcc1210f399929d10eb64cf414d6a0a7fbd232088ec5f248a6ced18c07707780'
-            '72f006de012dfa8e36c491e480be6ea56d625211c5455a86f6a44f4aee3d81f3'
+sha256sums=('586ccfff2b663dd018acf6ba91a292fc5941cf34f5bec9ce0307c52e25999032'
             '2ecb2bdae3fd319c9fd323ef6620175f969b6a9efd555907316bce96b712b545'
             '55a5d490e44ced15f27322a3157781bc77398202ff92c77f78a5e4b8c008abe9'
             '17e2ae47b730e228b254eb963bb61076436196a6f7ce35727c369faa9d039264')
 
+prepare() {
+    cd "$srcdir/skybox-$pkgver"
+    export CARGO_HOME="$srcdir/cargo-home"
+    cargo fetch --locked
+}
+
+build() {
+    cd "$srcdir/skybox-$pkgver"
+    export CARGO_HOME="$srcdir/cargo-home"
+    cargo build --release --locked --offline
+}
+
 package() {
-    install -Dm755 "$srcdir/skybox" "$pkgdir/usr/bin/skybox"
-    install -Dm755 "$srcdir/skybox_bridge.py" "$pkgdir/usr/bin/skybox-bridge"
-    install -Dm755 "$srcdir/skybox_mcp.py" "$pkgdir/usr/bin/skybox-mcp"
+    local bin="$srcdir/skybox-$pkgver/target/release"
+    install -Dm755 "$bin/skybox" "$pkgdir/usr/bin/skybox"
+    install -Dm755 "$bin/skybox-mcp" "$pkgdir/usr/bin/skybox-mcp"
+    install -Dm755 "$bin/skybox-bridge" "$pkgdir/usr/bin/skybox-bridge"
     install -Dm644 "$srcdir/opencode-agent.service" "$pkgdir/usr/lib/systemd/system/opencode-agent.service"
     install -Dm755 "$srcdir/write-sidecar" "$pkgdir/usr/lib/opencode-agent/write-sidecar"
     install -Dm644 "$srcdir/opencode-skybox.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/opencode-skybox.conf"

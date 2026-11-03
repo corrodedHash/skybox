@@ -1,4 +1,5 @@
 packaging/*.pkg.tar.zst
+packaging/skybox-*.tar.gz
 __pycache__/
 /vm/target/
 /target/

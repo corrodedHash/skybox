@@ -28,7 +28,12 @@ if grep -RInE 'Command::new|TcpStream|UdpSocket|std::net' \
     flag "agent-side or policy code contains process/network I/O"
 fi
 
-# 3. Only the bridge depends on the egress crate.
+# 3. Only the bridge depends on the egress crate, and it actually does.
+if grep -q 'skybox-egress' crates/skybox-bridge/Cargo.toml; then
+    :
+else
+    flag "skybox-bridge does not depend on skybox-egress"
+fi
 for manifest in crates/*/Cargo.toml; do
     crate=$(basename "$(dirname "$manifest")")
     case "$crate" in
@@ -38,6 +43,12 @@ for manifest in crates/*/Cargo.toml; do
         flag "$crate depends on skybox-egress"
     fi
 done
+
+# 4. The bridge does not spawn children itself; every child comes from egress.
+if grep -RInE 'Command::new|std::process::Command' \
+        crates/skybox-bridge --include='*.rs'; then
+    flag "skybox-bridge spawns a child outside skybox-egress"
+fi
 
 if (( status == 0 )); then
     echo "check-egress: ok"
