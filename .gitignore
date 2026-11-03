@@ -1,2 +1,3 @@
 packaging/*.pkg.tar.zst
 __pycache__/
+/vm/target/

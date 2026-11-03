@@ -1,24 +1,23 @@
-#!/usr/bin/env -S rust-script --force --debug
-#![allow(dead_code)]
-//! vm-down — stop and destroy a libvirt domain and everything its run created.
-//!
-//!   ./vm/bin/vm-down [ID] [--keep] [--force] [--dry-run]
-//!
-//! ID defaults to the last run booted by vm-up. --keep keeps the run directory
-//! (serial log, overlay, rendered domain XML) and the human's copy of the key for
-//! debugging; the agent's key and `ssh vm` entry are removed either way, because
-//! the guest they point at is gone. The libvirt domain is always undefined.
-//!
-//! The work is split into the `STAGES` table below; `main` runs it in order and
-//! the output labels each stage.
-//!
-//! The shebang passes `--force --debug` because rust-script caches a script by
-//! its own contents and does not track `vm/lib/common.rs`. Run the script
-//! directly (`./vm/bin/vm-down`), not through `rust-script vm/bin/vm-down`.
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
-include!("../lib/common.rs");
+use anyhow::{anyhow, bail, Context, Result};
+use tempfile::{Builder, TempDir};
 
-struct Down {
+use crate::cli::DownArgs;
+use crate::config::Config;
+use crate::exec::{
+    elevated, elevated_exists, elevated_read, have, read_text, require_not_root, run as run_command, warm_sudo,
+    write_text,
+};
+use crate::libvirt::{virsh_output, virsh_run, virsh_text};
+use crate::ssh::vm_ssh;
+use crate::values::{fail, strip_block, valid_id};
+
+pub struct Down {
     cfg: Config,
     id: String,
     name: String,
@@ -32,50 +31,27 @@ struct Down {
 }
 
 impl Down {
-    fn parse() -> Result<Option<Self>> {
-        let mut cfg = Config::from_env();
-        let mut id = None;
-        let mut keep = false;
-        let mut force = false;
-        let mut args = env::args().skip(1);
+    pub fn new(cfg: Config, args: DownArgs) -> Result<Self> {
+        let mut cfg = cfg;
+        cfg.dry_run |= args.dry_run;
 
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    usage();
-                    return Ok(None);
-                }
-                "--keep" => keep = true,
-                "--force" => force = true,
-                "--dry-run" => cfg.dry_run = true,
-                flag if flag.starts_with('-') => {
-                    usage();
-                    return Err(Error::new(format!("unknown option: {flag}")));
-                }
-                value => id = Some(value.to_string()),
-            }
-        }
-
-        let id = match id {
+        let id = match args.id {
             Some(id) => id,
             None => {
                 let path = cfg.state.join("last-id");
                 read_text(&path)
-                    .map_err(|_| Error::new("no ID given and no last run recorded"))?
+                    .map_err(|_| anyhow!("no ID given and no last run recorded"))?
                     .trim()
                     .to_string()
             }
         };
         if !valid_id(&id) {
-            return Err(Error::new(format!("bad ID '{id}'")));
+            bail!("bad ID '{id}'");
         }
 
         let run_dir = cfg.runs.join(&id);
         if !run_dir.starts_with(&cfg.runs) || run_dir == cfg.runs {
-            return Err(Error::new(format!(
-                "refusing to touch {}",
-                run_dir.display()
-            )));
+            bail!("refusing to touch {}", run_dir.display());
         }
         let name = format!("{}-{}", cfg.domain_prefix, id);
         let key_dir = cfg.state.join("keys").join(&id);
@@ -88,9 +64,12 @@ impl Down {
                 }
             }
         }
-        let tmp = TempDir::new("opencode-vm-down")?;
+        let tmp = Builder::new()
+            .prefix("opencode-vm-down.")
+            .tempdir()
+            .context("create a temp directory")?;
 
-        Ok(Some(Self {
+        Ok(Self {
             cfg,
             id,
             name,
@@ -98,10 +77,10 @@ impl Down {
             key_dir,
             key,
             port,
-            keep,
-            force,
+            keep: args.keep,
+            force: args.force,
             tmp,
-        }))
+        })
     }
 
     fn banner(&self) {
@@ -109,19 +88,6 @@ impl Down {
         say!("run:    {}", self.id);
         say!("domain: {}", self.name);
     }
-}
-
-fn usage() {
-    println!("usage: ./vm/bin/vm-down [ID] [--keep] [--force] [--dry-run]");
-    println!();
-    println!("  ID         run id (default: the last run booted by vm-up)");
-    println!("  --keep     keep the run directory and the human's copy of the key");
-    println!("  --force    do not try a clean poweroff first");
-    println!("  --dry-run  print the commands instead of running them");
-    println!("  -h, --help");
-    println!();
-    println!("Stages:");
-    println!("  preflight -> domain -> agent access -> files -> last-run marker");
 }
 
 // --- stages ---------------------------------------------------------------
@@ -174,11 +140,11 @@ fn domain(down: &mut Down) -> Result<()> {
             {
                 say!("domain {} is not defined", down.name);
             } else {
-                return Err(Error::new(format!(
+                bail!(
                     "cannot ask libvirt about {}: {}",
                     down.name,
                     stderr.trim()
-                )));
+                );
             }
         }
         Err(error) => return Err(error),
@@ -196,7 +162,7 @@ fn domain(down: &mut Down) -> Result<()> {
                 if current != "running" {
                     break;
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_secs(1));
             }
         }
 
@@ -248,7 +214,7 @@ fn agent_access(down: &mut Down) -> Result<()> {
         let existing = elevated_read(&cfg, &config_path)?;
         let rest = strip_block(&existing);
         if !rest.trim().is_empty() {
-            let staged = down.tmp.join("ssh_config");
+            let staged = down.tmp.path().join("ssh_config");
             write_text(&staged, &rest)?;
             let mut install = elevated(&cfg, "install");
             install
@@ -262,17 +228,17 @@ fn agent_access(down: &mut Down) -> Result<()> {
                 ])
                 .arg(&staged)
                 .arg(&config_path);
-            run(&cfg, &mut install)?;
+            run_command(&cfg, &mut install)?;
         } else {
             let mut remove = elevated(&cfg, "rm");
             remove.arg("-f").arg(&config_path);
-            run(&cfg, &mut remove)?;
+            run_command(&cfg, &mut remove)?;
         }
     }
 
     let mut remove = elevated(&cfg, "rm");
     remove.args(["-rf", "--"]).arg(&cfg.ssh_dir);
-    run(&cfg, &mut remove)
+    run_command(&cfg, &mut remove)
 }
 
 fn files(down: &mut Down) -> Result<()> {
@@ -286,11 +252,11 @@ fn files(down: &mut Down) -> Result<()> {
 
     let mut run_rm = elevated(&cfg, "rm");
     run_rm.args(["-rf", "--"]).arg(&down.run_dir);
-    run(&cfg, &mut run_rm)?;
+    run_command(&cfg, &mut run_rm)?;
 
     let mut key_rm = Command::new("rm");
     key_rm.args(["-rf", "--"]).arg(&down.key_dir);
-    run(&cfg, &mut key_rm)?;
+    run_command(&cfg, &mut key_rm)?;
 
     if !cfg.dry_run {
         say!("destroyed run {}", down.id);
@@ -300,7 +266,10 @@ fn files(down: &mut Down) -> Result<()> {
 
 fn last_marker(down: &mut Down) -> Result<()> {
     if down.cfg.dry_run {
-        detail!("would clear {}", down.cfg.state.join("last-id").display());
+        detail!(
+            "would clear {}",
+            down.cfg.state.join("last-id").display()
+        );
         return Ok(());
     }
 
@@ -321,24 +290,8 @@ const STAGES: &[(&str, fn(&mut Down) -> Result<()>)] = &[
     ("last-run marker", last_marker),
 ];
 
-fn main() -> ExitCode {
-    let mut down = match Down::parse() {
-        Ok(Some(down)) => down,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(error) => return finish(Err(error)),
-    };
+pub fn run(cfg: Config, args: DownArgs) -> Result<()> {
+    let mut down = Down::new(cfg, args)?;
     down.banner();
-
-    let total = STAGES.len();
-    for (index, (name, stage)) in STAGES.iter().enumerate() {
-        say!("[{}/{}] {}", index + 1, total, name);
-        let started = Instant::now();
-        if let Err(error) = stage(&mut down) {
-            detail!("failed after {:.2}s", started.elapsed().as_secs_f64());
-            return finish(Err(error));
-        }
-        detail!("ok ({:.2}s)", started.elapsed().as_secs_f64());
-    }
-
-    ExitCode::SUCCESS
+    crate::ui::run_stages(&mut down, STAGES)
 }

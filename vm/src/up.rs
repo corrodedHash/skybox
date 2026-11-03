@@ -1,121 +1,81 @@
-#!/usr/bin/env -S rust-script --force --debug
-#![allow(dead_code)]
-//! vm-up — boot one disposable Debian guest as a libvirt domain and give the
-//! agent an ssh key.
-//!
-//!   ./vm/bin/vm-up [--id ID] [--port PORT] [--mem SIZE] [--cpus N]
-//!                  [--disk SIZE] [--timeout SECONDS] [--dry-run]
-//!
-//! Run this as your normal user, not with sudo: it promotes only the steps that
-//! need root and keeps the per-run key in your state dir. libvirt owns the QEMU
-//! process from then on. When it finishes, the agent can simply run `ssh vm`.
-//!
-//! The guest is disposable: a qcow2 overlay on a pinned base image, a per-run
-//! cloud-init seed, and a per-run ed25519 key. Nothing is shared with the host.
-//!
-//! The work is split into the `STAGES` table below; `main` runs it in order and
-//! the output labels each stage. Keep stage functions independent: everything a
-//! later stage needs is on `Up`.
-//!
-//! The shebang passes `--force --debug` because rust-script caches a script by
-//! its own contents and does not track `vm/lib/common.rs`. Run the script
-//! directly (`./vm/bin/vm-up`), not through `rust-script vm/bin/vm-up`.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-include!("../lib/common.rs");
+use anyhow::{anyhow, bail, Context, Result};
+use tempfile::{Builder, TempDir};
 
-struct Up {
+use crate::cli::UpArgs;
+use crate::config::{getent_ok, Config};
+use crate::exec::{
+    create_dir_mode, elevated, elevated_as, elevated_exists, elevated_read, have, read_text,
+    require_not_root, run as run_command, set_mode, warm_sudo, write_text,
+};
+use crate::libvirt::{libvirt_socket_active, virsh_ok, virsh_output, virsh_run, virsh_text};
+use crate::ssh::{vm_ssh, vm_ssh_ok};
+use crate::templates::{self, render};
+use crate::values::{
+    default_id, fail, now_iso, port_in_use, qemu_img_is_qcow2, strip_block, to_mb, valid_id,
+    verify_sha512,
+};
+
+pub struct Up {
     cfg: Config,
-    vm_dir: PathBuf,
     id: String,
     name: String,
     run_dir: PathBuf,
     key_dir: PathBuf,
     key: PathBuf,
     tmp: TempDir,
+    port: u16,
+    mem: String,
+    vcpus: String,
+    disk: String,
+    boot_timeout: u64,
     mem_mb: u64,
     pubkey: String,
     boot_start: Option<Instant>,
 }
 
 impl Up {
-    fn new(cfg: Config, id: String) -> Result<Self> {
-        let vm_dir = script_dir()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+    pub fn new(cfg: Config, args: UpArgs) -> Result<Self> {
+        let mut cfg = cfg;
+        cfg.dry_run |= args.dry_run;
+
+        let id = args.id.unwrap_or_else(default_id);
+        if !valid_id(&id) {
+            bail!("bad --id '{id}': use [A-Za-z0-9-], at most 48 chars");
+        }
+
+        let mem_mb = to_mb(&args.mem)?;
         let name = format!("{}-{}", cfg.domain_prefix, id);
         let run_dir = cfg.runs.join(&id);
         let key_dir = cfg.state.join("keys").join(&id);
         let key = key_dir.join("id_ed25519");
-        let mem_mb = cfg.mem_mb()?;
-        let tmp = TempDir::new("opencode-vm")?;
+        let tmp = Builder::new()
+            .prefix("opencode-vm.")
+            .tempdir()
+            .context("create a temp directory")?;
 
         Ok(Self {
             cfg,
-            vm_dir,
             id,
             name,
             run_dir,
             key_dir,
             key,
             tmp,
+            port: args.port,
+            mem: args.mem,
+            vcpus: args.cpus,
+            disk: args.disk,
+            boot_timeout: args.timeout,
             mem_mb,
             pubkey: String::new(),
             boot_start: None,
         })
-    }
-
-    fn parse() -> Result<Option<Self>> {
-        let mut cfg = Config::from_env();
-        let mut id = None;
-        let mut args = env::args().skip(1);
-
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    usage(&cfg);
-                    return Ok(None);
-                }
-                "--dry-run" => cfg.dry_run = true,
-                "--id" => id = Some(next_value(&mut args, "--id")?),
-                _ if arg.starts_with("--id=") => {
-                    id = Some(arg["--id=".len()..].to_string());
-                }
-                "--port" => cfg.ssh_port = parse_port(&next_value(&mut args, "--port")?)?,
-                _ if arg.starts_with("--port=") => {
-                    cfg.ssh_port = parse_port(&arg["--port=".len()..])?;
-                }
-                "--mem" => cfg.mem = next_value(&mut args, "--mem")?,
-                _ if arg.starts_with("--mem=") => cfg.mem = arg["--mem=".len()..].to_string(),
-                "--cpus" => cfg.vcpus = next_value(&mut args, "--cpus")?,
-                _ if arg.starts_with("--cpus=") => {
-                    cfg.vcpus = arg["--cpus=".len()..].to_string();
-                }
-                "--disk" => cfg.disk = next_value(&mut args, "--disk")?,
-                _ if arg.starts_with("--disk=") => {
-                    cfg.disk = arg["--disk=".len()..].to_string();
-                }
-                "--timeout" => {
-                    cfg.boot_timeout = parse_timeout(&next_value(&mut args, "--timeout")?)?;
-                }
-                _ if arg.starts_with("--timeout=") => {
-                    cfg.boot_timeout = parse_timeout(&arg["--timeout=".len()..])?;
-                }
-                _ => {
-                    usage(&cfg);
-                    return Err(Error::new(format!("unknown argument: {arg}")));
-                }
-            }
-        }
-
-        let id = id.unwrap_or_else(default_id);
-        if !valid_id(&id) {
-            return Err(Error::new(format!(
-                "bad --id '{id}': use [A-Za-z0-9-], at most 48 chars"
-            )));
-        }
-
-        Ok(Some(Self::new(cfg, id)?))
     }
 
     fn banner(&self) {
@@ -133,56 +93,8 @@ impl Up {
         say!("agent:  ssh vm");
         say!("human:  sudo -u {} -H ssh vm", self.cfg.agent_user);
         say!("copy:   rsync -az -e ssh ./ vm:/srv/ws/");
-        say!("stop:   ./vm/bin/vm-down");
+        say!("stop:   vm down");
     }
-}
-
-fn usage(cfg: &Config) {
-    println!("usage: ./vm/bin/vm-up [options]");
-    println!();
-    println!("  --id ID         run id, [A-Za-z0-9-] (default: <date>-<random>)");
-    println!(
-        "  --port PORT     host ssh forward (default: {})",
-        cfg.ssh_port
-    );
-    println!(
-        "  --mem SIZE      guest memory, e.g. 4G (default: {})",
-        cfg.mem
-    );
-    println!("  --cpus N        guest vcpus (default: {})", cfg.vcpus);
-    println!("  --disk SIZE     overlay size (default: {})", cfg.disk);
-    println!(
-        "  --timeout SECS  boot timeout (default: {})",
-        cfg.boot_timeout
-    );
-    println!("  --dry-run       print the commands instead of running them");
-    println!("  -h, --help");
-    println!();
-    println!("Stages:");
-    println!("  preflight -> host directories -> base image -> ssh key");
-    println!("  -> cloud-init seed -> run directory -> domain XML");
-    println!("  -> start domain -> wait for ssh -> agent access");
-    println!();
-    println!("After boot:");
-    println!("  ssh vm                  (the agent; key + config installed by this script)");
-    println!("  ./vm/bin/vm-down        (stop and destroy this run)");
-}
-
-fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
-    args.next()
-        .ok_or_else(|| Error::new(format!("{flag} needs a value")))
-}
-
-fn parse_port(value: &str) -> Result<u16> {
-    value
-        .parse()
-        .map_err(|_| Error::new(format!("--port must be a number, got '{value}'")))
-}
-
-fn parse_timeout(value: &str) -> Result<u64> {
-    value
-        .parse()
-        .map_err(|_| Error::new(format!("--timeout must be a number, got '{value}'")))
 }
 
 // --- stages ---------------------------------------------------------------
@@ -252,18 +164,18 @@ fn preflight(up: &mut Up) -> Result<()> {
         fail(
             &cfg,
             format!(
-                "{} already exists — pick another --id or ./vm/bin/vm-down {}",
+                "{} already exists — pick another --id or vm down {}",
                 up.run_dir.display(),
                 up.id
             ),
         )?;
     }
-    if have("ss") && port_in_use(cfg.ssh_port) {
+    if have("ss") && port_in_use(up.port) {
         fail(
             &cfg,
             format!(
                 "port {} is already in use on 127.0.0.1 — use --port",
-                cfg.ssh_port
+                up.port
             ),
         )?;
     }
@@ -274,10 +186,10 @@ fn preflight(up: &mut Up) -> Result<()> {
         // captured calls below.
         warm_sudo(&cfg)?;
         if !virsh_ok(&cfg, &["version"]) {
-            return Err(Error::new(format!(
+            bail!(
                 "cannot talk to {} through sudo — is libvirtd.socket running? (sudo systemctl status libvirtd.socket)",
                 cfg.libvirt_uri
-            )));
+            );
         }
     }
 
@@ -292,14 +204,11 @@ fn preflight(up: &mut Up) -> Result<()> {
     if domain_exists {
         let hint = if cfg.dry_run {
             format!(
-                "domain {} is already defined — ./vm/bin/vm-down {} or sudo virsh undefine {}",
+                "domain {} is already defined — vm down {} or sudo virsh undefine {}",
                 up.name, up.id, up.name
             )
         } else {
-            format!(
-                "domain {} is already defined — ./vm/bin/vm-down {}",
-                up.name, up.id
-            )
+            format!("domain {} is already defined — vm down {}", up.name, up.id)
         };
         fail(&cfg, hint)?;
     }
@@ -314,7 +223,7 @@ fn host_directories(up: &mut Up) -> Result<()> {
         .arg(&cfg.root)
         .arg(&cfg.images)
         .arg(&cfg.runs);
-    run(&cfg, &mut cmd)
+    run_command(&cfg, &mut cmd)
 }
 
 fn base_image(up: &mut Up) -> Result<()> {
@@ -324,10 +233,10 @@ fn base_image(up: &mut Up) -> Result<()> {
         detail!("using {}", cfg.base.display());
         if !cfg.dry_run {
             verify_sha512(&cfg.base, &cfg.base_sha512).map_err(|error| {
-                Error::new(format!(
+                anyhow!(
                     "{} does not match the pin; remove it and re-run ({error})",
                     cfg.base.display()
-                ))
+                )
             })?;
         }
         return Ok(());
@@ -335,7 +244,7 @@ fn base_image(up: &mut Up) -> Result<()> {
 
     detail!("downloading {}", cfg.base_url);
     detail!("({} MiB, sha512 pinned)", cfg.base_size_mib());
-    let download = up.tmp.join("base.qcow2");
+    let download = up.tmp.path().join("base.qcow2");
     let mut curl = Command::new("curl");
     curl.args([
         "-fL",
@@ -348,23 +257,22 @@ fn base_image(up: &mut Up) -> Result<()> {
     ])
     .arg(&download)
     .arg(&cfg.base_url);
-    run(&cfg, &mut curl)?;
+    run_command(&cfg, &mut curl)?;
 
     if cfg.dry_run {
         detail!("+ sha512sum {}", download.display());
         detail!("(compare with the pin)");
     } else {
-        verify_sha512(&download, &cfg.base_sha512).map_err(|error| {
-            Error::new(format!("sha512 mismatch: refusing to install ({error})"))
-        })?;
+        verify_sha512(&download, &cfg.base_sha512)
+            .map_err(|error| anyhow!("sha512 mismatch: refusing to install ({error})"))?;
         if !qemu_img_is_qcow2(&download)? {
-            return Err(Error::new("download is not a qcow2 image"));
+            bail!("download is not a qcow2 image");
         }
     }
 
     let mut install = elevated(&cfg, "install");
     install.args(["-m", "0644"]).arg(&download).arg(&cfg.base);
-    run(&cfg, &mut install)
+    run_command(&cfg, &mut install)
 }
 
 fn ssh_key(up: &mut Up) -> Result<()> {
@@ -387,11 +295,11 @@ fn ssh_key(up: &mut Up) -> Result<()> {
     keygen
         .args(["-q", "-t", "ed25519", "-N", "", "-C", &comment, "-f"])
         .arg(&up.key);
-    run(&cfg, &mut keygen)?;
+    run_command(&cfg, &mut keygen)?;
 
     up.pubkey = read_text(&pub_path)?.trim().to_string();
     if up.pubkey.is_empty() {
-        return Err(Error::new(format!("{} is empty", pub_path.display())));
+        bail!("{} is empty", pub_path.display());
     }
     set_mode(&up.key, 0o600)?;
     set_mode(&pub_path, 0o600)?;
@@ -400,23 +308,21 @@ fn ssh_key(up: &mut Up) -> Result<()> {
 
 fn cloud_init_seed(up: &mut Up) -> Result<()> {
     let cfg = up.cfg.clone();
-    let user_template = read_text(&up.vm_dir.join("cloud-init/user-data.in"))?;
-    let meta_template = read_text(&up.vm_dir.join("cloud-init/meta-data.in"))?;
     let user_data = render(
-        &user_template,
+        templates::USER_DATA,
         &[("ID", up.id.as_str()), ("PUBKEY", up.pubkey.as_str())],
     );
-    let meta_data = render(&meta_template, &[("ID", up.id.as_str())]);
+    let meta_data = render(templates::META_DATA, &[("ID", up.id.as_str())]);
 
-    let user_path = up.tmp.join("user-data");
-    let meta_path = up.tmp.join("meta-data");
-    let seed_path = up.tmp.join("seed.iso");
+    let user_path = up.tmp.path().join("user-data");
+    let meta_path = up.tmp.path().join("meta-data");
+    let seed_path = up.tmp.path().join("seed.iso");
     write_text(&user_path, &user_data)?;
     write_text(&meta_path, &meta_data)?;
 
     let mut seed = Command::new("cloud-localds");
     seed.arg(&seed_path).arg(&user_path).arg(&meta_path);
-    run(&cfg, &mut seed)
+    run_command(&cfg, &mut seed)
 }
 
 fn run_directory(up: &mut Up) -> Result<()> {
@@ -433,51 +339,50 @@ fn run_directory(up: &mut Up) -> Result<()> {
         cfg.qemu_user.as_str(),
     ])
     .arg(&up.run_dir);
-    run(&cfg, &mut dir)?;
+    run_command(&cfg, &mut dir)?;
 
     let mut copy = elevated(&cfg, "install");
     copy.args(["-m", "0644"])
-        .arg(up.tmp.join("seed.iso"))
-        .arg(up.tmp.join("user-data"))
+        .arg(up.tmp.path().join("seed.iso"))
+        .arg(up.tmp.path().join("user-data"))
         .arg(&up.run_dir);
-    run(&cfg, &mut copy)?;
+    run_command(&cfg, &mut copy)?;
 
     let overlay = up.run_dir.join("run.qcow2");
     let mut qemu = elevated_as(&cfg, cfg.qemu_user.as_str(), "qemu-img");
     qemu.args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
         .arg(&cfg.base)
         .arg(&overlay)
-        .arg(&cfg.disk);
-    run(&cfg, &mut qemu)?;
+        .arg(&up.disk);
+    run_command(&cfg, &mut qemu)?;
 
     let meta = format!(
         "id={}\ndomain={}\nssh_port={}\nmem={}\ncreated={}\n",
         up.id,
         up.name,
-        cfg.ssh_port,
-        cfg.mem,
+        up.port,
+        up.mem,
         now_iso()
     );
-    let meta_path = up.tmp.join("meta.env");
+    let meta_path = up.tmp.path().join("meta.env");
     write_text(&meta_path, &meta)?;
     let mut install = elevated(&cfg, "install");
     install
         .args(["-m", "0644"])
         .arg(&meta_path)
         .arg(&up.run_dir);
-    run(&cfg, &mut install)
+    run_command(&cfg, &mut install)
 }
 
 fn domain_xml(up: &mut Up) -> Result<()> {
     let cfg = up.cfg.clone();
-    let template = read_text(&up.vm_dir.join("lib/domain.xml.in"))?;
     let run_dir = up.run_dir.to_string_lossy().into_owned();
-    let port = cfg.ssh_port.to_string();
+    let port = up.port.to_string();
     let memory = up.mem_mb.to_string();
     let soft = ((up.mem_mb + 1024) * 1024).to_string();
     let hard = ((up.mem_mb + 2048) * 1024).to_string();
     let rendered = render(
-        &template,
+        templates::DOMAIN_XML,
         &[
             ("ID", up.id.as_str()),
             ("DOMAIN", up.name.as_str()),
@@ -486,11 +391,11 @@ fn domain_xml(up: &mut Up) -> Result<()> {
             ("MEM_MB", &memory),
             ("SOFT_KB", &soft),
             ("HARD_KB", &hard),
-            ("VCPUS", cfg.vcpus.as_str()),
+            ("VCPUS", up.vcpus.as_str()),
         ],
     );
 
-    let xml_path = up.tmp.join("domain.xml");
+    let xml_path = up.tmp.path().join("domain.xml");
     write_text(&xml_path, &rendered)?;
 
     // No daemon needed: this only checks the rendered file against the schema
@@ -499,11 +404,11 @@ fn domain_xml(up: &mut Up) -> Result<()> {
     if have("virt-xml-validate") {
         let mut validate = Command::new("virt-xml-validate");
         validate.arg(&xml_path).arg("domain");
-        run(&cfg, &mut validate).map_err(|error| {
-            Error::new(format!(
+        run_command(&cfg, &mut validate).map_err(|error| {
+            anyhow!(
                 "rendered {} is not a valid libvirt domain ({error})",
                 xml_path.display()
-            ))
+            )
         })?;
     } else {
         detail!("virt-xml-validate not found; skipping schema check");
@@ -526,9 +431,9 @@ fn start_domain(up: &mut Up) -> Result<()> {
     let mut install = elevated(&cfg, "install");
     install
         .args(["-m", "0644"])
-        .arg(up.tmp.join("domain.xml"))
+        .arg(up.tmp.path().join("domain.xml"))
         .arg(&up.run_dir);
-    run(&cfg, &mut install)?;
+    run_command(&cfg, &mut install)?;
     virsh_run(&cfg, &["define", &domain_arg])?;
     virsh_run(&cfg, &["start", &up.name])?;
 
@@ -542,7 +447,7 @@ fn start_domain(up: &mut Up) -> Result<()> {
     // libvirt returns success only once QEMU is running, but it can still exit
     // a moment later (a bad backing chain, a device failure). One cheap check,
     // while the sudo timestamp is warm, beats waiting out the full timeout.
-    std::thread::sleep(Duration::from_secs(3));
+    thread::sleep(Duration::from_secs(3));
     let state = virsh_text(&cfg, &["domstate", &up.name])
         .map(|text| text.trim().to_string())
         .unwrap_or_default();
@@ -557,11 +462,11 @@ fn start_domain(up: &mut Up) -> Result<()> {
             }
         );
         diagnose_boot(&cfg, &up.name, &up.run_dir);
-        return Err(Error::new(format!(
-            "boot failed; inspect {}, then ./vm/bin/vm-down {} --keep",
+        bail!(
+            "boot failed; inspect {}, then vm down {} --keep",
             up.run_dir.display(),
             up.id
-        )));
+        );
     }
     Ok(())
 }
@@ -572,39 +477,39 @@ fn wait_for_ssh(up: &mut Up) -> Result<()> {
     if cfg.dry_run {
         detail!(
             "would wait up to {}s for ssh on 127.0.0.1:{}",
-            cfg.boot_timeout,
-            cfg.ssh_port
+            up.boot_timeout,
+            up.port
         );
         return Ok(());
     }
 
-    detail!("waiting for ssh (up to {}s)", cfg.boot_timeout);
+    detail!("waiting for ssh (up to {}s)", up.boot_timeout);
     let started = up.boot_start.unwrap_or_else(Instant::now);
-    let deadline = started + Duration::from_secs(cfg.boot_timeout);
+    let deadline = started + Duration::from_secs(up.boot_timeout);
     let mut ready = false;
     while Instant::now() < deadline {
-        if vm_ssh_ok(&up.key, cfg.ssh_port, &["true"]) {
+        if vm_ssh_ok(&up.key, up.port, &["true"]) {
             ready = true;
             break;
         }
-        std::thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_secs(2));
     }
 
     if !ready {
-        warn!("ssh did not answer within {}s", cfg.boot_timeout);
+        warn!("ssh did not answer within {}s", up.boot_timeout);
         diagnose_boot(&cfg, &up.name, &up.run_dir);
-        return Err(Error::new(format!(
-            "boot failed; inspect {}, then ./vm/bin/vm-down {} --keep",
+        bail!(
+            "boot failed; inspect {}, then vm down {} --keep",
             up.run_dir.display(),
             up.id
-        )));
+        );
     }
 
     let elapsed = started.elapsed().as_secs();
     detail!("ssh is up ({}s); waiting for cloud-init", elapsed);
     match vm_ssh(
         &up.key,
-        cfg.ssh_port,
+        up.port,
         &["timeout 240 cloud-init status --wait >/dev/null 2>&1 || true"],
     ) {
         Ok(status) if status.success() => {}
@@ -623,7 +528,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
         warm_sudo(&cfg)?;
     }
 
-    let known_hosts = up.tmp.join("known_hosts");
+    let known_hosts = up.tmp.path().join("known_hosts");
     let strict;
 
     if cfg.dry_run {
@@ -635,12 +540,12 @@ fn agent_access(up: &mut Up) -> Result<()> {
         // run, so the agent's known_hosts is replaced per run rather than
         // accumulated.
         let mut scan = Command::new("ssh-keyscan");
-        let scan_port = cfg.ssh_port.to_string();
+        let scan_port = up.port.to_string();
         scan.args(["-p", scan_port.as_str(), "-t", "ed25519", "127.0.0.1"])
             .stderr(Stdio::null());
         let out = scan
             .output()
-            .map_err(|error| Error::new(format!("ssh-keyscan: {error}")))?;
+            .map_err(|error| anyhow!("ssh-keyscan: {error}"))?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         write_text(&known_hosts, &text)?;
         if text.trim().is_empty() {
@@ -654,7 +559,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
     let block = format!(
         concat!(
             "# >>> opencode-vm >>>\n",
-            "# managed by vm/bin/vm-up; vm/bin/vm-down removes this block\n",
+            "# managed by vm up; vm down removes this block\n",
             "Host vm\n",
             "    HostName 127.0.0.1\n",
             "    Port {}\n",
@@ -666,7 +571,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
             "    LogLevel ERROR\n",
             "# <<< opencode-vm <<<\n",
         ),
-        cfg.ssh_port, strict
+        up.port, strict
     );
 
     // Read the agent's existing config as root (the home is 0700) and prepend
@@ -681,8 +586,8 @@ fn agent_access(up: &mut Up) -> Result<()> {
     let mut config = block;
     config.push_str(&strip_block(&existing));
 
-    let staged_config = up.tmp.join("ssh_config");
-    let staged_status = up.tmp.join("status");
+    let staged_config = up.tmp.path().join("ssh_config");
+    let staged_status = up.tmp.path().join("status");
     write_text(&staged_config, &config)?;
     write_text(
         &staged_status,
@@ -690,7 +595,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
             "id={}\ndomain={}\nssh_port={}\nstarted={}\n",
             up.id,
             up.name,
-            cfg.ssh_port,
+            up.port,
             now_iso()
         ),
     )?;
@@ -707,7 +612,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
     ])
     .arg(cfg.agent_home.join(".ssh"))
     .arg(&cfg.ssh_dir);
-    run(&cfg, &mut dirs)?;
+    run_command(&cfg, &mut dirs)?;
 
     let mut key = elevated(&cfg, "install");
     key.args([
@@ -720,7 +625,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
     ])
     .arg(&up.key)
     .arg(cfg.ssh_dir.join("id_ed25519"));
-    run(&cfg, &mut key)?;
+    run_command(&cfg, &mut key)?;
 
     let mut hosts = elevated(&cfg, "install");
     hosts
@@ -734,7 +639,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
         ])
         .arg(&known_hosts)
         .arg(cfg.ssh_dir.join("known_hosts"));
-    run(&cfg, &mut hosts)?;
+    run_command(&cfg, &mut hosts)?;
 
     let mut status = elevated(&cfg, "install");
     status
@@ -748,7 +653,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
         ])
         .arg(&staged_status)
         .arg(cfg.ssh_dir.join("status"));
-    run(&cfg, &mut status)?;
+    run_command(&cfg, &mut status)?;
 
     let mut config_install = elevated(&cfg, "install");
     config_install
@@ -762,7 +667,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
         ])
         .arg(&staged_config)
         .arg(&config_path);
-    run(&cfg, &mut config_install)
+    run_command(&cfg, &mut config_install)
 }
 
 fn diagnose_boot(cfg: &Config, name: &str, run_dir: &Path) {
@@ -792,25 +697,10 @@ const STAGES: &[(&str, fn(&mut Up) -> Result<()>)] = &[
     ("agent access", agent_access),
 ];
 
-fn main() -> ExitCode {
-    let mut up = match Up::parse() {
-        Ok(Some(up)) => up,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(error) => return finish(Err(error)),
-    };
+pub fn run(cfg: Config, args: UpArgs) -> Result<()> {
+    let mut up = Up::new(cfg, args)?;
     up.banner();
-
-    let total = STAGES.len();
-    for (index, (name, stage)) in STAGES.iter().enumerate() {
-        say!("[{}/{}] {}", index + 1, total, name);
-        let started = Instant::now();
-        if let Err(error) = stage(&mut up) {
-            detail!("failed after {:.2}s", started.elapsed().as_secs_f64());
-            return finish(Err(error));
-        }
-        detail!("ok ({:.2}s)", started.elapsed().as_secs_f64());
-    }
-
+    crate::ui::run_stages(&mut up, STAGES)?;
     up.summary();
-    ExitCode::SUCCESS
+    Ok(())
 }
