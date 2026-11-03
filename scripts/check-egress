@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# check-egress — assert the D14 dependency boundary.
+#
+# Only skybox-bridge may depend on skybox-egress. The agent-side shim, the
+# policy crate and the CLI must never link an HTTP/TLS stack, and the shim and
+# policy must never spawn a process or open a network socket. See
+# docs/architecture.md.
+set -euo pipefail
+cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
+
+status=0
+flag() {
+    echo "check-egress: $*" >&2
+    status=1
+}
+
+# 1. No remote authority outside the bridge.
+for pkg in skybox-types skybox-proto skybox-policy skybox-mcp skybox-cli; do
+    tree=$(cargo tree -p "$pkg" --edges normal 2>/dev/null || true)
+    if grep -Eq 'skybox-egress|reqwest|hyper|rustls|openssl|ureq' <<<"$tree"; then
+        flag "$pkg links skybox-egress or an HTTP/TLS crate"
+    fi
+done
+
+# 2. Agent-side and policy code does no process or network I/O.
+if grep -RInE 'Command::new|TcpStream|UdpSocket|std::net' \
+        crates/skybox-mcp crates/skybox-policy --include='*.rs'; then
+    flag "agent-side or policy code contains process/network I/O"
+fi
+
+# 3. Only the bridge depends on the egress crate.
+for manifest in crates/*/Cargo.toml; do
+    crate=$(basename "$(dirname "$manifest")")
+    case "$crate" in
+        skybox-bridge|skybox-egress) continue ;;
+    esac
+    if grep -q 'skybox-egress' "$manifest"; then
+        flag "$crate depends on skybox-egress"
+    fi
+done
+
+if (( status == 0 )); then
+    echo "check-egress: ok"
+fi
+exit "$status"
