@@ -1,0 +1,109 @@
+#!/usr/bin/env sh
+# vm-down — stop a run and remove everything it created.
+#
+#   ./vm/bin/vm-down [ID] [--keep] [--force] [--dry-run]
+#
+# ID defaults to the last run booted by vm-up. --keep keeps the run directory
+# (serial log, overlay, rendered cloud-init) and the human's copy of the key for
+# debugging; the agent's key and `ssh vm` entry are removed either way, because
+# the guest they point at is gone.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../lib/common.sh"
+
+id= keep=0 force=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --keep) keep=1; shift ;;
+        --force) force=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage_header "$0"; exit 0 ;;
+        -*) die "unknown option: $1" ;;
+        *) id=$1; shift ;;
+    esac
+done
+
+if [ -z "$id" ]; then
+    [ -f "$VM_STATE/last-id" ] || die "no ID given and no last run recorded"
+    id=$(cat "$VM_STATE/last-id")
+fi
+valid_id "$id" || die "bad ID '$id'"
+[ "$(id -u)" -ne 0 ] || die "run as your normal user, not with sudo (it promotes only what it needs)"
+
+case $VM_RUN_DIR/$id in
+    "$VM_RUN_DIR"/*) ;;
+    *) die "refusing to touch $VM_RUN_DIR/$id" ;;
+esac
+run_dir=$VM_RUN_DIR/$id
+unit=opencode-vm-$id
+key_dir=$VM_STATE/keys/$id
+key=$key_dir/id_ed25519
+
+_port=$VM_SSH_PORT
+if [ -r "$run_dir/meta.env" ]; then
+    _port=$(sed -n 's/^ssh_port=//p' "$run_dir/meta.env" | head -n1)
+    [ -n "$_port" ] || _port=$VM_SSH_PORT
+fi
+
+say "stopping $id"
+
+if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    if [ "$force" = 0 ] && [ -f "$key" ]; then
+        # poweroff drops the connection; that is success here.
+        vm_ssh "$key" "$_port" 'sudo -n poweroff' >/dev/null 2>&1 || true
+        say "sent poweroff, waiting"
+        i=0
+        while systemctl is-active --quiet "$unit" 2>/dev/null; do
+            if [ "$i" -ge 30 ]; then break; fi
+            sleep 1
+            i=$((i + 1))
+        done
+    fi
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        say "unit still active — stopping it"
+        run $SUDO systemctl stop "$unit"
+    fi
+else
+    say "unit already inactive"
+fi
+
+# The agent's access is per-run: remove it even with --keep, because there is
+# nothing left to connect to. If the agent's `Host vm` block points at a
+# different run (two guests, `--port`), leave it alone.
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/opencode-vm-down.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+agent_current=
+if [ "$DRY_RUN" = 0 ] && $SUDO test -f "$VM_SSH_DIR/status"; then
+    agent_current=$($SUDO sed -n 's/^id=//p' "$VM_SSH_DIR/status" | head -n1)
+fi
+if [ -n "$agent_current" ] && [ "$agent_current" != "$id" ]; then
+    say "agent access belongs to $agent_current — leaving it in place"
+else
+    if [ "$DRY_RUN" = 0 ] && $SUDO test -f "$VM_AGENT_HOME/.ssh/config"; then
+        $SUDO cat "$VM_AGENT_HOME/.ssh/config" >"$tmp/existing" || true
+        awk '/^# >>> opencode-vm >>>/ { skip=1; next } /^# <<< opencode-vm <<</ { skip=0; next } !skip' \
+            "$tmp/existing" >"$tmp/config" || true
+        if [ -s "$tmp/config" ]; then
+            run $SUDO install -m 0600 -o "$VM_AGENT_USER" -g "$VM_AGENT_USER" \
+                "$tmp/config" "$VM_AGENT_HOME/.ssh/config"
+        else
+            run $SUDO rm -f "$VM_AGENT_HOME/.ssh/config"
+        fi
+    fi
+    run $SUDO rm -rf -- "$VM_SSH_DIR"
+fi
+
+if [ "$keep" = 1 ]; then
+    say "kept: $run_dir"
+    say "kept: $key_dir"
+else
+    run $SUDO rm -rf -- "$run_dir"
+    run rm -rf -- "$key_dir"
+    say "destroyed run $id"
+fi
+
+if [ "$DRY_RUN" = 0 ] && [ -f "$VM_STATE/last-id" ] && [ "$(cat "$VM_STATE/last-id")" = "$id" ]; then
+    rm -f "$VM_STATE/last-id"
+fi

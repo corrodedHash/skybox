@@ -1,0 +1,310 @@
+#!/usr/bin/env sh
+# vm-up — boot one disposable Debian guest and hand the agent an ssh key.
+#
+#   ./vm/bin/vm-up [--id ID] [--port PORT] [--mem SIZE] [--cpus N]
+#                  [--disk SIZE] [--timeout SECONDS] [--dry-run]
+#
+# Run this as your normal user, not with sudo: it promotes only the steps that
+# need root and keeps the per-run key in your state dir. When it finishes, the
+# agent can simply run `ssh vm`.
+#
+# The guest is disposable: a qcow2 overlay on a pinned base image, a per-run
+# cloud-init seed, and a per-run ed25519 key. Nothing is shared with the host.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../lib/common.sh"
+
+usage() {
+    cat <<EOF
+usage: ./vm/bin/vm-up [options]
+
+  --id ID         run id, [A-Za-z0-9-] (default: <date>-<random>)
+  --port PORT     host ssh forward (default: $VM_SSH_PORT)
+  --mem SIZE      guest memory, e.g. 4G (default: $VM_MEM)
+  --cpus N        guest vcpus (default: $VM_VCPUS)
+  --disk SIZE     overlay size (default: $VM_DISK)
+  --timeout SECS  boot timeout (default: $VM_BOOT_TIMEOUT)
+  --dry-run       print the commands instead of running them
+  -h, --help
+
+After boot:
+  ssh vm                  (the agent; key + config installed by this script)
+  ./vm/bin/vm-down        (stop and destroy this run)
+EOF
+}
+
+id=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --id) [ $# -ge 2 ] || die "--id needs a value"; id=$2; shift 2 ;;
+        --id=*) id=${1#--id=}; shift ;;
+        --port) [ $# -ge 2 ] || die "--port needs a value"; VM_SSH_PORT=$2; shift 2 ;;
+        --port=*) VM_SSH_PORT=${1#--port=}; shift ;;
+        --mem) [ $# -ge 2 ] || die "--mem needs a value"; VM_MEM=$2; shift 2 ;;
+        --mem=*) VM_MEM=${1#--mem=}; shift ;;
+        --cpus) [ $# -ge 2 ] || die "--cpus needs a value"; VM_VCPUS=$2; shift 2 ;;
+        --cpus=*) VM_VCPUS=${1#--cpus=}; shift ;;
+        --disk) [ $# -ge 2 ] || die "--disk needs a value"; VM_DISK=$2; shift 2 ;;
+        --disk=*) VM_DISK=${1#--disk=}; shift ;;
+        --timeout) [ $# -ge 2 ] || die "--timeout needs a value"; VM_BOOT_TIMEOUT=$2; shift 2 ;;
+        --timeout=*) VM_BOOT_TIMEOUT=${1#--timeout=}; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; die "unknown argument: $1" ;;
+    esac
+done
+
+[ "$(id -u)" -ne 0 ] || die "run as your normal user, not with sudo (it promotes only what it needs)"
+
+if [ -z "$id" ]; then
+    id="$(date +%Y%m%d-%H%M%S)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+fi
+valid_id "$id" || die "bad --id '$id': use [A-Za-z0-9-], at most 48 chars"
+
+run_dir=$VM_RUN_DIR/$id
+unit=opencode-vm-$id
+key_dir=$VM_STATE/keys/$id
+key=$key_dir/id_ed25519
+mem_mb=$(to_mb "$VM_MEM")
+
+say "run:  $id"
+say "unit: $unit"
+
+# --- preflight -------------------------------------------------------------
+# Read-only, so --dry-run reports the same problems a real run would hit.
+[ -e /dev/kvm ] || fail "/dev/kvm is missing — load kvm_amd/kvm_intel and check that /dev/kvm is not hidden"
+have qemu-system-x86_64 || fail "qemu-system-x86_64 not found — sudo pacman -S --needed qemu-base"
+have qemu-img || fail "qemu-img not found — sudo pacman -S --needed qemu-img"
+have cloud-localds || fail "cloud-localds not found — sudo pacman -S --needed cloud-image-utils"
+have ssh || fail "ssh not found"
+have ssh-keygen || fail "ssh-keygen not found"
+have ssh-keyscan || fail "ssh-keyscan not found"
+getent group kvm >/dev/null 2>&1 || fail "group 'kvm' does not exist"
+getent passwd "$VM_AGENT_USER" >/dev/null 2>&1 \
+    || fail "user '$VM_AGENT_USER' does not exist (is the opencode-agent package installed?)"
+getent passwd "$VM_USER" >/dev/null 2>&1 || have useradd \
+    || fail "user '$VM_USER' does not exist and useradd is not available"
+
+if [ -e "$run_dir" ]; then
+    fail "$run_dir already exists — pick another --id or ./vm/bin/vm-down $id"
+fi
+if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    fail "unit $unit is already running — ./vm/bin/vm-down $id first"
+fi
+if have ss && ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$VM_SSH_PORT$"; then
+    fail "port $VM_SSH_PORT is already in use on 127.0.0.1 — use --port"
+fi
+
+# --- host preparation (idempotent) ----------------------------------------
+run $SUDO install -d -m 0755 -o root -g root "$VM_ROOT" "$VM_IMG_DIR" "$VM_RUN_DIR"
+if ! getent group "$VM_USER" >/dev/null 2>&1; then
+    say "creating system group $VM_USER"
+    run $SUDO groupadd --system "$VM_USER"
+fi
+if ! getent passwd "$VM_USER" >/dev/null 2>&1; then
+    nologin=$(command -v nologin || true)
+    [ -n "$nologin" ] || die "nologin not found"
+    say "creating system user $VM_USER"
+    run $SUDO useradd --system --gid "$VM_USER" --no-create-home --shell "$nologin" \
+        --comment "opencode-vm guest" "$VM_USER"
+fi
+
+# --- base image ------------------------------------------------------------
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/opencode-vm.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+if [ -f "$VM_BASE" ]; then
+    say "base image: $VM_BASE"
+    if [ "$DRY_RUN" = 0 ]; then
+        printf '%s  %s\n' "$VM_BASE_SHA512" "$VM_BASE" | sha512sum -c - >/dev/null \
+            || die "$VM_BASE does not match the pin; remove it and re-run"
+    fi
+else
+    say "downloading $VM_BASE_URL"
+    say "  ($((VM_BASE_SIZE / 1024 / 1024)) MiB, sha512 pinned)"
+    run curl -fL --retry 3 --connect-timeout 15 --progress-bar \
+        -o "$tmp/base.qcow2" "$VM_BASE_URL"
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '+ sha512sum %s (compare with the pin)\n' "$tmp/base.qcow2"
+    else
+        printf '%s  %s\n' "$VM_BASE_SHA512" "$tmp/base.qcow2" | sha512sum -c - \
+            || die "sha512 mismatch: refusing to install (the pin or the mirror changed)"
+        qemu-img info --output=json "$tmp/base.qcow2" | grep -q '"format": "qcow2"' \
+            || die "download is not a qcow2 image"
+    fi
+    run $SUDO install -m 0644 "$tmp/base.qcow2" "$VM_BASE"
+fi
+
+# --- per-run ssh key (the guest gets only the public half) ----------------
+if [ "$DRY_RUN" = 1 ]; then
+    pub='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDryRunDryRunDryRunDryRunDryRunDryRun0 dry-run@vm'
+else
+    umask 077
+    mkdir -p "$key_dir"
+    rm -f "$key" "$key.pub"
+    ssh-keygen -q -t ed25519 -N '' -C "opencode-vm-$id" -f "$key"
+    pub=$(cat "$key.pub")
+    umask 022
+fi
+
+# --- cloud-init seed -------------------------------------------------------
+sed -e "s|@ID@|$id|g" -e "s|@PUBKEY@|$pub|g" \
+    "$here/../cloud-init/user-data.in" >"$tmp/user-data"
+sed -e "s|@ID@|$id|g" \
+    "$here/../cloud-init/meta-data.in" >"$tmp/meta-data"
+
+if [ "$DRY_RUN" = 0 ]; then
+    cloud-localds "$tmp/seed.iso" "$tmp/user-data" "$tmp/meta-data"
+fi
+
+# --- run directory and overlay --------------------------------------------
+run $SUDO install -d -m 0755 -o "$VM_USER" -g "$VM_USER" "$run_dir"
+run $SUDO install -m 0644 "$tmp/seed.iso" "$tmp/user-data" "$run_dir/"
+run $SUDO -u "$VM_USER" qemu-img create -q -f qcow2 -F qcow2 \
+    -b "$VM_BASE" "$run_dir/run.qcow2" "$VM_DISK"
+
+cat >"$tmp/meta.env" <<EOF
+id=$id
+unit=$unit
+ssh_port=$VM_SSH_PORT
+mem=$VM_MEM
+created=$(date -Is)
+EOF
+run $SUDO install -m 0644 "$tmp/meta.env" "$run_dir/meta.env"
+
+# --- start ----------------------------------------------------------------
+# A transient *system* service: QEMU runs as qemu-agent (not you), gets
+# SupplementaryGroups=kvm for /dev/kvm, and lives under a memory cap. The
+# system unit also means the guest does not die with your login session.
+start=$(date +%s)
+run $SUDO systemd-run --system --unit="$unit" --collect \
+    --uid="$VM_USER" --gid="$VM_USER" \
+    -p SupplementaryGroups=kvm \
+    -p "MemoryHigh=$((mem_mb + 1024))M" -p "MemoryMax=$((mem_mb + 2048))M" \
+    -p TasksMax=2048 -p Nice=5 -p OOMPolicy=stop \
+    -- qemu-system-x86_64 \
+    -name "opencode-vm-$id" \
+    -machine q35,accel=kvm \
+    -cpu host -smp "$VM_VCPUS" -m "$VM_MEM" \
+    -device virtio-rng-pci \
+    -drive "file=$run_dir/run.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$run_dir/seed.iso,if=virtio,format=raw,readonly=on" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$VM_SSH_PORT-:22" \
+    -device virtio-net-pci,netdev=n0 \
+    -display none -serial "file:$run_dir/serial.log"
+
+if [ "$DRY_RUN" = 1 ]; then
+    say "would wait up to ${VM_BOOT_TIMEOUT}s for ssh on 127.0.0.1:$VM_SSH_PORT"
+    say "agent: ssh vm"
+    exit 0
+fi
+
+mkdir -p "$VM_STATE"
+printf '%s\n' "$id" >"$VM_STATE/last-id"
+
+# QEMU can refuse to start (KVM denial, bad memory backend); don't wait 5 min.
+sleep 3
+if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+    $SUDO journalctl -u "$unit" -n 30 --no-pager >&2 || true
+    die "unit $unit failed to start — ./vm/bin/vm-down $id"
+fi
+
+# --- wait for ssh ---------------------------------------------------------
+say "waiting for ssh (up to ${VM_BOOT_TIMEOUT}s)"
+deadline=$((start + VM_BOOT_TIMEOUT))
+ready=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    if vm_ssh "$key" "$VM_SSH_PORT" true 2>/dev/null; then
+        ready=1
+        break
+    fi
+    if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+        break
+    fi
+    sleep 2
+done
+
+if [ "$ready" = 0 ]; then
+    warn "ssh did not answer within ${VM_BOOT_TIMEOUT}s"
+    $SUDO journalctl -u "$unit" -n 30 --no-pager >&2 || true
+    if [ -r "$run_dir/serial.log" ]; then
+        echo '--- serial.log (tail) ---' >&2
+        tail -n 30 "$run_dir/serial.log" >&2
+    fi
+    die "boot failed; inspect $run_dir, then ./vm/bin/vm-down $id --keep"
+fi
+
+elapsed=$(( $(date +%s) - start ))
+say "ssh is up (${elapsed}s); waiting for cloud-init"
+vm_ssh "$key" "$VM_SSH_PORT" 'timeout 240 cloud-init status --wait >/dev/null 2>&1 || true' \
+    || warn "cloud-init did not finish cleanly; the guest is still usable"
+
+# --- give the agent the key and an `ssh vm` entry -------------------------
+# Pin the guest's host key. A fresh overlay has a fresh host key every run, so
+# the agent's known_hosts is replaced per run rather than accumulated.
+: >"$tmp/known_hosts"
+ssh-keyscan -p "$VM_SSH_PORT" -t ed25519 127.0.0.1 >"$tmp/known_hosts" 2>/dev/null || true
+
+if [ -s "$tmp/known_hosts" ]; then
+    strict=yes
+else
+    warn "could not read the guest host key; using StrictHostKeyChecking=accept-new"
+    strict=accept-new
+fi
+
+{
+    echo '# >>> opencode-vm >>>'
+    echo '# managed by vm/bin/vm-up; vm/bin/vm-down removes this block'
+    echo 'Host vm'
+    echo '    HostName 127.0.0.1'
+    echo "    Port $VM_SSH_PORT"
+    echo '    User agent'
+    echo '    IdentityFile ~/.ssh/opencode-vm/id_ed25519'
+    echo '    IdentitiesOnly yes'
+    echo "    StrictHostKeyChecking $strict"
+    echo '    UserKnownHostsFile ~/.ssh/opencode-vm/known_hosts'
+    echo '    LogLevel ERROR'
+    echo '# <<< opencode-vm <<<'
+} >"$tmp/block"
+
+# Read the agent's existing config as root (the home is 0700) and prepend our
+# block. Prepending matters: ssh keeps the first value it sees for a keyword.
+: >"$tmp/ssh_config"
+if [ "$DRY_RUN" = 0 ] && $SUDO test -f "$VM_AGENT_HOME/.ssh/config"; then
+    $SUDO cat "$VM_AGENT_HOME/.ssh/config" >"$tmp/existing" || true
+    awk '/^# >>> opencode-vm >>>/ { skip=1; next } /^# <<< opencode-vm <<</ { skip=0; next } !skip' \
+        "$tmp/existing" >"$tmp/rest" || true
+    cat "$tmp/block" >"$tmp/ssh_config"
+    if [ -s "$tmp/rest" ]; then
+        cat "$tmp/rest" >>"$tmp/ssh_config"
+    fi
+else
+    cat "$tmp/block" >"$tmp/ssh_config"
+fi
+
+cat >"$tmp/status" <<EOF
+id=$id
+unit=$unit
+ssh_port=$VM_SSH_PORT
+started=$(date -Is)
+EOF
+
+[ "$DRY_RUN" = 1 ] || $SUDO -v
+run $SUDO install -d -m 0700 -o "$VM_AGENT_USER" -g "$VM_AGENT_USER" \
+    "$VM_AGENT_HOME/.ssh" "$VM_SSH_DIR"
+run $SUDO install -m 0600 -o "$VM_AGENT_USER" -g "$VM_AGENT_USER" \
+    "$key" "$VM_SSH_DIR/id_ed25519"
+run $SUDO install -m 0644 -o "$VM_AGENT_USER" -g "$VM_AGENT_USER" \
+    "$tmp/known_hosts" "$VM_SSH_DIR/known_hosts"
+run $SUDO install -m 0644 -o "$VM_AGENT_USER" -g "$VM_AGENT_USER" \
+    "$tmp/status" "$VM_SSH_DIR/status"
+run $SUDO install -m 0600 -o "$VM_AGENT_USER" -g "$VM_AGENT_USER" \
+    "$tmp/ssh_config" "$VM_AGENT_HOME/.ssh/config"
+
+say ""
+say "ready: opencode-vm-$id"
+say "agent:  ssh vm"
+say "human:  sudo -u $VM_AGENT_USER -H ssh vm"
+say "copy:   rsync -az -e ssh ./ vm:/srv/ws/"
+say "stop:   ./vm/bin/vm-down"

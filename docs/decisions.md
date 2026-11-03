@@ -202,3 +202,49 @@ into a per-user volume where keeping it is not the package's call (D3
 superseded).
 
 **Evidence:** `packaging/opencode-skybox.install` (`pre_remove`/`post_remove`).
+
+---
+
+## D7 — The test VM is a human-booted QEMU guest reached over ssh
+
+**Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
+**Superseded by:** none
+
+**Decision:** `vm/bin/vm-up` boots one pinned Debian 13 genericcloud qcow2 as a
+transient system unit under `qemu-agent` (KVM, 4G, ssh forwarded to
+`127.0.0.1:4097`), renders a per-run NoCloud seed containing a freshly generated
+ed25519 public key, and installs the private half plus a `Host vm` block in
+`opencode-agent`'s home. The agent works in the guest over `ssh vm`; files move
+with `scp`/`rsync`. `vm/bin/vm-down` destroys the overlay and the key.
+
+**Why:**
+
+- **The agent cannot boot it, and that is the point.** Its sandbox hides
+  `/dev/kvm` (`PrivateDevices=`) and has no sudo; loosening that is a bigger
+  change than the problem. A human-run `vm-up` keeps the skybox boundary
+  untouched.
+- **A guest is the cheap answer for work the host should not do.** Docker/podman,
+  system packages and opaque build scripts want root, and inside the guest root
+  is fine. There is no host filesystem to export, no idmap direction and no
+  coding root: the overlay is disposable.
+- **Cloud-init is the whole provisioning surface.** No image build, no relay, no
+  shared folder, no provider or GitHub credential in the box. The only secret
+  the agent holds is a per-run ssh key.
+- **The MVP deliberately opens guest egress** (needed for `apt` and image pulls)
+  and skips the earlier spike's default-deny nft table, relay and LLM shim. It
+  is a test box, not a network jail.
+
+**Rejected for now:** virtiofs/9p host shares (copying is enough), a permanent
+`opencode-vm@.service` (one human-run boot is fine), running the agent *inside*
+the guest (the host-side client/server split stays), and a packaged `vm/`
+(`vm/` is not in `source=()`; no `pkgrel` change).
+
+**Would change if:** copying work in and out becomes the bottleneck (add
+virtiofs), the guest must run untrusted code with a network boundary (restore
+the nft rules), or the agent needs to boot/reboot the guest itself (then expose a
+narrow helper, not `/dev/kvm`).
+
+**Evidence:** `vm/bin/vm-up`, `vm/bin/vm-down`, `vm/cloud-init/`, `vm/README.md`;
+the earlier M0–M1 spike is on `spike/vm-m0-m1`. The base pin is
+`debian-13-genericcloud-amd64-20261103-2651`; its sha512 was checked against
+Debian's `SHA512SUMS` and a full download.

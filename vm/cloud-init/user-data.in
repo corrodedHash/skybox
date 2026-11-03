@@ -1,0 +1,38 @@
+#cloud-config
+# Rendered by vm/bin/vm-up: @ID@ and @PUBKEY@ are substituted per run.
+#
+# The guest is disposable and holds nothing the host trusts, so root inside is
+# explicitly fine: the agent may install packages, break things, or rm -rf /.
+hostname: opencode-vm-@ID@
+fqdn: opencode-vm-@ID@
+prefer_fqdn_over_hostname: false
+
+users:
+  - name: agent
+    gecos: agent
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys:
+      - @PUBKEY@
+
+ssh_pwauth: false
+disable_root: true
+
+# Enough to move work in and out; everything else the agent installs itself.
+package_update: true
+packages:
+  - git
+  - curl
+  - rsync
+  - jq
+
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
+
+runcmd:
+  - [install, -d, -m, '0755', -o, agent, -g, agent, /srv/ws]
+
+final_message: "opencode-vm @ID@: cloud-init done after $UPTIME seconds"

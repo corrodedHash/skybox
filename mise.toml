@@ -1,11 +1,13 @@
 # mise tasks — https://mise.jdx.dev/tasks/
 #
-# Purely a convenience: scripts/release is a standalone script and needs
-# nothing from mise. These tasks only give it a discoverable entry point:
+# Purely a convenience: the scripts are standalone and need nothing from mise.
+# These tasks only give them discoverable entry points:
 #
 #   mise tasks                       # list what is here
 #   mise run release                 # refresh the sums, pkgrel + 1
 #   mise run release --pkgver 1.1.0  # a real version change (resets pkgrel)
+#   mise run vm:up                   # boot the disposable test guest
+#   mise run vm:down                 # stop and destroy it
 #
 # mise runs a task in the directory holding this file and appends everything
 # after the task name to `run`, so arguments reach the script unchanged.
@@ -13,3 +15,11 @@
 [tasks.release]
 description = "Bump pkgver/pkgrel and regenerate sha256sums in packaging/PKGBUILD"
 run = "./scripts/release"
+
+[tasks."vm:up"]
+description = "Boot the disposable test guest and give the agent `ssh vm`"
+run = "./vm/bin/vm-up"
+
+[tasks."vm:down"]
+description = "Stop and destroy a guest (default: the last one)"
+run = "./vm/bin/vm-down"

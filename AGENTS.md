@@ -27,6 +27,9 @@ One line each; the ID is where the reasoning is.
   sidecar), never `opencode-agent`'s passwd primary group. Mapping the wrong gid
   makes every create fail with `EOVERFLOW` while writes keep working. →
   `README.md` "How the export works"
+- The `vm/` guest is a disposable test box, **not** the skybox boundary: no host
+  mounts, no host credentials, one key per run, and `vm-up`/`vm-down` stay
+  human-run (the sandbox has no `/dev/kvm`). → D7
 
 ## Versioning & releases
 
