@@ -39,6 +39,9 @@ One line each; the ID is where the reasoning is.
 - Capability writes go through `skybox-bridge` only: one validated verb
   (`open_pr`), argv-only, live-mount allowlist, remote recorded by `skybox`.
   Never add `gh_api`/`git(args)` or a shell to it. → D12
+- Remote egress lives only in `skybox-egress`, and only `skybox-bridge` may
+  depend on it. `skybox-mcp` and `skybox` stay free of egress, `Command`, and
+  non-AF_UNIX/non-loopback sockets. → D14
 
 ## Versioning & releases
 
@@ -68,6 +71,7 @@ them is what makes docs rot.
 | `AGENTS.md` | how to work here: conventions, invariants (this file) | adding one-line rules |
 | `commitments.md` | work in flight, each with an exit condition | deleting lines |
 | `docs/decisions.md` | `Dn` records: choice, why, what would change it | appending |
+| `docs/architecture.md` | component map: trust zones, crate graph, egress rules | rewriting |
 | `docs/ideas/` | open questions | deleting files |
 
 An idea does not graduate *in place*: it becomes a decision (yes **or** no), or

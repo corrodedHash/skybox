@@ -539,3 +539,49 @@ container (D1 superseded), or the agent's scratch space moves off this tree.
 **Evidence:** `packaging/opencode-skybox.tmpfiles`, `packaging/skybox`,
 `README.md` "How the export works". The failure mode is the same class as D1:
 a path the agent can write is not a boundary.
+
+---
+
+## D14 — The tools are a Rust workspace whose dependency graph encodes egress
+
+**Status:** accepted 2026-11-03, `pkgver 1.2.0` · **Superseded by:** none
+
+**Decision:** `skybox`, `skybox-mcp` and `skybox-bridge` are binaries in one
+Cargo workspace. Remote egress is confined to `skybox-egress`, and only
+`skybox-bridge` may depend on that crate. The agent-side `skybox-mcp` and the
+human-side `skybox` have no egress dependency: no `skybox-egress`, no HTTP/TLS
+crate, no `Command`, and no socket other than AF_UNIX (the shim) or loopback
+(the health check). Policy lives in a pure `skybox-policy` crate; the bridge
+turns a validated request into an immutable plan and `skybox-egress` turns that
+plan into argv. The workspace has separate binaries, not one multicall binary,
+so the agent-side process cannot link the egress code even by accident.
+
+**Why:**
+
+- **The Python split was a process boundary with nothing in the code layout
+  enforcing it.** A future edit could add a `gh` call to the shim and every
+  existing test would still pass. The Cargo graph makes "which binary can cause
+  a GitHub request" a property you can review in `Cargo.toml` and check with
+  `cargo tree`.
+- **The egress surface is the part that must stay small.** D12 already says the
+  bridge is not a `gh`/`git` passthrough. One crate that names every remote
+  destination, plus one manifest listing each verb's outbound fields, keeps that
+  decision visible when a new capability is proposed.
+- **Rust removes the interpreter without growing the trust surface.** The
+  programs are blocking, line-oriented and stdlib-sized; `git`/`gh` stay
+  external, so the package does not gain an HTTP client. `serde_json` also
+  replaces the `jq` calls in `skybox`.
+
+**Rejected:** keeping Python (no structural egress check; the split stays a
+convention); one multicall binary (the agent-side process would link the egress
+code); moving the policy into `skybox-bridge` (it would need a sandbox to test);
+rewriting `gh` as an HTTP client (larger attack surface, worse auth parity).
+
+**Would change if:** the shim disappears because OpenCode grows native
+per-session host tools (D12's would-change clause), or the egress verbs grow
+enough that the executor should be a separate process or service. Neither
+changes the rule that agent-side code must not link remote authority.
+
+**Evidence:** `docs/architecture.md`; the Cargo workspace under `crates/`; the
+Python files this replaces (`packaging/skybox_mcp.py`,
+`packaging/skybox_bridge.py`).
