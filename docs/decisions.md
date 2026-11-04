@@ -202,3 +202,242 @@ into a per-user volume where keeping it is not the package's call (D3
 superseded).
 
 **Evidence:** `packaging/opencode-skybox.install` (`pre_remove`/`post_remove`).
+
+---
+
+## D7 — The test VM is a human-booted QEMU guest reached over ssh
+
+**Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
+**Superseded by:** D8
+
+**Decision:** `vm/bin/vm-up` boots one pinned Debian 13 genericcloud qcow2 as a
+transient system unit under `qemu-agent` (KVM, 4G, ssh forwarded to
+`127.0.0.1:4097`), renders a per-run NoCloud seed containing a freshly generated
+ed25519 public key, and installs the private half plus a `Host vm` block in
+`opencode-agent`'s home. The agent works in the guest over `ssh vm`; files move
+with `scp`/`rsync`. `vm/bin/vm-down` destroys the overlay and the key.
+
+**Why:**
+
+- **The agent cannot boot it, and that is the point.** Its sandbox hides
+  `/dev/kvm` (`PrivateDevices=`) and has no sudo; loosening that is a bigger
+  change than the problem. A human-run `vm-up` keeps the skybox boundary
+  untouched.
+- **A guest is the cheap answer for work the host should not do.** Docker/podman,
+  system packages and opaque build scripts want root, and inside the guest root
+  is fine. There is no host filesystem to export, no idmap direction and no
+  coding root: the overlay is disposable.
+- **Cloud-init is the whole provisioning surface.** No image build, no relay, no
+  shared folder, no provider or GitHub credential in the box. The only secret
+  the agent holds is a per-run ssh key.
+- **The MVP deliberately opens guest egress** (needed for `apt` and image pulls)
+  and skips the earlier spike's default-deny nft table, relay and LLM shim. It
+  is a test box, not a network jail.
+
+**Rejected for now:** virtiofs/9p host shares (copying is enough), a permanent
+`opencode-vm@.service` (one human-run boot is fine), running the agent *inside*
+the guest (the host-side client/server split stays), and a packaged `vm/`
+(`vm/` is not in `source=()`; no `pkgrel` change).
+
+**Would change if:** copying work in and out becomes the bottleneck (add
+virtiofs), the guest must run untrusted code with a network boundary (restore
+the nft rules), or the agent needs to boot/reboot the guest itself (then expose a
+narrow helper, not `/dev/kvm`).
+
+**Evidence:** `vm/bin/vm-up`, `vm/bin/vm-down`, `vm/cloud-init/`, `vm/README.md`;
+the earlier M0–M1 spike is on `spike/vm-m0-m1`. The base pin is
+`debian-13-genericcloud-amd64-20261103-2651`; its sha512 was checked against
+Debian's `SHA512SUMS` and a full download.
+
+---
+
+## D8 — The guest is a libvirt domain, not a hand-rolled QEMU process
+
+**Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
+**Superseded by:** none
+
+**Decision:** `vm up` renders `vm/templates/domain.xml.in` and runs `virsh define`
++ `virsh start` on `qemu:///system` through sudo. QEMU runs as libvirt's own role
+account, `libvirt-qemu`. `vm down` powers the guest off, destroys and undefines
+the domain, and removes the run dir and the per-run key. No `systemd-run`, no
+`qemu-agent` account, no `libvirt` group membership. Everything D7 decided about
+the guest itself still holds: disposable overlay on a pinned image, per-run
+NoCloud seed and ed25519 key, `ssh vm` for the agent, human-run boot.
+
+**Why:**
+
+- **The third account was the objection, and libvirt already has one.** On this
+  host `libvirt-qemu` is `nologin`, has no home, and is a member of `kvm` — the
+  exact shape of `qemu-agent`, created by a package the host already trusts.
+  Reusing it adds no passwd entry and nothing to maintain, and the guest still
+  cannot run as the human (the review gate depends on that).
+- **libvirt does what the transient unit was doing, better.** A uid, a cgroup
+  (`memtune` soft/hard limits), a lifetime owned by `libvirtd` rather than the
+  human's shell, a serial console that is just a file, and one object to delete
+  (`virsh undefine`). The launch becomes two `virsh` calls plus a rendered
+  domain XML, and that XML is the one place the guest is described. What is
+  lost is systemd's `TasksMax`, `Nice` and `OOMPolicy=stop`: the guest kernel
+  already contains its own tasks, and `hard_limit` is what protects the host.
+- **The host already had the daemon.** `libvirtd.socket` was already enabled on
+  this host, so "run a daemon" was not a new cost here (the package does not
+  enable it by default, so `vm up` checks and names the command). `sudo virsh`
+  needs no `libvirt` group and no polkit rule, and is less privilege than the
+  group.
+- **passt carries the forward without host network state.** `portForward` on a
+  `<interface type='user'>` exists only for the passt backend (libvirt does not
+  emit QEMU's `hostfwd` for SLIRP), so the XML sets `<backend type='passt'/>`.
+  That costs one more package, but it gives `127.0.0.1:4097 -> :22` with no
+  bridge, no dnsmasq, and no root-owned network, and passt itself runs as the
+  qemu user.
+
+**Rejected:**
+
+- **`qemu:///session` (run as the human).** Simplest — no sudo at all — but a
+  guest escape would hold the human's ssh keys, and the review gate in
+  `docs/ideas/vm-boundary.md` §5 assumes the push key never enters the guest's
+  blast radius. The spike rejected `--user` for nft `skuid` reasons that no
+  longer apply; the blast-radius reason does.
+- **Joining the `libvirt` group.** Root-equivalent, and unnecessary when sudo
+  already works.
+- **Keeping `qemu-agent`.** It works, but it is a second hypervisor account for
+  no added boundary.
+- **`DynamicUser=yes` or `nobody`.** Both are account-free, but the dynamic uid
+  needs a shipped unit template and a state-directory dance to place the
+  overlay, and `nobody` is a shared uid that systemd flags. libvirt already did
+  this work.
+
+**Would change if:** libvirt is not wanted on the host at all, in which case a
+system template unit with `DynamicUser=yes` is the account-free fallback; or
+user-mode networking cannot carry the boundary the earlier spike wanted, in
+which case the template unit and the nft rules come back together.
+
+**Evidence:** `vm/templates/domain.xml.in` (checked with `virt-xml-validate`),
+`vm/src/up.rs`, `vm/src/down.rs`, `vm/README.md`; `/usr/lib/sysusers.d/libvirt-qemu.conf`
+(`u! libvirt-qemu ...`, `m libvirt-qemu kvm`); `libvirt-qemu` in
+`/etc/passwd` on this host; libvirt 12.9, and `formatdomain.html` documenting
+`<portForward>` under the passt backend rather than SLIRP.
+
+---
+
+## D9 — The VM bins are rust-script programs with named stages
+
+**Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
+**Superseded by:** D10
+
+**Decision:** `vm/bin/vm-up` and `vm/bin/vm-down` are Rust scripts run by
+`rust-script`, with no build step and no installed binary. Each bin has a `STAGES`
+table of named stages (`preflight`, `base image`, `start domain`, …); each stage
+is a function over the run context, and the output prints `[n/N] <stage>` plus a
+timing line. Configuration, command plumbing and the shared helpers live in
+`vm/lib/common.rs`, included by both bins.
+
+**Why:**
+
+- **The stages were already there, but only in comments and variable names.**
+  The shell script was one long `set -eu` body with section comments; a failure
+  printed the failing command but not which phase it belonged to, and
+  `--dry-run` mixed planned commands with prose. The stage table makes the order
+  reviewable in one place and the output names the phase.
+- **Rust removes the shell's quoting and error-handling traps** without adding a
+  package: a `Command` argument vector has no word splitting, `Result` makes
+  every `|| die` explicit, and template substitution is `String::replace`
+  instead of `sed` with `|` delimiters.
+- **`rust-script` keeps the "no build, no install" property.** A compiled binary
+  would need a `Cargo.toml`, a build step and an install path; `vm/` is
+  deliberately unpackaged (D7). `rust-script` adds one host package, next to the
+  `rust` toolchain it already needs.
+
+**Rejected:**
+
+- **Keep POSIX sh.** It works, but the stage structure stays implicit and the
+  new stages would add more `if` nesting to a 300-line function.
+- **A shared library crate with a path dependency.** Cargo resolves it, but
+  `rust-script` caches the script by its own bytes and keeps running the old
+  library after an edit. `--force` on each run (the shebang) is the smaller fix;
+  duplicating `common.rs` in both bins was the other option.
+- **A single `vm` script with `vm-up`/`vm-down` symlinks.** It would avoid the
+  include and the forced rebuild, but hides two entry points behind `argv[0]`
+  dispatch and makes the bins less obvious.
+
+**Would change if:** `rust`/`cargo` is not acceptable on the host, or
+`rust-script`'s compile cost stops being worth it; then the fallback is a small
+compiled binary or a return to sh.
+
+**Evidence:** `vm/bin/vm-up`, `vm/bin/vm-down` (stage tables),
+`vm/lib/common.rs`; `./vm/bin/vm-up --dry-run` output.
+
+---
+
+## D10 — The VM is one Cargo binary with `up`/`down` subcommands
+
+**Status:** accepted 2026-11-04, `vm/` MVP (unpackaged) · **Supersedes:** D9
+
+**Decision:** `vm/` is a normal Cargo project: one binary `vm` with `up` and
+`down` subcommands, dependencies in `Cargo.toml` (clap, anyhow, sha2, tempfile,
+…), and the cloud-init/domain templates embedded with `include_str!` and
+rendered in-process. The build is `cargo build --release` (or
+`mise run vm:build`); `Cargo.lock` is committed and `vm/target/` is ignored.
+`vm/` stays unpackaged.
+
+**Why:**
+
+- **`rust-script`'s cache was the problem, not a cost.** It keyed on the
+  script's own bytes, so an edit to the included `common.rs` kept running stale
+  code unless every invocation passed `--force --debug`. A real crate rebuilds
+  when anything changes, once.
+- **The work had outgrown scripts.** Argument parsing, `Result` plumbing,
+  checksum verification and temp-directory handling were hand-written in
+  `common.rs`; clap, `anyhow`, `sha2` and `tempfile` replace them with code the
+  compiler and `cargo test` can check.
+- **Two entry points are now explicit.** `src/up.rs` and `src/down.rs` own
+  their stage tables; a Cargo binary makes the split visible instead of an
+  `include!` shared by two scripts. `cargo test` covers id/size parsing, the
+  managed ssh block and the templates.
+- **Embedded templates keep the binary relocatable** and let the rendered
+  domain XML be tested without a host file to find.
+
+**Rejected:** keeping `rust-script` (stale-cache workaround, no tests, a
+1k-line "script"); a `vm` wrapper dispatching on `argv[0]` (hides the
+subcommands); packaging the binary (still unpackaged, D7/D8).
+
+**Would change if:** `vm/` becomes packaged (then the build and install move
+into the PKGBUILD), or the guest grows features that want a library crate
+shared with the host.
+
+**Evidence:** `vm/Cargo.toml`, `vm/Cargo.lock`, `vm/src/main.rs`,
+`vm/src/up.rs`, `vm/src/down.rs`, `vm/templates/*.in`, `mise.toml`;
+`cargo test` and `cargo clippy -- -D warnings` pass.
+
+---
+
+## D11 — The domain keeps a VGA device
+
+**Status:** accepted 2026-11-04, `vm/` MVP (unpackaged) · **Supersedes:** none
+
+**Decision:** `vm/templates/domain.xml.in` declares
+`<video><model type='vga'/></video>`, so the guest boots with a VGA BIOS even
+though everything else about it is headless (serial console only).
+
+**Why:** libvirt launches QEMU with `-nodefaults`, so a domain without a
+`<video>` element has no VGA device and no VGA BIOS. Debian's GRUB sets
+`gfxpayload=keep`: immediately after printing `Booting 'Debian GNU/Linux'` it
+asks the VGA BIOS for the framebuffer mode, and with none present the call lands
+in the empty `0xa0000–0xbffff` hole. The guest dies before loading the kernel —
+a triple fault under KVM (observed as ~4 resets/s, no kernel output at all) and
+a `#UD` storm under TCG. The old hand-rolled QEMU line did not pass
+`-nodefaults`, so QEMU added a default VGA and the same overlay booted; that
+difference is what made the failure look like a kernel bug.
+
+**Rejected:** fixing the guest image instead (drop `gfxpayload=keep` or set
+`GRUB_TERMINAL=serial`) — the boot would then depend on image details we do not
+control and break on the next cloud-image update; dropping `-nodefaults` —
+libvirt owns that flag.
+
+**Would change if:** the guest moves to a firmware path that does not use the
+legacy VGA BIOS (e.g. EFI/paravirtual), or GRUB is configured to leave the mode
+alone. Then the `<video>` element can go, and this record should say why.
+
+**Evidence:** `vm/templates/domain.xml.in`; failed run `20261103-222926-1729`
+(`serial.log`: GRUB cycles, no kernel output; `qemu-debug.log`: 168 resets, all
+at the power-on state); a TCG repro where adding `-device VGA` boots and
+`-vga none` reproduces the failure.

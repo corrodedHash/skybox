@@ -1,0 +1,707 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use tempfile::{Builder, TempDir};
+
+use crate::cli::UpArgs;
+use crate::config::{getent_ok, Config};
+use crate::exec::{
+    create_dir_mode, elevated, elevated_as, elevated_exists, elevated_read, have, read_text,
+    require_not_root, run as run_command, set_mode, warm_sudo, write_text,
+};
+use crate::libvirt::{libvirt_socket_active, virsh_ok, virsh_output, virsh_run, virsh_text};
+use crate::ssh::{vm_ssh, vm_ssh_ok};
+use crate::templates::{self, render};
+use crate::ui::Stage;
+use crate::values::{
+    default_id, fail, now_iso, port_in_use, qemu_img_is_qcow2, strip_block, to_mb, valid_id,
+    verify_sha512,
+};
+
+pub struct Up {
+    cfg: Config,
+    id: String,
+    name: String,
+    run_dir: PathBuf,
+    key_dir: PathBuf,
+    key: PathBuf,
+    tmp: TempDir,
+    port: u16,
+    mem: String,
+    vcpus: String,
+    disk: String,
+    boot_timeout: u64,
+    mem_mb: u64,
+    pubkey: String,
+    boot_start: Option<Instant>,
+}
+
+impl Up {
+    pub fn new(cfg: Config, args: UpArgs) -> Result<Self> {
+        let mut cfg = cfg;
+        cfg.dry_run |= args.dry_run;
+
+        let id = args.id.unwrap_or_else(default_id);
+        if !valid_id(&id) {
+            bail!("bad --id '{id}': use [A-Za-z0-9-], at most 48 chars");
+        }
+
+        let mem_mb = to_mb(&args.mem)?;
+        let name = format!("{}-{}", cfg.domain_prefix, id);
+        let run_dir = cfg.runs.join(&id);
+        let key_dir = cfg.state.join("keys").join(&id);
+        let key = key_dir.join("id_ed25519");
+        let tmp = Builder::new()
+            .prefix("opencode-vm.")
+            .tempdir()
+            .context("create a temp directory")?;
+
+        Ok(Self {
+            cfg,
+            id,
+            name,
+            run_dir,
+            key_dir,
+            key,
+            tmp,
+            port: args.port,
+            mem: args.mem,
+            vcpus: args.cpus,
+            disk: args.disk,
+            boot_timeout: args.timeout,
+            mem_mb,
+            pubkey: String::new(),
+            boot_start: None,
+        })
+    }
+
+    fn banner(&self) {
+        say!("run:    {}", self.id);
+        say!("domain: {}", self.name);
+    }
+
+    fn summary(&self) {
+        say!("");
+        if self.cfg.dry_run {
+            say!("dry-run complete: nothing was changed");
+        } else {
+            say!("ready: {}", self.name);
+        }
+        say!("agent:  ssh vm");
+        say!("human:  sudo -u {} -H ssh vm", self.cfg.agent_user);
+        say!("copy:   rsync -az -e ssh ./ vm:/srv/ws/");
+        say!("stop:   vm down");
+    }
+}
+
+// --- stages ---------------------------------------------------------------
+
+fn preflight(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+    require_not_root(&cfg)?;
+
+    if !Path::new("/dev/kvm").exists() {
+        fail(
+            &cfg,
+            "/dev/kvm is missing — load kvm_amd/kvm_intel and check that /dev/kvm is not hidden"
+                .to_string(),
+        )?;
+    }
+
+    for (program, hint) in [
+        ("virsh", "sudo pacman -S --needed libvirt"),
+        ("qemu-system-x86_64", "sudo pacman -S --needed qemu-base"),
+        ("qemu-img", "sudo pacman -S --needed qemu-img"),
+        ("cloud-localds", "sudo pacman -S --needed cloud-image-utils"),
+        (
+            "passt",
+            "sudo pacman -S --needed passt (libvirt forwards ports only with the passt backend)",
+        ),
+        ("virt-xml-validate", "it ships with libvirt"),
+        ("ssh", "ssh not found"),
+        ("ssh-keygen", "ssh-keygen not found"),
+        ("ssh-keyscan", "ssh-keyscan not found"),
+    ] {
+        if !have(program) {
+            fail(&cfg, format!("{program} not found — {hint}"))?;
+        }
+    }
+
+    if !getent_ok(&["group", "kvm"]) {
+        fail(&cfg, "group 'kvm' does not exist".to_string())?;
+    }
+    if !getent_ok(&["passwd", cfg.qemu_user.as_str()]) {
+        fail(
+            &cfg,
+            format!(
+                "libvirt's qemu user '{}' does not exist (is libvirt installed? override with VM_QEMU_USER)",
+                cfg.qemu_user
+            ),
+        )?;
+    }
+    if !getent_ok(&["passwd", cfg.agent_user.as_str()]) {
+        fail(
+            &cfg,
+            format!(
+                "user '{}' does not exist (is the opencode-agent package installed?)",
+                cfg.agent_user
+            ),
+        )?;
+    }
+
+    if !libvirt_socket_active() {
+        fail(
+            &cfg,
+            "libvirt's socket is not enabled — sudo systemctl enable --now libvirtd.socket"
+                .to_string(),
+        )?;
+    }
+
+    if up.run_dir.exists() {
+        fail(
+            &cfg,
+            format!(
+                "{} already exists — pick another --id or vm down {}",
+                up.run_dir.display(),
+                up.id
+            ),
+        )?;
+    }
+    if have("ss") && port_in_use(up.port) {
+        fail(
+            &cfg,
+            format!(
+                "port {} is already in use on 127.0.0.1 — use --port",
+                up.port
+            ),
+        )?;
+    }
+
+    if !cfg.dry_run {
+        // The first privileged calls: prove sudo and libvirt are both usable
+        // before anything is written. Also warms the sudo timestamp for the
+        // captured calls below.
+        warm_sudo(&cfg)?;
+        if !virsh_ok(&cfg, &["version"]) {
+            bail!(
+                "cannot talk to {} through sudo — is libvirtd.socket running? (sudo systemctl status libvirtd.socket)",
+                cfg.libvirt_uri
+            );
+        }
+    }
+
+    let domain_exists = if cfg.dry_run {
+        // /etc/libvirt/qemu is world-readable, so this needs no privilege.
+        Path::new("/etc/libvirt/qemu")
+            .join(format!("{}.xml", up.name))
+            .exists()
+    } else {
+        virsh_ok(&cfg, &["dominfo", &up.name])
+    };
+    if domain_exists {
+        let hint = if cfg.dry_run {
+            format!(
+                "domain {} is already defined — vm down {} or sudo virsh undefine {}",
+                up.name, up.id, up.name
+            )
+        } else {
+            format!("domain {} is already defined — vm down {}", up.name, up.id)
+        };
+        fail(&cfg, hint)?;
+    }
+
+    Ok(())
+}
+
+fn host_directories(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+    let mut cmd = elevated(&cfg, "install");
+    cmd.args(["-d", "-m", "0755", "-o", "root", "-g", "root"])
+        .arg(&cfg.root)
+        .arg(&cfg.images)
+        .arg(&cfg.runs);
+    run_command(&cfg, &mut cmd)
+}
+
+fn base_image(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+
+    if cfg.base.exists() {
+        detail!("using {}", cfg.base.display());
+        if !cfg.dry_run {
+            verify_sha512(&cfg.base, &cfg.base_sha512).map_err(|error| {
+                anyhow!(
+                    "{} does not match the pin; remove it and re-run ({error})",
+                    cfg.base.display()
+                )
+            })?;
+        }
+        return Ok(());
+    }
+
+    detail!("downloading {}", cfg.base_url);
+    detail!("({} MiB, sha512 pinned)", cfg.base_size_mib());
+    let download = up.tmp.path().join("base.qcow2");
+    let mut curl = Command::new("curl");
+    curl.args([
+        "-fL",
+        "--retry",
+        "3",
+        "--connect-timeout",
+        "15",
+        "--progress-bar",
+        "-o",
+    ])
+    .arg(&download)
+    .arg(&cfg.base_url);
+    run_command(&cfg, &mut curl)?;
+
+    if cfg.dry_run {
+        detail!("+ sha512sum {}", download.display());
+        detail!("(compare with the pin)");
+    } else {
+        verify_sha512(&download, &cfg.base_sha512)
+            .map_err(|error| anyhow!("sha512 mismatch: refusing to install ({error})"))?;
+        if !qemu_img_is_qcow2(&download)? {
+            bail!("download is not a qcow2 image");
+        }
+    }
+
+    let mut install = elevated(&cfg, "install");
+    install.args(["-m", "0644"]).arg(&download).arg(&cfg.base);
+    run_command(&cfg, &mut install)
+}
+
+fn ssh_key(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+
+    if cfg.dry_run {
+        up.pubkey =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDryRunDryRunDryRunDryRunDryRunDryRun0 dry-run@vm"
+                .to_string();
+        return Ok(());
+    }
+
+    create_dir_mode(&up.key_dir, 0o700)?;
+    let pub_path = PathBuf::from(format!("{}.pub", up.key.display()));
+    let _ = fs::remove_file(&up.key);
+    let _ = fs::remove_file(&pub_path);
+
+    let comment = format!("opencode-vm-{}", up.id);
+    let mut keygen = Command::new("ssh-keygen");
+    keygen
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", &comment, "-f"])
+        .arg(&up.key);
+    run_command(&cfg, &mut keygen)?;
+
+    up.pubkey = read_text(&pub_path)?.trim().to_string();
+    if up.pubkey.is_empty() {
+        bail!("{} is empty", pub_path.display());
+    }
+    set_mode(&up.key, 0o600)?;
+    set_mode(&pub_path, 0o600)?;
+    Ok(())
+}
+
+fn cloud_init_seed(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+    let user_data = render(
+        templates::USER_DATA,
+        &[("ID", up.id.as_str()), ("PUBKEY", up.pubkey.as_str())],
+    );
+    let meta_data = render(templates::META_DATA, &[("ID", up.id.as_str())]);
+
+    let user_path = up.tmp.path().join("user-data");
+    let meta_path = up.tmp.path().join("meta-data");
+    let seed_path = up.tmp.path().join("seed.iso");
+    write_text(&user_path, &user_data)?;
+    write_text(&meta_path, &meta_data)?;
+
+    let mut seed = Command::new("cloud-localds");
+    seed.arg(&seed_path).arg(&user_path).arg(&meta_path);
+    run_command(&cfg, &mut seed)
+}
+
+fn run_directory(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+
+    let mut dir = elevated(&cfg, "install");
+    dir.args([
+        "-d",
+        "-m",
+        "0755",
+        "-o",
+        cfg.qemu_user.as_str(),
+        "-g",
+        cfg.qemu_user.as_str(),
+    ])
+    .arg(&up.run_dir);
+    run_command(&cfg, &mut dir)?;
+
+    let mut copy = elevated(&cfg, "install");
+    copy.args(["-m", "0644"])
+        .arg(up.tmp.path().join("seed.iso"))
+        .arg(up.tmp.path().join("user-data"))
+        .arg(&up.run_dir);
+    run_command(&cfg, &mut copy)?;
+
+    let overlay = up.run_dir.join("run.qcow2");
+    let mut qemu = elevated_as(&cfg, cfg.qemu_user.as_str(), "qemu-img");
+    qemu.args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+        .arg(&cfg.base)
+        .arg(&overlay)
+        .arg(&up.disk);
+    run_command(&cfg, &mut qemu)?;
+
+    let meta = format!(
+        "id={}\ndomain={}\nssh_port={}\nmem={}\ncreated={}\n",
+        up.id,
+        up.name,
+        up.port,
+        up.mem,
+        now_iso()
+    );
+    let meta_path = up.tmp.path().join("meta.env");
+    write_text(&meta_path, &meta)?;
+    let mut install = elevated(&cfg, "install");
+    install
+        .args(["-m", "0644"])
+        .arg(&meta_path)
+        .arg(&up.run_dir);
+    run_command(&cfg, &mut install)
+}
+
+fn domain_xml(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+    let run_dir = up.run_dir.to_string_lossy().into_owned();
+    let port = up.port.to_string();
+    let memory = up.mem_mb.to_string();
+    let soft = ((up.mem_mb + 1024) * 1024).to_string();
+    let hard = ((up.mem_mb + 2048) * 1024).to_string();
+    let rendered = render(
+        templates::DOMAIN_XML,
+        &[
+            ("ID", up.id.as_str()),
+            ("DOMAIN", up.name.as_str()),
+            ("RUN_DIR", &run_dir),
+            ("PORT", &port),
+            ("MEM_MB", &memory),
+            ("SOFT_KB", &soft),
+            ("HARD_KB", &hard),
+            ("VCPUS", up.vcpus.as_str()),
+        ],
+    );
+
+    let xml_path = up.tmp.path().join("domain.xml");
+    write_text(&xml_path, &rendered)?;
+
+    // No daemon needed: this only checks the rendered file against the schema
+    // that ships with libvirt. A template typo is caught before anything is
+    // defined.
+    if have("virt-xml-validate") {
+        let mut validate = Command::new("virt-xml-validate");
+        validate.arg(&xml_path).arg("domain");
+        run_command(&cfg, &mut validate).map_err(|error| {
+            anyhow!(
+                "rendered {} is not a valid libvirt domain ({error})",
+                xml_path.display()
+            )
+        })?;
+    } else {
+        detail!("virt-xml-validate not found; skipping schema check");
+    }
+
+    if cfg.dry_run {
+        say!("--- domain.xml ---");
+        print!("{rendered}");
+        say!("--- end domain.xml ---");
+    }
+    Ok(())
+}
+
+fn start_domain(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+    up.boot_start = Some(Instant::now());
+
+    let domain_path = up.run_dir.join("domain.xml");
+    let domain_arg = domain_path.to_string_lossy().into_owned();
+    let mut install = elevated(&cfg, "install");
+    install
+        .args(["-m", "0644"])
+        .arg(up.tmp.path().join("domain.xml"))
+        .arg(&up.run_dir);
+    run_command(&cfg, &mut install)?;
+    virsh_run(&cfg, &["define", &domain_arg])?;
+    virsh_run(&cfg, &["start", &up.name])?;
+
+    if cfg.dry_run {
+        return Ok(());
+    }
+
+    create_dir_mode(&cfg.state, 0o755)?;
+    write_text(&cfg.state.join("last-id"), &format!("{}\n", up.id))?;
+
+    // libvirt returns success only once QEMU is running, but it can still exit
+    // a moment later (a bad backing chain, a device failure). One cheap check,
+    // while the sudo timestamp is warm, beats waiting out the full timeout.
+    thread::sleep(Duration::from_secs(3));
+    let state = virsh_text(&cfg, &["domstate", &up.name])
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    if state != "running" {
+        warn!(
+            "domain {} is {}, not running",
+            up.name,
+            if state.is_empty() {
+                "gone"
+            } else {
+                state.as_str()
+            }
+        );
+        diagnose_boot(&cfg, &up.name, &up.run_dir);
+        bail!(
+            "boot failed; inspect {}, then vm down {} --keep",
+            up.run_dir.display(),
+            up.id
+        );
+    }
+    Ok(())
+}
+
+fn wait_for_ssh(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+
+    if cfg.dry_run {
+        detail!(
+            "would wait up to {}s for ssh on 127.0.0.1:{}",
+            up.boot_timeout,
+            up.port
+        );
+        return Ok(());
+    }
+
+    detail!("waiting for ssh (up to {}s)", up.boot_timeout);
+    let started = up.boot_start.unwrap_or_else(Instant::now);
+    let deadline = started + Duration::from_secs(up.boot_timeout);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if vm_ssh_ok(&up.key, up.port, &["true"]) {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+
+    if !ready {
+        warn!("ssh did not answer within {}s", up.boot_timeout);
+        diagnose_boot(&cfg, &up.name, &up.run_dir);
+        bail!(
+            "boot failed; inspect {}, then vm down {} --keep",
+            up.run_dir.display(),
+            up.id
+        );
+    }
+
+    let elapsed = started.elapsed().as_secs();
+    detail!("ssh is up ({}s); waiting for cloud-init", elapsed);
+    match vm_ssh(
+        &up.key,
+        up.port,
+        &["timeout 240 cloud-init status --wait >/dev/null 2>&1 || true"],
+    ) {
+        Ok(status) if status.success() => {}
+        _ => warn!("cloud-init did not finish cleanly; the guest is still usable"),
+    }
+    Ok(())
+}
+
+fn agent_access(up: &mut Up) -> Result<()> {
+    let cfg = up.cfg.clone();
+
+    // The boot may have lasted longer than sudo's timestamp. Warm it here,
+    // before reading the agent's config through sudo, so the read is not a
+    // silently failed `test` whose result would drop the existing config.
+    if !cfg.dry_run {
+        warm_sudo(&cfg)?;
+    }
+
+    let known_hosts = up.tmp.path().join("known_hosts");
+    let strict;
+
+    if cfg.dry_run {
+        write_text(&known_hosts, "")?;
+        strict = "accept-new";
+        detail!("dry-run: no host key scanned; StrictHostKeyChecking=accept-new");
+    } else {
+        // Pin the guest's host key. A fresh overlay has a fresh host key every
+        // run, so the agent's known_hosts is replaced per run rather than
+        // accumulated.
+        let mut scan = Command::new("ssh-keyscan");
+        let scan_port = up.port.to_string();
+        scan.args(["-p", scan_port.as_str(), "-t", "ed25519", "127.0.0.1"])
+            .stderr(Stdio::null());
+        let out = scan
+            .output()
+            .map_err(|error| anyhow!("ssh-keyscan: {error}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        write_text(&known_hosts, &text)?;
+        if text.trim().is_empty() {
+            warn!("could not read the guest host key; using StrictHostKeyChecking=accept-new");
+            strict = "accept-new";
+        } else {
+            strict = "yes";
+        }
+    }
+
+    let block = format!(
+        concat!(
+            "# >>> opencode-vm >>>\n",
+            "# managed by vm up; vm down removes this block\n",
+            "Host vm\n",
+            "    HostName 127.0.0.1\n",
+            "    Port {}\n",
+            "    User agent\n",
+            "    IdentityFile ~/.ssh/opencode-vm/id_ed25519\n",
+            "    IdentitiesOnly yes\n",
+            "    StrictHostKeyChecking {}\n",
+            "    UserKnownHostsFile ~/.ssh/opencode-vm/known_hosts\n",
+            "    LogLevel ERROR\n",
+            "# <<< opencode-vm <<<\n",
+        ),
+        up.port, strict
+    );
+
+    // Read the agent's existing config as root (the home is 0700) and prepend
+    // our block. Prepending matters: ssh keeps the first value it sees for a
+    // keyword.
+    let config_path = cfg.agent_home.join(".ssh/config");
+    let existing = if !cfg.dry_run && elevated_exists(&cfg, &config_path, "-f") {
+        elevated_read(&cfg, &config_path)?
+    } else {
+        String::new()
+    };
+    let mut config = block;
+    config.push_str(&strip_block(&existing));
+
+    let staged_config = up.tmp.path().join("ssh_config");
+    let staged_status = up.tmp.path().join("status");
+    write_text(&staged_config, &config)?;
+    write_text(
+        &staged_status,
+        &format!(
+            "id={}\ndomain={}\nssh_port={}\nstarted={}\n",
+            up.id,
+            up.name,
+            up.port,
+            now_iso()
+        ),
+    )?;
+
+    let mut dirs = elevated(&cfg, "install");
+    dirs.args([
+        "-d",
+        "-m",
+        "0700",
+        "-o",
+        cfg.agent_user.as_str(),
+        "-g",
+        cfg.agent_user.as_str(),
+    ])
+    .arg(cfg.agent_home.join(".ssh"))
+    .arg(&cfg.ssh_dir);
+    run_command(&cfg, &mut dirs)?;
+
+    let mut key = elevated(&cfg, "install");
+    key.args([
+        "-m",
+        "0600",
+        "-o",
+        cfg.agent_user.as_str(),
+        "-g",
+        cfg.agent_user.as_str(),
+    ])
+    .arg(&up.key)
+    .arg(cfg.ssh_dir.join("id_ed25519"));
+    run_command(&cfg, &mut key)?;
+
+    let mut hosts = elevated(&cfg, "install");
+    hosts
+        .args([
+            "-m",
+            "0644",
+            "-o",
+            cfg.agent_user.as_str(),
+            "-g",
+            cfg.agent_user.as_str(),
+        ])
+        .arg(&known_hosts)
+        .arg(cfg.ssh_dir.join("known_hosts"));
+    run_command(&cfg, &mut hosts)?;
+
+    let mut status = elevated(&cfg, "install");
+    status
+        .args([
+            "-m",
+            "0644",
+            "-o",
+            cfg.agent_user.as_str(),
+            "-g",
+            cfg.agent_user.as_str(),
+        ])
+        .arg(&staged_status)
+        .arg(cfg.ssh_dir.join("status"));
+    run_command(&cfg, &mut status)?;
+
+    let mut config_install = elevated(&cfg, "install");
+    config_install
+        .args([
+            "-m",
+            "0600",
+            "-o",
+            cfg.agent_user.as_str(),
+            "-g",
+            cfg.agent_user.as_str(),
+        ])
+        .arg(&staged_config)
+        .arg(&config_path);
+    run_command(&cfg, &mut config_install)
+}
+
+fn diagnose_boot(cfg: &Config, name: &str, run_dir: &Path) {
+    if let Ok(out) = virsh_output(cfg, &["domstate", name]) {
+        eprint!("{}", String::from_utf8_lossy(&out.stdout));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let serial = run_dir.join("serial.log");
+    if elevated_exists(cfg, &serial, "-r") {
+        eprintln!("--- serial.log (tail) ---");
+        let mut tail = elevated(cfg, "tail");
+        tail.args(["-n", "30"]).arg(&serial);
+        let _ = tail.status();
+    }
+}
+
+const STAGES: &[Stage<Up>] = &[
+    ("preflight", preflight),
+    ("host directories", host_directories),
+    ("base image", base_image),
+    ("ssh key", ssh_key),
+    ("cloud-init seed", cloud_init_seed),
+    ("run directory", run_directory),
+    ("domain XML", domain_xml),
+    ("start domain", start_domain),
+    ("wait for ssh", wait_for_ssh),
+    ("agent access", agent_access),
+];
+
+pub fn run(cfg: Config, args: UpArgs) -> Result<()> {
+    let mut up = Up::new(cfg, args)?;
+    up.banner();
+    crate::ui::run_stages(&mut up, STAGES)?;
+    up.summary();
+    Ok(())
+}

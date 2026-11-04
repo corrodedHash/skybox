@@ -245,6 +245,36 @@ issue — see limitations.
 
 ---
 
+## Disposable test VM (MVP)
+
+For work that wants a machine of its own — Docker/podman, system packages, an
+opaque build script — the host can boot a disposable Debian guest:
+
+```nu
+sudo pacman -S --needed rust libvirt qemu-base qemu-img cloud-image-utils passt
+cargo build --release --manifest-path vm/Cargo.toml
+mise run vm:up          # or ./vm/target/release/vm up
+```
+
+`vm up` and `vm down` are one Cargo binary (`vm/`) with two subcommands; each
+prints `[n/N]` stage headers, so a slow or failed step is named. `vm up` creates
+a per-run ed25519 key, bakes the public half into a cloud-init seed, and defines
+a libvirt domain (`qemu:///system`, KVM, 4G, ssh forwarded to `127.0.0.1:4097`)
+booting a pinned Debian 13 cloud image. QEMU runs as libvirt's own
+`libvirt-qemu` account, so there is no extra user to create and no `kvm` group
+change. It then installs the private half plus a `Host vm` block into the
+agent's `~/.ssh/config`. The agent then runs `ssh vm`, copies work in with
+`rsync -az -e ssh ./ vm:/srv/ws/`, and tests there. `mise run vm:down` powers
+the guest off, undefines the domain, and removes the run dir and key.
+
+This does not change the skybox boundary: the guest has no host filesystem, no
+host credentials, and a per-run key that dies with it. It is a test box, not a
+network jail — guest egress is open for `apt`/Docker. The agent cannot boot it
+itself (its sandbox has no `/dev/kvm` and no sudo), so `vm up`/`vm down` are
+human steps. Build layout and failure notes: `vm/README.md`.
+
+---
+
 ## Rotating the password
 
 The password is generated once by the `.install` hook, lives in
