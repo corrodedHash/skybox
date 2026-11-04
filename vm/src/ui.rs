@@ -14,11 +14,14 @@ macro_rules! warn {
     ($($arg:tt)*) => { eprintln!("vm: warning: {}", format_args!($($arg)*)) };
 }
 
+/// One named stage: a label and a function over the shared context.
+pub type Stage<T> = (&'static str, fn(&mut T) -> Result<()>);
+
 /// Run named stages in order, printing a header and a timing line for each.
 ///
 /// The stage table is the one place the order is visible; keeping every stage
 /// independent makes a failure name the phase instead of the last command.
-pub fn run_stages<T>(ctx: &mut T, stages: &[(&str, fn(&mut T) -> Result<()>)]) -> Result<()> {
+pub fn run_stages<T>(ctx: &mut T, stages: &[Stage<T>]) -> Result<()> {
     let total = stages.len();
     for (index, (name, stage)) in stages.iter().enumerate() {
         say!("[{}/{}] {}", index + 1, total, name);

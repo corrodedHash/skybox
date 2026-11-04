@@ -28,8 +28,11 @@ One line each; the ID is where the reasoning is.
   makes every create fail with `EOVERFLOW` while writes keep working. →
   `README.md` "How the export works"
 - The `vm/` guest is a disposable test box, **not** the skybox boundary: no host
-  mounts, no host credentials, one key per run, and `vm-up`/`vm-down` stay
+  mounts, no host credentials, one key per run, and `vm up`/`vm down` stay
   human-run (the sandbox has no `/dev/kvm`). → D8
+- The libvirt domain keeps a `<video>` device. libvirt launches with
+  `-nodefaults`, so without it there is no VGA BIOS and GRUB's
+  `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11
 
 ## Versioning & releases
 

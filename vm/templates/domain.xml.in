@@ -71,5 +71,14 @@
     <rng model='virtio'>
       <backend model='random'>/dev/urandom</backend>
     </rng>
+
+    <!-- SeaBIOS needs a VGA BIOS present. With -nodefaults and no <video>,
+         GRUB prints "Booting", then the guest triple-faults before it loads
+         the kernel (observed as ~4 resets/s under KVM and a #UD storm in TCG).
+         The serial console does not replace it; do not delete this "because
+         the guest is headless". -->
+    <video>
+      <model type='vga'/>
+    </video>
   </devices>
 </domain>

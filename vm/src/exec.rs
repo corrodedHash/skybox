@@ -48,9 +48,7 @@ pub fn run(cfg: &Config, cmd: &mut Command) -> Result<()> {
         detail!("+ {line}");
         return Ok(());
     }
-    let status = cmd
-        .status()
-        .map_err(|error| anyhow!("{line}: {error}"))?;
+    let status = cmd.status().map_err(|error| anyhow!("{line}: {error}"))?;
     if !status.success() {
         bail!("{line} failed ({status})");
     }
@@ -67,24 +65,17 @@ pub fn status_ok(mut cmd: Command) -> bool {
 
 pub fn capture_stdout(mut cmd: Command) -> Result<String> {
     let line = show(&cmd);
-    let out = cmd
-        .output()
-        .map_err(|error| anyhow!("{line}: {error}"))?;
+    let out = cmd.output().map_err(|error| anyhow!("{line}: {error}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "{line} failed ({}): {}",
-            out.status,
-            stderr.trim()
-        );
+        bail!("{line} failed ({}): {}", out.status, stderr.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn capture_output(mut cmd: Command) -> Result<Output> {
     let line = show(&cmd);
-    cmd.output()
-        .map_err(|error| anyhow!("{line}: {error}"))
+    cmd.output().map_err(|error| anyhow!("{line}: {error}"))
 }
 
 pub fn elevated(cfg: &Config, program: &str) -> Command {
@@ -154,10 +145,7 @@ pub fn warm_sudo(cfg: &Config) -> Result<()> {
     }
     // Inherit the terminal: the password prompt must be visible. Every later
     // privileged call can then use captured/piped stdio without hiding it.
-    let status = Command::new("sudo")
-        .arg("-v")
-        .status()
-        .context("sudo -v")?;
+    let status = Command::new("sudo").arg("-v").status().context("sudo -v")?;
     if !status.success() {
         bail!("sudo is not usable");
     }

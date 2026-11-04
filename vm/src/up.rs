@@ -16,6 +16,7 @@ use crate::exec::{
 use crate::libvirt::{libvirt_socket_active, virsh_ok, virsh_output, virsh_run, virsh_text};
 use crate::ssh::{vm_ssh, vm_ssh_ok};
 use crate::templates::{self, render};
+use crate::ui::Stage;
 use crate::values::{
     default_id, fail, now_iso, port_in_use, qemu_img_is_qcow2, strip_block, to_mb, valid_id,
     verify_sha512,
@@ -684,7 +685,7 @@ fn diagnose_boot(cfg: &Config, name: &str, run_dir: &Path) {
     }
 }
 
-const STAGES: &[(&str, fn(&mut Up) -> Result<()>)] = &[
+const STAGES: &[Stage<Up>] = &[
     ("preflight", preflight),
     ("host directories", host_directories),
     ("base image", base_image),

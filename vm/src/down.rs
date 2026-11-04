@@ -10,11 +10,12 @@ use tempfile::{Builder, TempDir};
 use crate::cli::DownArgs;
 use crate::config::Config;
 use crate::exec::{
-    elevated, elevated_exists, elevated_read, have, read_text, require_not_root, run as run_command, warm_sudo,
-    write_text,
+    elevated, elevated_exists, elevated_read, have, read_text, require_not_root,
+    run as run_command, warm_sudo, write_text,
 };
 use crate::libvirt::{virsh_output, virsh_run, virsh_text};
 use crate::ssh::vm_ssh;
+use crate::ui::Stage;
 use crate::values::{fail, strip_block, valid_id};
 
 pub struct Down {
@@ -140,11 +141,7 @@ fn domain(down: &mut Down) -> Result<()> {
             {
                 say!("domain {} is not defined", down.name);
             } else {
-                bail!(
-                    "cannot ask libvirt about {}: {}",
-                    down.name,
-                    stderr.trim()
-                );
+                bail!("cannot ask libvirt about {}: {}", down.name, stderr.trim());
             }
         }
         Err(error) => return Err(error),
@@ -266,10 +263,7 @@ fn files(down: &mut Down) -> Result<()> {
 
 fn last_marker(down: &mut Down) -> Result<()> {
     if down.cfg.dry_run {
-        detail!(
-            "would clear {}",
-            down.cfg.state.join("last-id").display()
-        );
+        detail!("would clear {}", down.cfg.state.join("last-id").display());
         return Ok(());
     }
 
@@ -282,7 +276,7 @@ fn last_marker(down: &mut Down) -> Result<()> {
     Ok(())
 }
 
-const STAGES: &[(&str, fn(&mut Down) -> Result<()>)] = &[
+const STAGES: &[Stage<Down>] = &[
     ("preflight", preflight),
     ("domain", domain),
     ("agent access", agent_access),

@@ -256,9 +256,9 @@ Debian's `SHA512SUMS` and a full download.
 **Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
 **Superseded by:** none
 
-**Decision:** `vm-up` renders `vm/lib/domain.xml.in` and runs `virsh define` +
-`virsh start` on `qemu:///system` through sudo. QEMU runs as libvirt's own role
-account, `libvirt-qemu`. `vm-down` powers the guest off, destroys and undefines
+**Decision:** `vm up` renders `vm/templates/domain.xml.in` and runs `virsh define`
++ `virsh start` on `qemu:///system` through sudo. QEMU runs as libvirt's own role
+account, `libvirt-qemu`. `vm down` powers the guest off, destroys and undefines
 the domain, and removes the run dir and the per-run key. No `systemd-run`, no
 `qemu-agent` account, no `libvirt` group membership. Everything D7 decided about
 the guest itself still holds: disposable overlay on a pinned image, per-run
@@ -280,7 +280,7 @@ NoCloud seed and ed25519 key, `ssh vm` for the agent, human-run boot.
   already contains its own tasks, and `hard_limit` is what protects the host.
 - **The host already had the daemon.** `libvirtd.socket` was already enabled on
   this host, so "run a daemon" was not a new cost here (the package does not
-  enable it by default, so `vm-up` checks and names the command). `sudo virsh`
+  enable it by default, so `vm up` checks and names the command). `sudo virsh`
   needs no `libvirt` group and no polkit rule, and is less privilege than the
   group.
 - **passt carries the forward without host network state.** `portForward` on a
@@ -311,8 +311,8 @@ system template unit with `DynamicUser=yes` is the account-free fallback; or
 user-mode networking cannot carry the boundary the earlier spike wanted, in
 which case the template unit and the nft rules come back together.
 
-**Evidence:** `vm/lib/domain.xml.in` (checked with `virt-xml-validate`),
-`vm/bin/vm-up`, `vm/bin/vm-down`, `vm/README.md`; `/usr/lib/sysusers.d/libvirt-qemu.conf`
+**Evidence:** `vm/templates/domain.xml.in` (checked with `virt-xml-validate`),
+`vm/src/up.rs`, `vm/src/down.rs`, `vm/README.md`; `/usr/lib/sysusers.d/libvirt-qemu.conf`
 (`u! libvirt-qemu ...`, `m libvirt-qemu kvm`); `libvirt-qemu` in
 `/etc/passwd` on this host; libvirt 12.9, and `formatdomain.html` documenting
 `<portForward>` under the passt backend rather than SLIRP.
@@ -322,7 +322,7 @@ which case the template unit and the nft rules come back together.
 ## D9 — The VM bins are rust-script programs with named stages
 
 **Status:** accepted 2026-11-03, `vm/` MVP (unpackaged, `pkgver 1.1.0`) ·
-**Superseded by:** none
+**Superseded by:** D10
 
 **Decision:** `vm/bin/vm-up` and `vm/bin/vm-down` are Rust scripts run by
 `rust-script`, with no build step and no installed binary. Each bin has a `STAGES`
@@ -365,3 +365,79 @@ compiled binary or a return to sh.
 
 **Evidence:** `vm/bin/vm-up`, `vm/bin/vm-down` (stage tables),
 `vm/lib/common.rs`; `./vm/bin/vm-up --dry-run` output.
+
+---
+
+## D10 — The VM is one Cargo binary with `up`/`down` subcommands
+
+**Status:** accepted 2026-11-04, `vm/` MVP (unpackaged) · **Supersedes:** D9
+
+**Decision:** `vm/` is a normal Cargo project: one binary `vm` with `up` and
+`down` subcommands, dependencies in `Cargo.toml` (clap, anyhow, sha2, tempfile,
+…), and the cloud-init/domain templates embedded with `include_str!` and
+rendered in-process. The build is `cargo build --release` (or
+`mise run vm:build`); `Cargo.lock` is committed and `vm/target/` is ignored.
+`vm/` stays unpackaged.
+
+**Why:**
+
+- **`rust-script`'s cache was the problem, not a cost.** It keyed on the
+  script's own bytes, so an edit to the included `common.rs` kept running stale
+  code unless every invocation passed `--force --debug`. A real crate rebuilds
+  when anything changes, once.
+- **The work had outgrown scripts.** Argument parsing, `Result` plumbing,
+  checksum verification and temp-directory handling were hand-written in
+  `common.rs`; clap, `anyhow`, `sha2` and `tempfile` replace them with code the
+  compiler and `cargo test` can check.
+- **Two entry points are now explicit.** `src/up.rs` and `src/down.rs` own
+  their stage tables; a Cargo binary makes the split visible instead of an
+  `include!` shared by two scripts. `cargo test` covers id/size parsing, the
+  managed ssh block and the templates.
+- **Embedded templates keep the binary relocatable** and let the rendered
+  domain XML be tested without a host file to find.
+
+**Rejected:** keeping `rust-script` (stale-cache workaround, no tests, a
+1k-line "script"); a `vm` wrapper dispatching on `argv[0]` (hides the
+subcommands); packaging the binary (still unpackaged, D7/D8).
+
+**Would change if:** `vm/` becomes packaged (then the build and install move
+into the PKGBUILD), or the guest grows features that want a library crate
+shared with the host.
+
+**Evidence:** `vm/Cargo.toml`, `vm/Cargo.lock`, `vm/src/main.rs`,
+`vm/src/up.rs`, `vm/src/down.rs`, `vm/templates/*.in`, `mise.toml`;
+`cargo test` and `cargo clippy -- -D warnings` pass.
+
+---
+
+## D11 — The domain keeps a VGA device
+
+**Status:** accepted 2026-11-04, `vm/` MVP (unpackaged) · **Supersedes:** none
+
+**Decision:** `vm/templates/domain.xml.in` declares
+`<video><model type='vga'/></video>`, so the guest boots with a VGA BIOS even
+though everything else about it is headless (serial console only).
+
+**Why:** libvirt launches QEMU with `-nodefaults`, so a domain without a
+`<video>` element has no VGA device and no VGA BIOS. Debian's GRUB sets
+`gfxpayload=keep`: immediately after printing `Booting 'Debian GNU/Linux'` it
+asks the VGA BIOS for the framebuffer mode, and with none present the call lands
+in the empty `0xa0000–0xbffff` hole. The guest dies before loading the kernel —
+a triple fault under KVM (observed as ~4 resets/s, no kernel output at all) and
+a `#UD` storm under TCG. The old hand-rolled QEMU line did not pass
+`-nodefaults`, so QEMU added a default VGA and the same overlay booted; that
+difference is what made the failure look like a kernel bug.
+
+**Rejected:** fixing the guest image instead (drop `gfxpayload=keep` or set
+`GRUB_TERMINAL=serial`) — the boot would then depend on image details we do not
+control and break on the next cloud-image update; dropping `-nodefaults` —
+libvirt owns that flag.
+
+**Would change if:** the guest moves to a firmware path that does not use the
+legacy VGA BIOS (e.g. EFI/paravirtual), or GRUB is configured to leave the mode
+alone. Then the `<video>` element can go, and this record should say why.
+
+**Evidence:** `vm/templates/domain.xml.in`; failed run `20261103-222926-1729`
+(`serial.log`: GRUB cycles, no kernel output; `qemu-debug.log`: 168 resets, all
+at the power-on state); a TCG repro where adding `-device VGA` boots and
+`-vga none` reproduces the failure.

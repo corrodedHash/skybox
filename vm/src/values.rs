@@ -19,11 +19,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 pub fn default_id() -> String {
-    format!(
-        "{}-{}",
-        Local::now().format("%Y%m%d-%H%M%S"),
-        random_hex(2)
-    )
+    format!("{}-{}", Local::now().format("%Y%m%d-%H%M%S"), random_hex(2))
 }
 
 pub fn random_hex(bytes: usize) -> String {

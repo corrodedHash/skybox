@@ -16,5 +16,4 @@ earned a file yet; give it one once it outgrows the cell.
 |---|---|---|
 | [containers-vs-os-user.md](containers-vs-os-user.md) | Run the agent in a container image instead of under a dedicated OS user? | decide — prototype A1 (drop the sudo prompt, keep the uid boundary) first; it may dissolve the question |
 | [github-pr-access.md](github-pr-access.md) | Let the agent see the PR it is working on via `gh`, and nothing more? | decide — fine-grained PAT (personal repos) vs GitHub App broker (org-owned) |
-| [vm-boot-loop.md](vm-boot-loop.md) | Why does the guest reset-loop under libvirt's QEMU invocation but boot under a plain-QEMU one with the same overlay? | decide — capture `-d int,cpu_reset` from the libvirt run first |
 | — | Do we want in-sandbox `gdb`? It needs `ptrace` added to `SystemCallFilter=@system-service`; today debugging fails with EPERM. | decide — only if someone actually asks for in-sandbox debugging |

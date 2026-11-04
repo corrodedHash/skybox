@@ -25,8 +25,7 @@ pub fn vm_ssh(key: &Path, port: u16, remote: &[&str]) -> Result<ExitStatus> {
         .arg(port.to_string())
         .arg("agent@127.0.0.1")
         .args(remote);
-    cmd.status()
-        .map_err(|error| anyhow!("ssh: {error}"))
+    cmd.status().map_err(|error| anyhow!("ssh: {error}"))
 }
 
 pub fn vm_ssh_ok(key: &Path, port: u16, remote: &[&str]) -> bool {
