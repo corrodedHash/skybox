@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# `vm/` is a standalone crate, not a member: a human-side host tool that spawns
+# `virsh`/`ssh`, whose dependencies have no place in the lock that builds the
+# agent-side binaries (D14). It is not packaged (D10); `cargo build
+# --manifest-path vm/Cargo.toml` builds it.
+exclude = ["vm"]
 
 [workspace.package]
 edition = "2021"
