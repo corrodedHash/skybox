@@ -93,13 +93,16 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see D2. |
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
-| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, and execs `opencode --server … <agent-side-path>`. |
-| Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. Disk-backed (a package directory under `/var/lib`, not tmpfs), `opencode-agent:agent-workspace 0750`, flushed at every boot by a `tmpfiles.d` `D` entry — so it has the same reboot lifetime the tmpfs `RuntimeDirectory` had. |
+| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. |
+| Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
+| MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge. Contains no credential and no policy. |
+| Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. Disk-backed (a package directory under `/var/lib`, not tmpfs), `root:agent-workspace 0750`, flushed at every boot by a `tmpfiles.d` `D` entry — so it has the same reboot lifetime the tmpfs `RuntimeDirectory` had. `coding/worktrees/` is the agent-owned scratch space. |
 
-The shared group `agent-workspace` has two jobs: letting **you** read the
-sidecar's password and traverse the (0750) package directory to reach the coding
-root. There is no shared *home* directory, no setgid, no default ACLs, and no
-`/srv`.
+The shared group `agent-workspace` has three jobs: letting **you** read the
+sidecar's password, traverse the (0750) package directory to reach the coding
+root, and reach the per-user capability socket (owned by you, group
+`agent-workspace`). There is no shared *home* directory, no setgid, no default
+ACLs, and no `/srv`.
 
 The coding root deliberately does **not** live under the agent's `0700` home:
 the human client's `opencode` process must `chdir()` into the mount, and the
@@ -110,8 +113,21 @@ size (`size=20%`), so it moved to disk. The private home stays `0700` and the
 boot flush is preserved via `D` (the sidecar stays in the tmpfs runtime dir: it
 is regenerated on every start).
 
+The coding root itself is **root-owned**; `skybox` creates mount targets there.
+The agent can traverse it and works inside a mounted target, but cannot replace
+a target with a symlink before your `sudo mount` — the mount table is a
+trustworthy record of what you exported (D13). Its writable scratch space is
+`coding/worktrees/`, owned by the agent.
+
 The agent-side path is what `skybox` passes to `opencode` — the server resolves
 files relative to that path, so your own `~` path is never handed to the agent.
+
+`skybox`, `skybox-mcp` and `skybox-bridge` are Rust binaries from one workspace.
+The runtime split is the security boundary; the Cargo dependency graph is the
+audit trail. `skybox-egress` is the only crate that names a remote destination
+or builds a `git push`/`gh` command line, and only `skybox-bridge` may link it.
+The full component map, egress table and enforcement checks are in
+[`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -123,13 +139,15 @@ For `src = realpath($PWD)` and `target = $projects_root/$(basename $src)`:
    plus a device:inode comparison (`stat -c '%d:%i'`): a bind mount presents the
    source inode unchanged, which identifies the source without a `--fsname`
    equivalent (bind mounts have none).
-2. **Target taken by a *different* source** (basename collision)? Fall back to a
-   deterministic `$projects_root/<basename>-<sha256[:8]>` of the realpath.
+2. **Target taken by a *different* source** (basename collision), or the
+   basename is reserved (`worktrees`, `.bridges`)? Fall back to a deterministic
+   `$projects_root/<basename>-<sha256[:8]>` of the realpath.
 3. Otherwise mount at the clean `<basename>` (a leftover empty mountpoint from a
    previous unmount is reused, not treated as a collision).
 
 `skybox --unmount` reverses this for the current directory — including the
-hashed target on a collision.
+hashed target on a collision. `skybox --bridge` also starts the capability
+bridge for this session; without it, no bridge process runs.
 
 Mounts live until **reboot or `--unmount`**, not until the client exits: other
 terminals share the same server and may still be using the mount.
@@ -147,20 +165,149 @@ keeps failing creation with `EOVERFLOW`).
 
 ---
 
+## Capabilities: opening a pull request
+
+An exported repository is editable but has no authority to push. `skybox`
+starts a **bridge** as you, in the same session, and the agent gets one verb
+through it:
+
+```text
+opencode server (opencode-agent)
+  └─ MCP tool: open_pr(repo, branch, title, body)
+        │ stdio, JSON-RPC
+        ▼
+  skybox-mcp (opencode-agent; untrusted transport)
+        │ Unix socket, SO_PEERCRED
+        ▼
+  skybox-bridge (you)
+        │ live mount allowlist + recorded remote
+        ▼
+     git push (your SSH config) → gh pr create (your gh login)
+```
+
+Two rules keep the boundary intact:
+
+1. **The shim is untrusted transport.** It runs as the agent, contains no
+   credential and no policy, and the agent can replace or bypass it. All
+   authority and validation live in the bridge.
+2. **The bridge is not a `gh` passthrough.** It exposes `open_pr`, not
+   `gh_api(args)` or `git(args)`. The agent already has arbitrary execution
+   *inside* the sandbox; the bridge must not lend it arbitrary execution
+   *outside* it.
+
+### What it accepts
+
+`repo` is the **agent-side** path of the export (normally the workspace), not
+your host path. The bridge:
+
+1. resolves it to the source of a live, idmapped bind mount under `coding/`,
+   and requires that source to be owned by you;
+2. compares `remote.origin.url` with the value `skybox` recorded when you
+   started the session, and refuses a remote that changed afterwards (review
+   `git remote -v` before exporting a repository you do not fully trust: the
+   snapshot trusts what is in your working tree at that moment);
+3. accepts only GitHub **SSH** remotes (an alias such as `github:owner/repo`
+   is fine; HTTPS is not, because a repository-controlled credential helper
+   would be another way to execute code as you);
+4. requires `branch` to exist locally, start with one of `feat/`, `fix/`,
+   `docs/`, `chore/`, `refactor/`, `test/`, `perf/`, `build/`, `ci/`,
+   `style/`, and differ from the default branch;
+5. refuses a branch that already exists on the remote at a different commit
+   (it will not update or force-push someone else's branch);
+6. pushes with argv only — no shell, no force, hooks disabled, no submodule
+   recursion, `GIT_TERMINAL_PROMPT=0` — then runs `gh pr create` with a bounded
+   title/body.
+
+`open_pr` returns `{"url": "https://github.com/…/pull/N"}`. If an open PR
+already exists for the branch, it returns that URL instead of creating a
+duplicate.
+
+### Enable it
+
+The bridge is opt-in: run `skybox --bridge` (instead of plain `skybox`) in the
+session where you want `open_pr`. There is no service restart and nothing left
+running afterwards — each bridge lives and dies with the client that started
+it, so every session that wants `open_pr` passes the flag. It needs `gh`
+authenticated as *you* for `github.com`, and an SSH remote for `origin`:
+
+```sh
+gh auth login
+git remote -v
+```
+
+The agent's OpenCode config is manual, like the permissions policy. Add the
+shim to `/var/lib/opencode-agent/home/.config/opencode/opencode.json`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "skybox": {
+        "type": "local",
+        "command": ["/usr/bin/skybox-mcp"],
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+If the agent's policy is deny-by-default, allow `skybox_open_pr` (or
+`skybox_*`). That rule is a guardrail, not the boundary: the agent can reach
+the socket directly because it shares the agent uid. OpenCode watches its
+config and reloads MCP servers, so a running server picks the entry up without
+a restart.
+
+### Lifecycle and limits
+
+- The bridge is detached from the terminal (cwd `/`, so it does not pin the
+  export) but watches the `skybox` client PID and exits when that client does.
+  Each `skybox --bridge` session starts its own bridge, so a second terminal
+  that also passes `--bridge` keeps its own capability. The bridge re-reads the
+  mount table on every call, so `--unmount` removes the repository from the
+  allowlist immediately. For a 24/7 headless setup, run `skybox-bridge` under
+  `systemd --user` with `--parent-pid 0` (and arrange `SSH_AUTH_SOCK`).
+- The socket lives at `coding/.bridges/<your-uid>/bridge-<pid>.sock`
+  (`0660`, group `agent-workspace`); the per-user directory is yours (`0750`),
+  and each `skybox --bridge` session starts its own bridge. `coding/.bridges/`
+  itself is root-owned, so the agent cannot replace the state next to the
+  sockets.
+- **Every session shares the agent uid.** A bridge can tell that the caller is
+  `opencode-agent` (`SO_PEERCRED`), but not which agent or session: the agent
+  gets the union of every running bridge and the exports they own.
+  Per-agent scoping needs a separate OS user/server, the direction in
+  `docs/ideas/containers-vs-os-user.md`.
+- **Branch content is not scoped.** The bridge controls the branch name, not
+  the commits: the agent controls those. Branch protection, required reviews,
+  CI and secret scoping on the remote are the remaining controls. A pushed
+  branch can also trigger CI; on a repository that exposes secrets to same-repo
+  `pull_request` runs, that is an exfiltration path the bridge does not fix.
+- **The bridge runs with your authority.** A bug in its argument handling is a
+  real escalation across the boundary; keep the code small, argv-only, and free
+  of shell interpolation. The only verb is `open_pr`.
+
+---
+
 ## Requirements
 
 - Linux with idmapped-mount support (kernel ≥ 5.12; btrfs ≥ 5.15, ext4/xfs/fat
   and others). The **source** filesystem must support it.
-- util-linux ≥ 2.39 (`mount -o X-mount.idmap=…`), `coreutils` (`stat`), `jq`,
-  `curl` — all in `base`/official repos.
+- util-linux ≥ 2.39 (`mount -o X-mount.idmap=…`, `setsid`), `coreutils`,
+  `curl`, `git` — all in `base`/official repos.
 - `sudo` for the one-time mount per project.
+- Building the package needs `cargo` (`makedepends`); the installed binaries
+  need no Python or Rust runtime.
+- For `open_pr`: `gh` (github-cli) authenticated as you for `github.com`, and
+  an SSH remote for `origin` (for example an alias from your `~/.ssh/config`).
+  Both are optional if you do not use capabilities.
 
 ---
 
 ## Install
 
 ```sh
-sudo pacman -U opencode-skybox-1.1.0-2-any.pkg.tar.zst
+sudo pacman -U opencode-skybox-1.2.0-3-x86_64.pkg.tar.zst
 sudo usermod -aG agent-workspace "$USER"   # then re-login (or: newgrp agent-workspace)
 skybox                                     # from any project directory
 ```
@@ -169,12 +316,17 @@ The package creates the `agent-workspace` group and the `opencode-agent` system
 account (a package owns its service account — cf. `postgres`, `mysql`), generates
 `/etc/opencode-agent/password`, and enables/starts the service. The agent user
 must be configured once with a deny-by-default `permissions` policy and provider
-credentials (see `commitments.md`).
+credentials (see `commitments.md`). If you want the agent to open pull requests,
+also add the `skybox` MCP entry from "Capabilities" to the agent's OpenCode
+config and run `gh auth login` as yourself — both are manual by design.
 
-Everything in `packaging/` installs under `/usr`; sources are plain files next
-to the `PKGBUILD` and will move to their own git repo later. Maintenance
-scripts live outside it, in `scripts/`, and are wired up as
-[mise](https://mise.jdx.dev/) tasks (`mise tasks`).
+Everything in `packaging/` installs under `/usr`. The three binaries are built
+from the Rust workspace at the repository root: `prepare()` copies `Cargo.toml`,
+`Cargo.lock` and `crates/` into the build directory (makepkg would flatten a
+local `source=()` tree), fetches the locked crates, and the build runs with
+`--locked --offline`. The service, tmpfiles and sidecar remain plain files next
+to the `PKGBUILD`. Maintenance scripts live outside it, in `scripts/`, and are
+wired up as [mise](https://mise.jdx.dev/) tasks (`mise tasks`).
 
 ---
 
@@ -186,7 +338,7 @@ in one step:
 
 ```sh
 mise run release                   # refresh the sums, pkgrel + 1
-mise run release --pkgver 1.1.0    # a real version change (resets pkgrel to 1)
+mise run release --pkgver 1.2.0    # a real version change (resets pkgrel to 1)
 ```
 
 The rule lives in `AGENTS.md` ("Versioning & releases"); why the `PKGBUILD` is
@@ -196,12 +348,15 @@ The task body is `scripts/release`, a small bash script that leans on
 `updpkgsums`: that regenerates the checksum block from the files in `source=()`
 order, which is what makepkg itself expects (sums are matched to sources
 **positionally**, so a hand-pasted block that is reordered or partly updated
-verifies the wrong file against the wrong hash). The script only adds the part
-`updpkgsums` has no tool for — the version bump: `pkgrel` goes up by one, and
-`pkgver` only when you pass `--pkgver`. `updpkgsums` writes the `PKGBUILD` only
-after makepkg succeeds, so a failure leaves it untouched. Inspect the result with
-`git diff packaging/PKGBUILD`; committing and tagging stay manual — the commit
-message is the release note.
+verifies the wrong file against the wrong hash). It then bumps the version:
+`pkgrel` goes up by one, and `pkgver` only when you pass `--pkgver`.
+`updpkgsums` writes the `PKGBUILD` only after makepkg succeeds, so a failure
+leaves it untouched. Inspect the result with `git diff packaging/PKGBUILD`;
+committing and tagging stay manual — the commit message is the release note.
+
+After changing the tools, run `mise run test-rust` and `mise run check-egress`.
+The package build itself fetches crates in `prepare()` and builds with
+`--locked --offline`; `Cargo.lock` is committed.
 
 ---
 
@@ -211,9 +366,10 @@ message is the release note.
 systemctl status opencode-agent
 ls -l /run/opencode-agent/server.json      # opencode-agent agent-workspace 0640
 id -nG opencode-agent "$USER"              # both list agent-workspace
-ls -ld /var/lib/opencode-agent          # 0750 opencode-agent agent-workspace
+ls -ld /var/lib/opencode-agent          # 0750 root agent-workspace
 ls -ld /var/lib/opencode-agent/home     # 0700 opencode-agent opencode-agent
-ls -ld /var/lib/opencode-agent/coding   # 0750 opencode-agent agent-workspace
+ls -ld /var/lib/opencode-agent/coding   # 0750 root agent-workspace
+ls -ld /var/lib/opencode-agent/coding/worktrees  # 0750 opencode-agent agent-workspace
 # $HOME comes from the passwd entry:
 tr '\0' '\n' < "/proc/$(pgrep -f 'opencode serve')/environ" | grep '^HOME='
 #   -> HOME=/var/lib/opencode-agent/home
@@ -224,6 +380,7 @@ In a project, after `skybox`:
 ```sh
 findmnt -T /var/lib/opencode-agent/coding/<basename> -o TARGET,SOURCE,FSTYPE,OPTIONS
 mountpoint /var/lib/opencode-agent/coding/<basename>
+find /var/lib/opencode-agent/coding/.bridges -maxdepth 2 -name 'bridge-*.sock' -ls
 
 # idmap direction: agent-side file shows the agent's uid:gid …
 stat -c '%u:%g %n' <your-project>/some-file \
@@ -236,8 +393,8 @@ sudo -u opencode-agent -g agent-workspace touch /var/lib/opencode-agent/coding/<
 stat -c '%u:%g %n' <your-project>/probe
 ```
 
-After a reboot, `/var/lib/opencode-agent/coding` is empty again (the tmpfiles
-`D` entry) while `home/` is intact.
+After a reboot, `/var/lib/opencode-agent/coding` is empty again except for the
+recreated `worktrees/` (the tmpfiles `D` entry) while `home/` is intact.
 
 If the agent-side path does not appear in the server at all, that is a mount
 *propagation* issue (the unit runs in its own mount namespace), not a mapping
@@ -313,6 +470,10 @@ sessions are signed out.
   `docs/decisions.md`.
 - **Non-recursive bind:** nested mounts under the exported directory are not
   exposed (same as bindfs), which is good for containment.
+- **Capabilities cross the boundary only through the bridge.** The agent never
+  receives a GitHub credential. `open_pr` is executed by a process you own,
+  limited to live exports and the remote recorded when you ran `skybox`. The
+  bridge's authority is yours, so its argv handling is boundary code.
 - **Guardrail on top:** the OS user is the boundary; a deny-by-default
   `permissions` policy in the agent user's OpenCode config is the guardrail.
 
@@ -330,6 +491,18 @@ sessions are signed out.
   btrfs, which supports it.
 - **Mounted subtree is owner-power**, as described above — idmapped mounts do not
   give a *narrower* privilege than bindfs did.
+- **The capability bridge trusts the remote at export time.** `.git/config` is
+  writable by the agent, so `skybox` snapshots `remote.origin.url`; changing
+  the remote after the export makes `open_pr` refuse until you re-run `skybox`.
+  HTTPS remotes are not supported.
+- **Only an exported repository root can open a PR.** Export the repository
+  (or worktree) root, not a subdirectory of a larger repository; the bridge
+  refuses a git root outside the export.
+- **The bridge is opt-in and session-bound.** Plain `skybox` starts no bridge;
+  `skybox --bridge` starts one that watches the client and exits with it. A
+  second terminal can start a fresh bridge by running `skybox --bridge`; for a
+  24/7 headless setup, run it under `systemd --user` with `--parent-pid 0` and
+  arrange `SSH_AUTH_SOCK` deliberately.
 - **Coding root consumes disk.** Worktrees and build artifacts under
   `/var/lib/opencode-agent/coding` live on disk (the root subvolume) instead of
   RAM/swap, but they are not quota-limited and are only cleared at reboot.
@@ -353,7 +526,9 @@ Stops and disables the service, removes `/etc/opencode-agent` and the sidecar,
 and removes the service account. The package dir `/var/lib/opencode-agent` is
 kept (the agent home — config + credentials — and the coding root); clean it
 deliberately with `sudo rm -rf /var/lib/opencode-agent`. Any live exports are
-unmounted on reboot. Policy and rationale: D6.
+unmounted on reboot. A capability bridge you started is your process, not the
+service: `pacman -R` does not stop it. It exits at logout/reboot, and with no
+live export it can do nothing. Policy and rationale: D6.
 
 ---
 
@@ -362,6 +537,7 @@ unmounted on reboot. Policy and rationale: D6.
 | File | Contents |
 |---|---|
 | `docs/decisions.md` | append-only `Dn` records: the choice, why, and what would change it |
+| `docs/architecture.md` | component map: trust zones, crate graph, egress rules |
 | `commitments.md` | work in flight, each with an exit condition |
 | `docs/ideas/` | open questions, deleted once decided |
 | `AGENTS.md` | conventions and invariants for anyone (or anything) changing this repo |

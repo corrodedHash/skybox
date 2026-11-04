@@ -15,10 +15,12 @@ set -eu
 
 url=http://127.0.0.1:4096
 # The mount root is disk-backed: a package directory under /var/lib, flushed at
-# every boot by the tmpfiles.d `D` entry (opencode-skybox.conf). Its 0750
-# opencode-agent:agent-workspace mode (with traversal through the 0750 parent)
-# gives both the human (group) and the agent access. It cannot live under the
-# agent's 0700 home: the human client must be able to chdir() into a mount.
+# every boot by the tmpfiles.d `D` entry (opencode-skybox.conf). It is
+# root:agent-workspace 0750 (mount targets are created by root, not by the
+# agent) with traversal through the 0750 parent for the human and the agent.
+# The agent's writable worktrees live in `coding/worktrees` (agent-owned). It
+# cannot live under the agent's 0700 home: the human client must be able to
+# chdir() into a mount.
 projects_root=/var/lib/opencode-agent/coding
 
 umask 027

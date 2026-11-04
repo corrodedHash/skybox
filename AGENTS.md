@@ -6,7 +6,7 @@ flight is in `commitments.md`; open questions are in `docs/ideas/`.
 
 ## Before changing the sandbox
 
-Read `docs/decisions.md` before touching `packaging/skybox`, the unit,
+Read `docs/decisions.md` before touching `crates/skybox-cli`, the unit,
 `write-sidecar`, the tmpfiles rule, or the `.install` hook. D1–D3 are
 load-bearing, and each exists because the obvious change broke something real —
 twice in a way that looked like a bug somewhere else (file creation failing with
@@ -22,6 +22,9 @@ One line each; the ID is where the reasoning is.
   the boundary and it breaks V8/WASM, `hk` and `gdb`. → D2
 - The coding root stays disk-backed at `/var/lib/opencode-agent/coding`,
   flushed by the tmpfiles `D` rule. → D3
+- Mount targets live in the root-owned coding root; only `coding/worktrees/` is
+  agent-writable. A target the agent can replace with a symlink is not a
+  trustworthy allowlist. → D13
 - `packaging/PKGBUILD`'s `pkgver`-`pkgrel` is the only version. → D4
 - `skybox` maps the service's **effective** gid (`Group=`, read from the
   sidecar), never `opencode-agent`'s passwd primary group. Mapping the wrong gid
@@ -33,6 +36,13 @@ One line each; the ID is where the reasoning is.
 - The libvirt domain keeps a `<video>` device. libvirt launches with
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11
+- Capability writes go through `skybox-bridge` only: one validated verb
+  (`open_pr`), argv-only, live-mount allowlist, remote recorded by `skybox`.
+  Never add `gh_api`/`git(args)` or a shell to it. → D12
+- Remote egress lives only in `skybox-egress`, and only `skybox-bridge` may
+  depend on it. `skybox` may run local host commands but must not depend on the
+  egress crate; `skybox-mcp` and `skybox-policy` stay free of egress and
+  `Command`. → D14
 
 ## Versioning & releases
 
@@ -41,10 +51,11 @@ One line each; the ID is where the reasoning is.
 - **A behavior change bumps `pkgver`** — new features, fixes, changed defaults.
   Run `mise run release --pkgver X.Y.Z`, which resets `pkgrel` to 1.
 - **A packaging-only change bumps `pkgrel`** — dependencies, build/install
-  hooks, checksum refresh, or comment-only edits to files that ship in the
-  package. Run `mise run release`. Editing `skybox`/`write-sidecar` invalidates
-  `sha256sums`, so such edits still need a revision — never re-cut an existing
-  `pkgrel` silently.
+  hooks, checksum refresh, or an implementation-only rewrite. Run
+  `mise run release`. The Rust workspace is copied in `prepare()` and is not in
+  `source=()`; edits to `write-sidecar`, the unit or the tmpfiles still
+  invalidate `sha256sums`, and any change to shipped code needs a revision —
+  never re-cut an existing `pkgrel` silently.
 - **Docs change nothing.** `README.md`, `AGENTS.md`, `commitments.md` and
   `docs/` are not in `source=()`, so a commit touching only them needs no
   revision at all.
@@ -62,6 +73,7 @@ them is what makes docs rot.
 | `AGENTS.md` | how to work here: conventions, invariants (this file) | adding one-line rules |
 | `commitments.md` | work in flight, each with an exit condition | deleting lines |
 | `docs/decisions.md` | `Dn` records: choice, why, what would change it | appending |
+| `docs/architecture.md` | component map: trust zones, crate graph, egress rules | rewriting |
 | `docs/ideas/` | open questions | deleting files |
 
 An idea does not graduate *in place*: it becomes a decision (yes **or** no), or

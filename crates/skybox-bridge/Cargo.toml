@@ -1,0 +1,17 @@
+[package]
+name = "skybox-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+skybox-types.workspace = true
+skybox-proto.workspace = true
+skybox-policy.workspace = true
+skybox-egress.workspace = true
+serde_json.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

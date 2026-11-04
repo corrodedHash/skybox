@@ -168,8 +168,8 @@ identification is `stat -c '%d:%i'` rather than a `--fsname` equivalent.
 **Would change if:** collisions become common enough that one project gets two
 paths, or sessions keyed by path start to split.
 
-**Evidence:** `packaging/skybox` (target selection); `README.md` "How `skybox`
-decides where to mount".
+**Evidence:** `crates/skybox-cli/src/main.rs` (target selection); `README.md`
+"How `skybox` decides where to mount".
 
 ---
 
@@ -441,3 +441,148 @@ alone. Then the `<video>` element can go, and this record should say why.
 (`serial.log`: GRUB cycles, no kernel output; `qemu-debug.log`: 168 resets, all
 at the power-on state); a TCG repro where adding `-device VGA` boots and
 `-vga none` reproduces the failure.
+---
+
+## D12 — Capability writes go through a human-owned bridge, not a credential in the sandbox
+
+**Status:** accepted 2026-11-03, `pkgver 1.2.0` · **Superseded by:** none
+
+**Decision:** the agent gets write actions through `skybox-bridge`, a process
+the human owns and `skybox --bridge` starts for the session (opt-in, like the
+MCP entry). It listens on
+`coding/.bridges/<uid>/bridge-<pid>.sock`, accepts only `opencode-agent`'s uid
+(`SO_PEERCRED`), and exposes one verb, `open_pr(repo, branch, title, body)`.
+One bridge runs per `skybox --bridge` session; several can coexist, and the
+shim uses whichever one owns the requested export.
+The sandbox side is `skybox-mcp`, a statically-described MCP shim that contains
+no credential and no policy and connects lazily. The bridge's allowlist is the
+live, idmapped bind-mount table under `coding/`, filtered to sources owned by
+the bridge's uid; `remote.origin.url` is snapshotted by `skybox` at export time
+because `.git/config` is inside the export and therefore writable by the agent.
+Branches must use an allowed prefix, differ from the default branch, and not
+already exist on the remote at a different commit. The bridge pushes with argv
+only, disables hooks, and never exposes `gh_api(args)` or `git(args)`.
+
+**Why:**
+
+- **The credential stays outside the sandbox** (D1's boundary is the OS user,
+  not a wrapper). A PAT or `gh` config in the agent home is usable with `curl`
+  regardless of which tool surfaced it; a human-owned process is a second OS
+  user boundary, not another guardrail.
+- **The mount table is a kernel-backed allowlist.** Creating a mount needs
+  root; the agent has no capabilities, and the mount targets are root-created
+  in a root-owned coding root (D13), so the set of live idmapped exports is a
+  trustworthy record of what the human chose. No registration protocol or
+  agent-writable state decides which repositories are in scope.
+- **Narrow verbs are the capability surface.** The agent already has arbitrary
+  execution inside the sandbox; a `gh` or `git` passthrough would lend it
+  arbitrary execution outside. Each verb is a separate policy decision, so the
+  first one is the smallest useful write action.
+- **The remote must be pinned outside `.git`.** The mount table pins the
+  directory but not the remote; the agent can rewrite `.git/config` to push to
+  any repository the human's credentials reach. Snapshotting the remote in the
+  human-owned bridge directory closes that hole and makes the allowlist mean
+  what it says. The snapshot is per export and is refreshed by `skybox`, which
+  the human runs.
+
+**Rejected:** a fine-grained PAT in the agent home (exfiltratable, and
+repository-wide write); a GitHub App or root broker (still ends with a token in
+the sandbox or a root daemon at rest, and needs no human presence); a
+`gh`/`git` passthrough (turns a narrow ability into general authority); a
+per-agent/per-session token (the shim and agent share a uid, so the agent can
+read `/proc/<pid>/environ` or connect to the socket itself); deriving the
+remote from `.git/config` at call time (agent-writable).
+
+**Would change if:** a per-capability OS user/server appears (the
+`containers-vs-os-user.md` direction), OpenCode grows native per-session host
+tool injection or host-socket MCP (the shim disappears), or the policy surface
+grows to a CI-like service (a root broker or GitHub App becomes simpler). If
+HTTPS remotes become a requirement, add a scoped credential-helper design; do
+not move a token into the sandbox.
+
+**Evidence:** `crates/skybox-bridge`, `crates/skybox-mcp`, the bridge setup in
+`crates/skybox-cli`, and the deleted `docs/ideas/agent-capabilities.md`. The
+original Python bridge and shim were removed after the port. The scope limits (shared agent uid, branch
+content, CI) are in `README.md` "Capabilities".
+
+---
+
+## D13 — Mount targets live in a root-owned coding root; only `worktrees/` is agent-writable
+
+**Status:** accepted 2026-11-03, `pkgver 1.2.0` · **Superseded by:** none
+
+**Decision:** `/var/lib/opencode-agent` and `coding/` are mode `0750`, owner
+`root:agent-workspace`; `coding/worktrees/` is mode `0750`, owner
+`opencode-agent:agent-workspace`. `skybox` creates mount targets directly under
+the root-owned coding root. The agent gets its writable scratch space
+(worktrees, build dirs) under `worktrees/`. The reserved names `worktrees` and
+`.bridges` are never mount targets: a project with either basename gets the
+deterministic `sha256[:8]` suffix that a collision gets (D5).
+
+**Why:** the capability bridge treats the live mount table as the allowlist
+(D12), and that is only true if a mount target is what it claims to be. The
+coding root used to be agent-owned (the agent creates worktrees there), so the
+agent could replace `coding/<name>` with a symlink before the human's `sudo
+mount`; `mount(8)` follows it, turning a project export into a mount over an
+arbitrary host directory. A permission check inside `skybox` cannot close that
+race: the agent owns the parent and can swap the entry between the check and
+the mount. Making the target parent root-owned removes the ability; the agent's
+scratch space moves one level down, where it cannot affect mount targets.
+
+**Rejected:** `[ ! -L "$target" ]` (or an `lstat`/`realpath` check) in
+`skybox` — a TOCTOU check on an attacker-writable parent; a root-owned
+`.exports/` below the agent-owned coding root — the agent can rename the
+`.exports/` entry itself because `coding/` is still writable.
+
+**Would change if:** the mount target moves into a per-project namespace or
+container (D1 superseded), or the agent's scratch space moves off this tree.
+
+**Evidence:** `packaging/opencode-skybox.tmpfiles`,
+`crates/skybox-cli/src/main.rs`, `README.md` "How the export works". The failure mode is the same class as D1:
+a path the agent can write is not a boundary.
+
+---
+
+## D14 — The tools are a Rust workspace whose dependency graph encodes egress
+
+**Status:** accepted 2026-11-03, `pkgver 1.2.0` · **Superseded by:** none
+
+**Decision:** `skybox`, `skybox-mcp` and `skybox-bridge` are binaries in one
+Cargo workspace. Remote egress is confined to `skybox-egress`, and only
+`skybox-bridge` may depend on that crate. The agent-side `skybox-mcp` and the
+human-side `skybox` have no egress dependency: no `skybox-egress`, no HTTP/TLS
+crate, no `Command`, and no socket other than AF_UNIX (the shim) or loopback
+(the health check). Policy lives in a pure `skybox-policy` crate; the bridge
+turns a validated request into an immutable plan and `skybox-egress` turns that
+plan into argv. The workspace has separate binaries, not one multicall binary,
+so the agent-side process cannot link the egress code even by accident.
+
+**Why:**
+
+- **The Python split was a process boundary with nothing in the code layout
+  enforcing it.** A future edit could add a `gh` call to the shim and every
+  existing test would still pass. The Cargo graph makes "which binary can cause
+  a GitHub request" a property you can review in `Cargo.toml` and check with
+  `cargo tree`.
+- **The egress surface is the part that must stay small.** D12 already says the
+  bridge is not a `gh`/`git` passthrough. One crate that names every remote
+  destination, plus one manifest listing each verb's outbound fields, keeps that
+  decision visible when a new capability is proposed.
+- **Rust removes the interpreter without growing the trust surface.** The
+  programs are blocking, line-oriented and stdlib-sized; `git`/`gh` stay
+  external, so the package does not gain an HTTP client. `serde_json` also
+  replaces the `jq` calls in `skybox`.
+
+**Rejected:** keeping Python (no structural egress check; the split stays a
+convention); one multicall binary (the agent-side process would link the egress
+code); moving the policy into `skybox-bridge` (it would need a sandbox to test);
+rewriting `gh` as an HTTP client (larger attack surface, worse auth parity).
+
+**Would change if:** the shim disappears because OpenCode grows native
+per-session host tools (D12's would-change clause), or the egress verbs grow
+enough that the executor should be a separate process or service. Neither
+changes the rule that agent-side code must not link remote authority.
+
+**Evidence:** `docs/architecture.md`; the Cargo workspace under `crates/`. The
+Python shim and bridge it replaced were removed once the Rust binaries passed
+the same cases.
