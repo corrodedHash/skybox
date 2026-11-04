@@ -1,6 +1,7 @@
-//! `skybox` — export the cwd to the agent, unmount it, and start the bridge.
+//! `skybox` — export the cwd to the agent, unmount it, and optionally start
+//! the capability bridge.
 //!
-//! This is a port of `packaging/skybox`. It runs local host commands
+//! It replaces the original shell client. It runs local host commands
 //! (`sudo`, `mount`, `umount`, `curl`, `git`, `setsid`, `opencode`) but never
 //! constructs a shell command line: every argument is an argv element.
 
@@ -46,12 +47,9 @@ fn run() -> Result<(), i32> {
         return Err(1);
     };
 
-    let unmount = args
-        .first()
-        .is_some_and(|arg| arg == OsStr::new("--unmount"));
-    if unmount {
-        args.remove(0);
-    }
+    let flags = parse_flags(&mut args);
+    let unmount = flags.unmount;
+    let bridge = flags.bridge;
 
     let src = match fs::canonicalize(".") {
         Ok(path) => path,
@@ -85,20 +83,43 @@ fn run() -> Result<(), i32> {
 
     health_check(&sidecar.url, &sidecar.password)?;
 
-    if ensure_bridges(&sidecar.projects_root, agent_gid) {
-        let bridges = bridges_dir(&sidecar.projects_root);
-        if !record_origin(&bridges, &choice.target, &src) {
-            eprintln!("skybox: could not snapshot the repository remote — open_pr disabled");
+    if bridge {
+        if ensure_bridges(&sidecar.projects_root, agent_gid) {
+            let bridges = bridges_dir(&sidecar.projects_root);
+            if !record_origin(&bridges, &choice.target, &src) {
+                eprintln!("skybox: could not snapshot the repository remote — open_pr disabled");
+            }
+            start_bridge(&bridges, &sidecar.projects_root, agent_uid, agent_gid);
+        } else {
+            eprintln!(
+                "skybox: could not prepare {} — open_pr disabled",
+                bridges_root(&sidecar.projects_root).display()
+            );
         }
-        start_bridge(&bridges, &sidecar.projects_root, agent_uid, agent_gid);
-    } else {
-        eprintln!(
-            "skybox: could not prepare {} — open_pr disabled",
-            bridges_root(&sidecar.projects_root).display()
-        );
     }
 
     exec_opencode(&sidecar.url, &choice.target, &sidecar.password, &args)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Flags {
+    unmount: bool,
+    bridge: bool,
+}
+
+/// Consume `skybox`'s own leading flags; everything from the first other
+/// argument on belongs to `opencode`.
+fn parse_flags(args: &mut Vec<OsString>) -> Flags {
+    let mut flags = Flags::default();
+    while let Some(first) = args.first() {
+        match first.to_str() {
+            Some("--unmount") => flags.unmount = true,
+            Some("--bridge") => flags.bridge = true,
+            _ => break,
+        }
+        args.remove(0);
+    }
+    flags
 }
 
 // ---------------------------------------------------------------------------
@@ -844,6 +865,41 @@ mod tests {
         fn mounted_from(&self, target: &Path, src: &Path) -> bool {
             self.is_mountpoint(target) && self.sources.get(target) == Some(&src.to_path_buf())
         }
+    }
+
+    #[test]
+    fn flags_are_consumed_in_any_order_at_the_front() {
+        let mut args = vec![
+            OsString::from("--bridge"),
+            OsString::from("--unmount"),
+            OsString::from("--model"),
+            OsString::from("x"),
+        ];
+        assert_eq!(
+            parse_flags(&mut args),
+            Flags {
+                unmount: true,
+                bridge: true
+            }
+        );
+        assert_eq!(args, vec![OsString::from("--model"), OsString::from("x")]);
+    }
+
+    #[test]
+    fn no_flags_means_no_bridge() {
+        let mut args: Vec<OsString> = Vec::new();
+        assert_eq!(parse_flags(&mut args), Flags::default());
+    }
+
+    #[test]
+    fn a_flag_after_a_positional_belongs_to_opencode() {
+        let mut args = vec![
+            OsString::from("--model"),
+            OsString::from("x"),
+            OsString::from("--bridge"),
+        ];
+        assert_eq!(parse_flags(&mut args), Flags::default());
+        assert_eq!(args.len(), 3);
     }
 
     #[test]

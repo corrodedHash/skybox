@@ -43,7 +43,7 @@ skybox-bridge (you)                         live-mount allowlist + recorded orig
 skybox (you)
   ├── sudo mount/umount          export / unmount the cwd
   ├── HTTP 127.0.0.1:4096        health check only
-  └── exec skybox-bridge         one bridge per session
+  └── exec skybox-bridge         only with --bridge
 ```
 
 ### The MCP path
@@ -60,10 +60,11 @@ thin `socat`:
   `coding/.bridges/<uid>/*.sock` and trying each bridge. A bridge that does not
   own the requested export answers `{"data":{"skybox":"not-exported"}}`, which
   means "try the next one"; anything else is the result.
-- `skybox-bridge` listens on a per-session socket
-  (`bridge-<pid>.sock`), accepts only the agent uid (`SO_PEERCRED`), and exits
-  when the `skybox` client that started it does. Several sessions may coexist;
-  the agent gets the union of their exports (a known limit, D12).
+- `skybox-bridge` starts only when the client asks for it (`skybox --bridge`).
+  It listens on a per-session socket (`bridge-<pid>.sock`), accepts only the
+  agent uid (`SO_PEERCRED`), and exits when the client that started it does.
+  Several sessions may coexist; the agent gets the union of their exports (a
+  known limit, D12).
 - The bridge re-reads `/proc/self/mountinfo` on every call, so `--unmount`
   removes a repository from the allowlist immediately, with no registration
   step. The remote is the snapshot `skybox` wrote to
@@ -218,21 +219,18 @@ or CI:
   are placeholders; `serverInfo.version` stays informational ("unversioned")
   unless it is injected from the package version at build time.
 - `skybox`, `skybox-mcp` and `skybox-bridge` install to the same three paths as
-  the Python versions, so an upgrade does not change the unit or the MCP entry.
+  the original implementations, so an upgrade does not change the unit or the
+  MCP entry.
 - `write-sidecar` (15 lines) and `scripts/release` stay shell. Porting them
   would add build surface without removing a trust question.
 
 ## Migration order
 
-1. `skybox-mcp` — no privilege, no egress, the easiest differential test
-   against the Python shim.
-2. `skybox-bridge` — port the policy and egress crates with it; keep the
-   Python bridge available until the Rust one passes the same cases.
-3. `skybox` — the mount/unmount/idmap path; keep the shell script as the
-   fallback until a fresh-box acceptance pass.
-
-The Python files and their tests are removed only after parity. Until then the
-package can install either implementation behind the same paths.
+The port is complete: `skybox-mcp`, `skybox-bridge` and `skybox` are the Rust
+binaries, and the Python bridge/shim, their tests and the original shell client
+have been removed. What remains is the fresh-box acceptance pass in
+`commitments.md`; until its boxes are ticked, the package ships only the Rust
+binaries.
 
 ## Non-goals
 

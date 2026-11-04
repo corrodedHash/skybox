@@ -26,9 +26,8 @@
 //! agent-side shim answers MCP `initialize`/`tools/list` itself and forwards
 //! only `tools/call`.
 //!
-//! This is a port of `packaging/skybox_bridge.py`; the messages are kept where
-//! a test or a model may match on them. See `docs/architecture.md` and
-//! D12/D14.
+//! It replaces the earlier Python bridge; the messages are kept where a test or
+//! a model may match on them. See `docs/architecture.md` and D12/D14.
 
 #![forbid(unsafe_code)]
 

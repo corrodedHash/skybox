@@ -34,7 +34,8 @@ Anything without a test or a date is a wish, and wishes start as a question in
 
 ## `1.2.0-3` — agent capabilities
 
-- [ ] In an exported repo, `skybox` creates
+- [ ] In an exported repo, plain `skybox` creates no bridge and no
+      `.bridges/` entry. `skybox --bridge` creates
       `coding/.bridges/<uid>/bridge-<pid>.sock` (`0660`, you:`agent-workspace`)
       and `origins/` (`0700`); `bridge.log` has no startup error.
 - [ ] With the `skybox` MCP entry configured, `open_pr` on a `feat/` branch
@@ -43,13 +44,11 @@ Anything without a test or a date is a wish, and wishes start as a question in
       that does not exist locally; the default branch; an existing remote
       branch at a different commit; a repository-local `url.*` rewrite; a URL
       that is not a GitHub SSH remote.
-- [ ] Without a bridge (no `skybox` session), the shim still lists `open_pr` and
-      answers "no skybox bridge" instead of failing the MCP server.
+- [ ] Without a bridge (no `skybox --bridge` session), the shim still lists
+      `open_pr` and answers "no skybox bridge" instead of failing the MCP
+      server.
 - [ ] `skybox --unmount` removes the repository from the allowlist immediately;
       `open_pr` then refuses it even though the bridge keeps running.
-- [ ] After the acceptance pass, delete `packaging/skybox_mcp.py`,
-      `packaging/skybox_bridge.py` and `tests/test_*.py`; `mise run test`
-      already runs the Rust suite.
 
 ## Untested paths
 
@@ -67,6 +66,6 @@ Anything without a test or a date is a wish, and wishes start as a question in
       credentials via
       `sudo -u opencode-agent -H opencode auth login`. Not automated by the
       package — the policy is the guardrail and is meant to be read.
-- [ ] If `open_pr` is wanted: `gh auth login` as yourself, an SSH `origin`, and
-      the `skybox` MCP entry in the agent's `opencode.json` (manual, like the
-      policy).
+- [ ] If `open_pr` is wanted: `skybox --bridge`, `gh auth login` as yourself, an
+      SSH `origin`, and the `skybox` MCP entry in the agent's `opencode.json`
+      (manual, like the policy).

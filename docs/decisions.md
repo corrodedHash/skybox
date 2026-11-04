@@ -168,8 +168,8 @@ identification is `stat -c '%d:%i'` rather than a `--fsname` equivalent.
 **Would change if:** collisions become common enough that one project gets two
 paths, or sessions keyed by path start to split.
 
-**Evidence:** `packaging/skybox` (target selection); `README.md` "How `skybox`
-decides where to mount".
+**Evidence:** `crates/skybox-cli/src/main.rs` (target selection); `README.md`
+"How `skybox` decides where to mount".
 
 ---
 
@@ -448,11 +448,12 @@ at the power-on state); a TCG repro where adding `-device VGA` boots and
 **Status:** accepted 2026-11-03, `pkgver 1.2.0` · **Superseded by:** none
 
 **Decision:** the agent gets write actions through `skybox-bridge`, a process
-the human owns and `skybox` starts for the session. It listens on
+the human owns and `skybox --bridge` starts for the session (opt-in, like the
+MCP entry). It listens on
 `coding/.bridges/<uid>/bridge-<pid>.sock`, accepts only `opencode-agent`'s uid
 (`SO_PEERCRED`), and exposes one verb, `open_pr(repo, branch, title, body)`.
-One bridge runs per `skybox` session; several can coexist, and the shim uses
-whichever one owns the requested export.
+One bridge runs per `skybox --bridge` session; several can coexist, and the
+shim uses whichever one owns the requested export.
 The sandbox side is `skybox-mcp`, a statically-described MCP shim that contains
 no credential and no policy and connects lazily. The bridge's allowlist is the
 live, idmapped bind-mount table under `coding/`, filtered to sources owned by
@@ -499,9 +500,9 @@ grows to a CI-like service (a root broker or GitHub App becomes simpler). If
 HTTPS remotes become a requirement, add a scoped credential-helper design; do
 not move a token into the sandbox.
 
-**Evidence:** `packaging/skybox_bridge.py`, `packaging/skybox_mcp.py`, the
-bridge setup in `packaging/skybox`, and the deleted
-`docs/ideas/agent-capabilities.md`. The scope limits (shared agent uid, branch
+**Evidence:** `crates/skybox-bridge`, `crates/skybox-mcp`, the bridge setup in
+`crates/skybox-cli`, and the deleted `docs/ideas/agent-capabilities.md`. The
+original Python bridge and shim were removed after the port. The scope limits (shared agent uid, branch
 content, CI) are in `README.md` "Capabilities".
 
 ---
@@ -536,8 +537,8 @@ scratch space moves one level down, where it cannot affect mount targets.
 **Would change if:** the mount target moves into a per-project namespace or
 container (D1 superseded), or the agent's scratch space moves off this tree.
 
-**Evidence:** `packaging/opencode-skybox.tmpfiles`, `packaging/skybox`,
-`README.md` "How the export works". The failure mode is the same class as D1:
+**Evidence:** `packaging/opencode-skybox.tmpfiles`,
+`crates/skybox-cli/src/main.rs`, `README.md` "How the export works". The failure mode is the same class as D1:
 a path the agent can write is not a boundary.
 
 ---
@@ -582,6 +583,6 @@ per-session host tools (D12's would-change clause), or the egress verbs grow
 enough that the executor should be a separate process or service. Neither
 changes the rule that agent-side code must not link remote authority.
 
-**Evidence:** `docs/architecture.md`; the Cargo workspace under `crates/`; the
-Python files this replaces (`packaging/skybox_mcp.py`,
-`packaging/skybox_bridge.py`).
+**Evidence:** `docs/architecture.md`; the Cargo workspace under `crates/`. The
+Python shim and bridge it replaced were removed once the Rust binaries passed
+the same cases.

@@ -8,7 +8,6 @@
 #   mise run release --pkgver 1.2.0  # a real version change (resets pkgrel)
 #   mise run test                    # Rust workspace tests
 #   mise run check-egress            # D14 dependency boundary
-#   mise run test-legacy             # Python tests, until the acceptance pass
 #   mise run vm:build                # build vm/target/release/vm
 #   mise run vm:up                   # boot the disposable test guest
 #   mise run vm:down                 # stop and destroy it
@@ -23,10 +22,6 @@ run = "./scripts/release"
 [tasks.test]
 description = "Run the Rust workspace tests"
 run = "cargo test --workspace"
-
-[tasks.test-legacy]
-description = "Run the Python bridge/shim tests until the acceptance pass removes them"
-run = "python3 -m unittest discover -s tests -v"
 
 [tasks.check-egress]
 description = "Assert D14: only skybox-bridge links skybox-egress"

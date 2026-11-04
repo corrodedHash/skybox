@@ -4,8 +4,8 @@
 //! bridge reads the mount table, asks git for state, and passes both in. That
 //! keeps every refusal unit-testable without a sandbox.
 //!
-//! The Python reference is `packaging/skybox_bridge.py`; the messages are kept
-//! where a test or a model may match on them.
+//! It replaces the earlier Python bridge; the messages are kept where a test or
+//! a model may match on them.
 //!
 //! See `docs/architecture.md` and D12/D14.
 

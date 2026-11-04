@@ -93,8 +93,8 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see D2. |
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
-| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, starts the capability bridge, and execs `opencode --server … <agent-side-path>`. |
-| Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
+| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. |
+| Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
 | MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge. Contains no credential and no policy. |
 | Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. Disk-backed (a package directory under `/var/lib`, not tmpfs), `root:agent-workspace 0750`, flushed at every boot by a `tmpfiles.d` `D` entry — so it has the same reboot lifetime the tmpfs `RuntimeDirectory` had. `coding/worktrees/` is the agent-owned scratch space. |
 
@@ -146,7 +146,8 @@ For `src = realpath($PWD)` and `target = $projects_root/$(basename $src)`:
    previous unmount is reused, not treated as a collision).
 
 `skybox --unmount` reverses this for the current directory — including the
-hashed target on a collision.
+hashed target on a collision. `skybox --bridge` also starts the capability
+bridge for this session; without it, no bridge process runs.
 
 Mounts live until **reboot or `--unmount`**, not until the client exits: other
 terminals share the same server and may still be using the mount.
@@ -223,9 +224,11 @@ duplicate.
 
 ### Enable it
 
-The bridge starts automatically on the next `skybox`; no service restart is
-needed. It needs `gh` authenticated as *you* for `github.com`, and an SSH
-remote for `origin`:
+The bridge is opt-in: run `skybox --bridge` (instead of plain `skybox`) in the
+session where you want `open_pr`. There is no service restart and nothing left
+running afterwards — each bridge lives and dies with the client that started
+it, so every session that wants `open_pr` passes the flag. It needs `gh`
+authenticated as *you* for `github.com`, and an SSH remote for `origin`:
 
 ```sh
 gh auth login
@@ -260,15 +263,16 @@ a restart.
 
 - The bridge is detached from the terminal (cwd `/`, so it does not pin the
   export) but watches the `skybox` client PID and exits when that client does.
-  Each `skybox` session starts its own bridge, so a second terminal keeps its
-  own capability. The bridge re-reads the mount table on every call, so
-  `--unmount` removes the repository from the allowlist immediately. For a
-  24/7 headless setup, run `skybox-bridge` under `systemd --user` with
-  `--parent-pid 0` (and arrange `SSH_AUTH_SOCK`).
+  Each `skybox --bridge` session starts its own bridge, so a second terminal
+  that also passes `--bridge` keeps its own capability. The bridge re-reads the
+  mount table on every call, so `--unmount` removes the repository from the
+  allowlist immediately. For a 24/7 headless setup, run `skybox-bridge` under
+  `systemd --user` with `--parent-pid 0` (and arrange `SSH_AUTH_SOCK`).
 - The socket lives at `coding/.bridges/<your-uid>/bridge-<pid>.sock`
   (`0660`, group `agent-workspace`); the per-user directory is yours (`0750`),
-  and each `skybox` session starts its own bridge. `coding/.bridges/` itself is
-  root-owned, so the agent cannot replace the state next to the sockets.
+  and each `skybox --bridge` session starts its own bridge. `coding/.bridges/`
+  itself is root-owned, so the agent cannot replace the state next to the
+  sockets.
 - **Every session shares the agent uid.** A bridge can tell that the caller is
   `opencode-agent` (`SO_PEERCRED`), but not which agent or session: the agent
   gets the union of every running bridge and the exports they own.
@@ -494,10 +498,11 @@ sessions are signed out.
 - **Only an exported repository root can open a PR.** Export the repository
   (or worktree) root, not a subdirectory of a larger repository; the bridge
   refuses a git root outside the export.
-- **The bridge is session-bound by default.** It watches the `skybox` client
-  and exits with it. A second terminal can start a fresh bridge by running
-  `skybox`; for a 24/7 headless setup, run it under `systemd --user` with
-  `--parent-pid 0` and arrange `SSH_AUTH_SOCK` deliberately.
+- **The bridge is opt-in and session-bound.** Plain `skybox` starts no bridge;
+  `skybox --bridge` starts one that watches the client and exits with it. A
+  second terminal can start a fresh bridge by running `skybox --bridge`; for a
+  24/7 headless setup, run it under `systemd --user` with `--parent-pid 0` and
+  arrange `SSH_AUTH_SOCK` deliberately.
 - **Coding root consumes disk.** Worktrees and build artifacts under
   `/var/lib/opencode-agent/coding` live on disk (the root subvolume) instead of
   RAM/swap, but they are not quota-limited and are only cleared at reboot.
