@@ -7,7 +7,7 @@
 //! The Python reference is `packaging/skybox_bridge.py`; the messages are kept
 //! where a test or a model may match on them.
 //!
-//! See `docs/architecture.md` and D7/D9.
+//! See `docs/architecture.md` and D12/D14.
 
 #![forbid(unsafe_code)]
 
@@ -39,7 +39,7 @@ pub use text::{check_text, check_title, find_pull_request_url, is_pull_request_u
 
 pub use skybox_types::limits::{MAX_BODY, MAX_BRANCH, MAX_REPO, MAX_TITLE, MAX_URL};
 
-/// The coding root shared with the sandbox (D8).
+/// The coding root shared with the sandbox (D13).
 pub const DEFAULT_PROJECTS_ROOT: &str = "/var/lib/opencode-agent/coding";
 
 /// Why a request was refused.

@@ -28,7 +28,7 @@
 //!
 //! This is a port of `packaging/skybox_bridge.py`; the messages are kept where
 //! a test or a model may match on them. See `docs/architecture.md` and
-//! D7/D9.
+//! D12/D14.
 
 #![forbid(unsafe_code)]
 
@@ -208,7 +208,7 @@ struct Context {
     /// The agent uid (`--allow-uid`), used only for the `SO_PEERCRED` check.
     peer_uid: u32,
     /// The bridge's own uid, used for the export-source ownership check
-    /// (D7: "filtered to sources owned by the bridge's uid").
+    /// (D12: "filtered to sources owned by the bridge's uid").
     source_uid: u32,
     origins_fd: OwnedFd,
     mountinfo: PathBuf,

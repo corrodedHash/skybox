@@ -8,7 +8,7 @@
 //! Every argument is an argv element. There is no `sh -c` here, and no caller
 //! string is ever concatenated into a script.
 //!
-//! See `docs/architecture.md` and D9.
+//! See `docs/architecture.md` and D14.
 
 #![forbid(unsafe_code)]
 

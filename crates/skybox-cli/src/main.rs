@@ -248,7 +248,7 @@ struct TargetChoice {
 
 /// `basename(realpath)`, with the reserved names hashed. `worktrees` is the
 /// agent's scratch space and `.bridges` holds the capability sockets; neither
-/// may be a mount target (D8).
+/// may be a mount target (D13).
 fn target_name(src: &Path) -> OsString {
     let base = src
         .file_name()
