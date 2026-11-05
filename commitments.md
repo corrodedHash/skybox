@@ -50,6 +50,17 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] `skybox --unmount` removes the repository from the allowlist immediately;
       `open_pr` then refuses it even though the bridge keeps running.
 
+## `1.3.0` — `skybox vm`
+
+- [ ] `pacman -U` installs `/usr/bin/skybox-vm` on x86_64; `skybox vm --help`
+      works with `opencode-agent.service` stopped.
+- [ ] `skybox vm up --dry-run` prints the stage list; `skybox vm up` boots,
+      `ssh vm` works, and `skybox vm down` removes the domain and run dir.
+- [ ] `sudo -u opencode-agent skybox vm up` still fails at preflight (the
+      sandbox has no `/dev/kvm` and no sudo).
+- [ ] `pacman -R` leaves `/var/lib/opencode-vm` intact; the README's cleanup
+      instructions remove it deliberately.
+
 ## Untested paths
 
 - [ ] **Mount propagation.** The unit runs in its own mount namespace; a

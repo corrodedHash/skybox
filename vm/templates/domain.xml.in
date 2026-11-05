@@ -1,5 +1,5 @@
 <!--
-  One disposable guest, rendered by vm/bin/vm-up and fed to `virsh define`.
+  One disposable guest, rendered by vm/src/up.rs and fed to `virsh define`.
 
   @ID@, @DOMAIN@, @RUN_DIR@, @PORT@, @MEM_MB@, @SOFT_KB@, @HARD_KB@ and @VCPUS@
   are substituted per run; everything else is fixed on purpose.

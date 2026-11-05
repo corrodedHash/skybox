@@ -13,7 +13,7 @@ crate that talks to GitHub.
 
 | Zone | Runs as | Holds | Boundary? |
 |---|---|---|---|
-| host | you: `skybox`, `skybox-bridge` | your files, SSH key, `gh` login, network | yes — the OS user is the boundary (D1) |
+| host | you: `skybox`, `skybox-bridge`, `skybox-vm` | your files, SSH key, `gh` login, network | yes — the OS user is the boundary (D1) |
 | sandbox | `opencode-agent`: OpenCode server, `skybox-mcp` | arbitrary code, the exported mounts only | yes — the export is the other half (D1) |
 | remote | GitHub, the model provider | — | outside the machine |
 
@@ -43,7 +43,8 @@ skybox-bridge (you)                         live-mount allowlist + recorded orig
 skybox (you)
   ├── sudo mount/umount          export / unmount the cwd
   ├── HTTP 127.0.0.1:4096        health check only
-  └── exec skybox-bridge         only with --bridge
+  ├── exec skybox-bridge         only with --bridge
+  └── exec skybox-vm             only with `skybox vm` (human-run guest lifecycle)
 ```
 
 ### The MCP path
@@ -88,8 +89,12 @@ crates/
                     git-push / gh command lines
   skybox-mcp/       bin: agent-side MCP shim
   skybox-bridge/    bin: human-side policy server
-  skybox-cli/       bin `skybox`: export, unmount, start the bridge
+  skybox-cli/       bin `skybox`: export, unmount, start the bridge, dispatch `vm`
 ```
+
+`vm/` is a separate Cargo project, not a workspace member: bin `skybox-vm`
+(installed on x86_64), the human-run libvirt lifecycle. `skybox vm` execs it;
+it is not linked into `skybox`.
 
 Dependency direction (an arrow means "may depend on"):
 
@@ -100,7 +105,8 @@ types ──▶ proto ──▶ mcp
            ▲          ▲
            └─ bridge ─┘
 
-cli (bin `skybox`) is standalone: local host commands only, no egress crate.
+cli (bin `skybox`) is standalone: local host commands only, no egress crate,
+and no VM code linked in (it execs `skybox-vm`).
 ```
 
 The load-bearing edges:
@@ -113,12 +119,14 @@ The load-bearing edges:
 | `skybox-egress` | — | yes, `git`/`gh` only | no (the child does) |
 | `skybox-mcp` | **no** | no | AF_UNIX client only |
 | `skybox-bridge` | yes | yes, via `skybox-egress` | AF_UNIX listener only |
-| `skybox-cli` | no | `sudo`, `mount`, `umount`, `setsid`, `opencode` | TCP to `127.0.0.1` only |
+| `skybox-cli` | no | `sudo`, `mount`, `umount`, `setsid`, `opencode`, exec `skybox-bridge`/`skybox-vm` | TCP to `127.0.0.1` only |
 
 There is deliberately **no multicall binary**. If `skybox mcp` were a subcommand
 of one executable, the agent-side process would link the egress code even when
 it never calls it, and the graph would stop telling the truth. Separate
 binaries keep the property visible in `/usr/bin` and in `cargo tree`.
+`skybox vm` is not an exception: it is an `exec` dispatcher to the separate
+`skybox-vm` binary, not a linked subcommand.
 
 ## Rules
 
@@ -209,18 +217,20 @@ or CI:
 
 ## Packaging and versions
 
-- `Cargo.lock` is committed. `prepare()` copies the workspace from the
-  repository root (makepkg would flatten a local `source=()` tree) and runs
-  `cargo fetch`; the build is `cargo build --release --locked --offline`.
-  `PKGBUILD` gains `makedepends=('cargo')` and loses `python` and `jq` from
-  `depends`. `git` stays (the bridge runs it); `github-cli` and `openssh` stay
-  optional.
+- `Cargo.lock` is committed, and `vm/Cargo.lock` separately. `prepare()` copies
+  both trees from the repository root (makepkg would flatten a local
+  `source=()` tree) and runs `cargo fetch` for each; the build is
+  `cargo build --release --locked --offline`. `makedepends=('cargo')`; `git`
+  stays (the bridge runs it); `github-cli` and `openssh` stay optional.
 - `packaging/PKGBUILD` is still the only version (D4). Cargo package versions
   are placeholders; `serverInfo.version` stays informational ("unversioned")
   unless it is injected from the package version at build time.
 - `skybox`, `skybox-mcp` and `skybox-bridge` install to the same three paths as
   the original implementations, so an upgrade does not change the unit or the
-  MCP entry.
+  MCP entry. On `x86_64` the package also installs the separate `vm/` crate as
+  `/usr/bin/skybox-vm`; `libvirt`, `qemu-base`, `qemu-img`,
+  `cloud-image-utils` and `passt` are optdepends. On `aarch64` the crate is not
+  built (it is x86_64-only today).
 - `write-sidecar` (15 lines) and `scripts/release` stay shell. Porting them
   would add build surface without removing a trust question.
 

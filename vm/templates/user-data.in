@@ -1,5 +1,5 @@
 #cloud-config
-# Rendered by vm/bin/vm-up: @ID@ and @PUBKEY@ are substituted per run.
+# Rendered by vm/src/up.rs: @ID@ and @PUBKEY@ are substituted per run.
 #
 # The guest is disposable and holds nothing the host trusts, so root inside is
 # explicitly fine: the agent may install packages, break things, or rm -rf /.

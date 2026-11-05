@@ -8,7 +8,7 @@ use crate::exec::{capture_output, capture_stdout, elevated, run, status_ok};
 pub fn virsh_cmd(cfg: &Config, args: &[&str]) -> Command {
     let mut cmd = elevated(cfg, "virsh");
     cmd.args(["-c", &cfg.libvirt_uri]).args(args);
-    // vm down matches libvirt's "no such domain" message, so its wording must
+    // skybox vm down matches libvirt's "no such domain" message, so its wording must
     // not depend on the caller's locale.
     cmd.env("LC_ALL", "C");
     cmd

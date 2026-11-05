@@ -1,9 +1,10 @@
-//! `skybox` — export the cwd to the agent, unmount it, and optionally start
-//! the capability bridge.
+//! `skybox` — export the cwd to the agent, unmount it, optionally start the
+//! capability bridge, and dispatch the human-run `vm` subcommand.
 //!
 //! It replaces the original shell client. It runs local host commands
-//! (`sudo`, `mount`, `umount`, `curl`, `git`, `setsid`, `opencode`) but never
-//! constructs a shell command line: every argument is an argv element.
+//! (`sudo`, `mount`, `umount`, `curl`, `git`, `setsid`, `opencode`,
+//! `skybox-vm`) but never constructs a shell command line: every argument is an
+//! argv element.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +22,7 @@ use sha2::{Digest, Sha256};
 const SIDECAR: &str = "/run/opencode-agent/server.json";
 const AGENT_USER: &str = "opencode-agent";
 const DEFAULT_BRIDGE: &str = "/usr/bin/skybox-bridge";
+const DEFAULT_VM: &str = "/usr/bin/skybox-vm";
 const BUSY_HOLDERS: &str = "__busy-holders";
 
 fn main() {
@@ -40,6 +42,12 @@ fn run() -> Result<(), i32> {
 
     if args.first().and_then(|arg| arg.to_str()) == Some(BUSY_HOLDERS) {
         return busy_holders_command(&args[1..]);
+    }
+
+    // `vm` is a subcommand, not an opencode argument. Dispatch before loading
+    // the sidecar so `skybox vm up` works with the server stopped.
+    if is_vm_command(&args) {
+        return vm_command(&args[1..]);
     }
 
     let (sidecar, agent_gid) = load_sidecar()?;
@@ -120,6 +128,57 @@ fn parse_flags(args: &mut Vec<OsString>) -> Flags {
         args.remove(0);
     }
     flags
+}
+
+// ---------------------------------------------------------------------------
+// The `vm` subcommand
+// ---------------------------------------------------------------------------
+
+/// The first argument is reserved for subcommands; `vm` is the only one today.
+fn is_vm_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("vm")
+}
+
+/// Fixed path, like `skybox-bridge`, so the agent's `PATH` cannot substitute a
+/// different binary. `SKYBOX_VM` is the developer override for a fresh checkout.
+fn vm_binary_from(value: Option<OsString>) -> PathBuf {
+    value
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_VM))
+}
+
+fn vm_binary() -> PathBuf {
+    vm_binary_from(std::env::var_os("SKYBOX_VM"))
+}
+
+/// `skybox vm ...` is a dispatcher, not a linked subcommand: `skybox-vm` stays
+/// a separate binary (and a separate Cargo project), so the agent-side lock
+/// does not gain the VM's dependencies. `exec` keeps the terminal and signals.
+fn vm_command(args: &[OsString]) -> Result<(), i32> {
+    let binary = vm_binary();
+    if !is_executable(&binary) {
+        eprintln!(
+            "skybox: {} not found — install opencode-skybox or build the dev binary with \
+             `cargo build --release --manifest-path vm/Cargo.toml` and set SKYBOX_VM",
+            binary.display()
+        );
+        return Err(127);
+    }
+
+    let mut command = Command::new(&binary);
+    if args.is_empty() {
+        command.arg("--help");
+    } else {
+        command.args(args);
+    }
+
+    let error = command.exec();
+    eprintln!("skybox: could not run {}: {error}", binary.display());
+    Err(if error.kind() == ErrorKind::NotFound {
+        127
+    } else {
+        1
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -900,6 +959,27 @@ mod tests {
         ];
         assert_eq!(parse_flags(&mut args), Flags::default());
         assert_eq!(args.len(), 3);
+    }
+
+    #[test]
+    fn vm_is_reserved_as_the_first_argument() {
+        assert!(is_vm_command(&[OsString::from("vm")]));
+        assert!(is_vm_command(&[OsString::from("vm"), OsString::from("up")]));
+        assert!(!is_vm_command(&[]));
+        assert!(!is_vm_command(&[
+            OsString::from("--bridge"),
+            OsString::from("vm")
+        ]));
+        assert!(!is_vm_command(&[OsString::from("vim")]));
+    }
+
+    #[test]
+    fn vm_binary_defaults_to_the_packaged_path() {
+        assert_eq!(vm_binary_from(None), PathBuf::from("/usr/bin/skybox-vm"));
+        assert_eq!(
+            vm_binary_from(Some(OsString::from("/tmp/dev-vm"))),
+            PathBuf::from("/tmp/dev-vm")
+        );
     }
 
     #[test]

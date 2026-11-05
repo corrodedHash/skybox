@@ -370,7 +370,7 @@ compiled binary or a return to sh.
 
 ## D10 — The VM is one Cargo binary with `up`/`down` subcommands
 
-**Status:** accepted 2026-11-04, `vm/` MVP (unpackaged) · **Supersedes:** D9
+**Status:** accepted 2026-11-04, `vm/` MVP (unpackaged) · **Supersedes:** D9 · **Superseded by:** D15
 
 **Decision:** `vm/` is a normal Cargo project: one binary `vm` with `up` and
 `down` subcommands, dependencies in `Cargo.toml` (clap, anyhow, sha2, tempfile,
@@ -586,3 +586,56 @@ changes the rule that agent-side code must not link remote authority.
 **Evidence:** `docs/architecture.md`; the Cargo workspace under `crates/`. The
 Python shim and bridge it replaced were removed once the Rust binaries passed
 the same cases.
+
+---
+
+## D15 — The VM ships as `skybox-vm` and is reached through `skybox vm`
+
+**Status:** accepted 2026-11-05, `pkgver 1.3.0` · **Supersedes:** D10
+
+**Decision:** `vm/` stays a standalone Cargo project outside the root
+workspace. On x86_64 the package builds it and installs the binary as
+`/usr/bin/skybox-vm`; `skybox vm <up|down> …` dispatches to it by fixed path
+(`SKYBOX_VM` is the developer override) before reading the server sidecar, and
+`exec`s it so the terminal and signals pass through. `skybox-vm` remains
+directly runnable. The guest lifecycle, the per-run key and the human-run rule
+are unchanged: the agent still cannot boot it.
+
+**Why:**
+
+- **One command surface without a dependency merge.** The VM is a human-side
+  host tool; `skybox` is already the human-side command. Dispatching to a
+  sibling binary gives `skybox vm up` the same UX without putting
+  `clap`/`anyhow`/`chrono`/`rand`/`which` into the lock that also builds the
+  agent-side binaries, and without undoing the workspace split in #11.
+- **A packaged feature has to be packaged.** Keeping `vm/` unpackaged meant
+  users had to install a Rust toolchain and build from the checkout. Shipping
+  it in `opencode-skybox` makes the command real; the runtime tools stay
+  optdepends because a user who never boots a guest should not install libvirt.
+- **The dispatch is before the sidecar on purpose.** Booting a guest does not
+  need `opencode-agent.service`; `skybox vm up` must work with the server down,
+  so it cannot run through the export/health-check path.
+- **x86_64-only is honest.** The crate hardcodes `qemu-system-x86_64` and the
+  amd64 cloud image, while the package also builds `aarch64`. The PKGBUILD
+  therefore builds and installs `skybox-vm` only for `x86_64` instead of
+  shipping a binary that cannot work.
+- **Fixed path, not `PATH`.** As with `skybox-bridge`, the agent's `PATH` must
+  not be able to substitute another binary; `SKYBOX_VM` is an explicit
+  developer override, not a runtime lookup.
+
+**Rejected:** merging `vm/` into the workspace (undoes #11 and grows the
+agent-side lock); one multicall `skybox` that links the VM (the dependency
+graph stops telling the truth, the same reason D14 rejects a multicall binary);
+a wrapper shell script (same install surface plus an interpreter and a quoting
+layer); keeping the VM unpackaged (the command would only work from a
+checkout).
+
+**Would change if:** the VM grows aarch64 support (drop the `CARCH` guard and
+the amd64/`qemu-system-x86_64` assumptions), the package splits, or the VM
+needs a library shared with the host crates (then a workspace member becomes
+reasonable).
+
+**Evidence:** `crates/skybox-cli/src/main.rs` (`vm_command`),
+`packaging/PKGBUILD` (`CARCH` guard, `vm/` copy, `skybox-vm` install),
+`vm/src/cli.rs`, `README.md` "Disposable test VM", `vm/README.md`; D10
+annotated.

@@ -6,17 +6,17 @@
 # mount (no bindfs/FUSE, no AUR dependency, no /etc/fuse.conf, no shared
 # workspace on /srv, no persisted mounts).
 #
-# The three binaries (`skybox`, `skybox-mcp`, `skybox-bridge`) come from the
-# Rust workspace at the repository root. It cannot be listed in `source=()`:
+# The three workspace binaries (`skybox`, `skybox-mcp`, `skybox-bridge`) come
+# from the Rust workspace at the repository root; `skybox-vm` comes from the
+# separate `vm/` crate (x86_64 only). Neither tree can be listed in `source=()`:
 # makepkg flattens local entries to their basenames, so a crate tree of
-# `lib.rs` files would collide. `prepare()` copies the workspace from the
-# repository root instead; the remaining sources are plain files next to this
-# PKGBUILD.
+# `lib.rs` files would collide. `prepare()` copies both from the repository
+# root instead; the remaining sources are plain files next to this PKGBUILD.
 
 pkgname=opencode-skybox
-pkgver=1.2.0
-pkgrel=3
-pkgdesc="OpenCode agent server (systemd service), the skybox client, and a human-owned capability bridge"
+pkgver=1.3.0
+pkgrel=1
+pkgdesc="OpenCode agent server (systemd service), the skybox client, a human-owned capability bridge, and the disposable test VM"
 arch=('x86_64' 'aarch64')
 url='https://github.com/corrodedHash/configs'
 license=('MIT')
@@ -26,6 +26,17 @@ optdepends=(
     'github-cli: create pull requests from the agent through the capability bridge'
     'openssh: push capability branches over SSH remotes'
 )
+# `skybox vm` is x86_64-only for now: the crate hardcodes qemu-system-x86_64
+# and the amd64 cloud image.
+if [[ $CARCH == x86_64 ]]; then
+    optdepends+=(
+        'libvirt: run the disposable test VM (skybox vm)'
+        'qemu-base: run the disposable test VM (skybox vm)'
+        'qemu-img: create the VM overlay (skybox vm)'
+        'cloud-image-utils: build the cloud-init seed (skybox vm)'
+        'passt: forward the guest ssh port (skybox vm)'
+    )
+fi
 install=opencode-skybox.install
 source=(
     'write-sidecar'
@@ -41,15 +52,27 @@ prepare() {
     mkdir -p "$srcdir/skybox-$pkgver"
     cp -a "$startdir/../Cargo.toml" "$startdir/../Cargo.lock" \
         "$startdir/../crates" "$srcdir/skybox-$pkgver/"
+    # `vm/` is a separate crate with its own lock. Copy only what the build
+    # needs so a developer's vm/target/ is not dragged into $srcdir.
+    install -d "$srcdir/skybox-$pkgver/vm"
+    cp -a "$startdir/../vm/Cargo.toml" "$startdir/../vm/Cargo.lock" \
+        "$startdir/../vm/src" "$startdir/../vm/templates" \
+        "$srcdir/skybox-$pkgver/vm/"
     cd "$srcdir/skybox-$pkgver"
     export CARGO_HOME="$srcdir/cargo-home"
     cargo fetch --locked
+    if [[ $CARCH == x86_64 ]]; then
+        cargo fetch --locked --manifest-path vm/Cargo.toml
+    fi
 }
 
 build() {
     cd "$srcdir/skybox-$pkgver"
     export CARGO_HOME="$srcdir/cargo-home"
     cargo build --release --locked --offline
+    if [[ $CARCH == x86_64 ]]; then
+        cargo build --release --locked --offline --manifest-path vm/Cargo.toml
+    fi
 }
 
 package() {
@@ -57,6 +80,10 @@ package() {
     install -Dm755 "$bin/skybox" "$pkgdir/usr/bin/skybox"
     install -Dm755 "$bin/skybox-mcp" "$pkgdir/usr/bin/skybox-mcp"
     install -Dm755 "$bin/skybox-bridge" "$pkgdir/usr/bin/skybox-bridge"
+    if [[ $CARCH == x86_64 ]]; then
+        install -Dm755 "$srcdir/skybox-$pkgver/vm/target/release/vm" \
+            "$pkgdir/usr/bin/skybox-vm"
+    fi
     install -Dm644 "$srcdir/opencode-agent.service" "$pkgdir/usr/lib/systemd/system/opencode-agent.service"
     install -Dm755 "$srcdir/write-sidecar" "$pkgdir/usr/lib/opencode-agent/write-sidecar"
     install -Dm644 "$srcdir/opencode-skybox.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/opencode-skybox.conf"

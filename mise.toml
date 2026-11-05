@@ -1,11 +1,12 @@
 # mise tasks — https://mise.jdx.dev/tasks/
 #
 # Purely a convenience: `scripts/release` is standalone and `vm/` is a normal
-# Cargo project. These tasks only give them discoverable entry points:
+# Cargo project. Installed users run `skybox vm ...`; these tasks are the
+# source-tree entry points:
 #
 #   mise tasks                       # list what is here
 #   mise run release                 # refresh the sums, pkgrel + 1
-#   mise run release --pkgver 1.2.0  # a real version change (resets pkgrel)
+#   mise run release --pkgver 1.3.0  # a real version change (resets pkgrel)
 #   mise run test                    # Rust workspace tests
 #   mise run check-egress            # D14 dependency boundary
 #   mise run vm:build                # build vm/target/release/vm
@@ -28,13 +29,13 @@ description = "Assert D14: only skybox-bridge links skybox-egress"
 run = "./scripts/check-egress"
 
 [tasks."vm:build"]
-description = "Build the vm binary"
+description = "Build the dev vm binary (installed users: `skybox vm`)"
 run = "cargo build --release --manifest-path vm/Cargo.toml"
 
 [tasks."vm:up"]
-description = "Boot the disposable test guest and give the agent `ssh vm`"
+description = "Boot a guest from source (installed users: `skybox vm up`)"
 run = "cargo run --quiet --release --manifest-path vm/Cargo.toml -- up"
 
 [tasks."vm:down"]
-description = "Stop and destroy a guest (default: the last one)"
+description = "Stop a guest from source (installed users: `skybox vm down`)"
 run = "cargo run --quiet --release --manifest-path vm/Cargo.toml -- down"

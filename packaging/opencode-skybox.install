@@ -202,6 +202,19 @@ pre_remove() {
         systemctl disable opencode-agent
         echo "opencode-skybox: opencode-agent.service disabled"
     fi
+
+    # A guest is not part of the service. Warn while `skybox vm down` still
+    # exists; leaving a domain defined is otherwise a virsh cleanup.
+    if command -v virsh >/dev/null 2>&1; then
+        domains=$(timeout 5 virsh -c qemu:///system list --name 2>/dev/null \
+            | grep '^opencode-vm-' || true)
+        if [ -n "$domains" ]; then
+            echo "opencode-skybox: VM domain(s) still defined or running:" >&2
+            printf '%s\n' "$domains" | sed 's/^/    /' >&2
+            echo "opencode-skybox: stop them with 'skybox vm down' before removing the package" >&2
+        fi
+    fi
+
     systemctl daemon-reload
 }
 
@@ -213,6 +226,13 @@ post_remove() {
         echo "  leftover package dir /var/lib/opencode-agent kept (home: config +"
         echo "  credentials; coding: workspace) — clean up deliberately with:"
         echo "  sudo rm -rf /var/lib/opencode-agent"
+    fi
+
+    # VM images/overlays/logs live outside the package dir. Keep them like the
+    # agent home and print the deliberate cleanup.
+    if [ -d /var/lib/opencode-vm ]; then
+        echo "  leftover VM data /var/lib/opencode-vm kept — clean up deliberately with:"
+        echo "  sudo rm -rf /var/lib/opencode-vm"
     fi
 
     # Shared group: only if nobody (a human) is left in it.
