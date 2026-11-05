@@ -3,15 +3,15 @@ use std::time::Instant;
 use anyhow::Result;
 
 macro_rules! say {
-    ($($arg:tt)*) => { println!("vm: {}", format_args!($($arg)*)) };
+    ($($arg:tt)*) => { println!("skybox vm: {}", format_args!($($arg)*)) };
 }
 
 macro_rules! detail {
-    ($($arg:tt)*) => { println!("vm:     {}", format_args!($($arg)*)) };
+    ($($arg:tt)*) => { println!("skybox vm:     {}", format_args!($($arg)*)) };
 }
 
 macro_rules! warn {
-    ($($arg:tt)*) => { eprintln!("vm: warning: {}", format_args!($($arg)*)) };
+    ($($arg:tt)*) => { eprintln!("skybox vm: warning: {}", format_args!($($arg)*)) };
 }
 
 /// One named stage: a label and a function over the shared context.

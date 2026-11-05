@@ -2,7 +2,8 @@ use clap::{Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "vm",
+    name = "skybox vm",
+    bin_name = "skybox vm",
     version,
     about = "Disposable libvirt guests the OpenCode agent can ssh into"
 )]
@@ -52,7 +53,7 @@ pub struct UpArgs {
 
 #[derive(Debug, Args)]
 pub struct DownArgs {
-    /// Run id (default: the last run booted by `vm up`)
+    /// Run id (default: the last run booted by `skybox vm up`)
     pub id: Option<String>,
 
     /// Keep the run directory and the human's copy of the key

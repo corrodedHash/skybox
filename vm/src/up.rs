@@ -94,7 +94,7 @@ impl Up {
         say!("agent:  ssh vm");
         say!("human:  sudo -u {} -H ssh vm", self.cfg.agent_user);
         say!("copy:   rsync -az -e ssh ./ vm:/srv/ws/");
-        say!("stop:   vm down");
+        say!("stop:   skybox vm down");
     }
 }
 
@@ -165,7 +165,7 @@ fn preflight(up: &mut Up) -> Result<()> {
         fail(
             &cfg,
             format!(
-                "{} already exists — pick another --id or vm down {}",
+                "{} already exists — pick another --id or skybox vm down {}",
                 up.run_dir.display(),
                 up.id
             ),
@@ -205,11 +205,14 @@ fn preflight(up: &mut Up) -> Result<()> {
     if domain_exists {
         let hint = if cfg.dry_run {
             format!(
-                "domain {} is already defined — vm down {} or sudo virsh undefine {}",
+                "domain {} is already defined — skybox vm down {} or sudo virsh undefine {}",
                 up.name, up.id, up.name
             )
         } else {
-            format!("domain {} is already defined — vm down {}", up.name, up.id)
+            format!(
+                "domain {} is already defined — skybox vm down {}",
+                up.name, up.id
+            )
         };
         fail(&cfg, hint)?;
     }
@@ -464,7 +467,7 @@ fn start_domain(up: &mut Up) -> Result<()> {
         );
         diagnose_boot(&cfg, &up.name, &up.run_dir);
         bail!(
-            "boot failed; inspect {}, then vm down {} --keep",
+            "boot failed; inspect {}, then skybox vm down {} --keep",
             up.run_dir.display(),
             up.id
         );
@@ -500,7 +503,7 @@ fn wait_for_ssh(up: &mut Up) -> Result<()> {
         warn!("ssh did not answer within {}s", up.boot_timeout);
         diagnose_boot(&cfg, &up.name, &up.run_dir);
         bail!(
-            "boot failed; inspect {}, then vm down {} --keep",
+            "boot failed; inspect {}, then skybox vm down {} --keep",
             up.run_dir.display(),
             up.id
         );
@@ -560,7 +563,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
     let block = format!(
         concat!(
             "# >>> opencode-vm >>>\n",
-            "# managed by vm up; vm down removes this block\n",
+            "# managed by skybox vm up; skybox vm down removes this block\n",
             "Host vm\n",
             "    HostName 127.0.0.1\n",
             "    Port {}\n",

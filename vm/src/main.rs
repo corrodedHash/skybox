@@ -29,7 +29,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("vm: error: {error:#}");
+            eprintln!("skybox vm: error: {error:#}");
             ExitCode::FAILURE
         }
     }

@@ -3,8 +3,9 @@ resolver = "2"
 members = ["crates/*"]
 # `vm/` is a standalone crate, not a member: a human-side host tool that spawns
 # `virsh`/`ssh`, whose dependencies have no place in the lock that builds the
-# agent-side binaries (D14). It is not packaged (D10); `cargo build
-# --manifest-path vm/Cargo.toml` builds it.
+# agent-side binaries (D14). The package builds it separately on x86_64 and
+# installs it as `skybox-vm` (D15); `cargo build --manifest-path vm/Cargo.toml`
+# builds it from a checkout.
 exclude = ["vm"]
 
 [workspace.package]
