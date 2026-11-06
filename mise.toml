@@ -6,7 +6,7 @@
 #
 #   mise tasks                       # list what is here
 #   mise run release                 # refresh the sums, pkgrel + 1
-#   mise run release --pkgver 1.3.0  # a real version change (resets pkgrel)
+#   mise run release --pkgver 1.5.0  # a real version change (resets pkgrel)
 #   mise run test                    # Rust workspace tests
 #   mise run check-egress            # D14 dependency boundary
 #   mise run vm:build                # build vm/target/release/vm
@@ -17,7 +17,7 @@
 # after the task name to `run`, so arguments reach the program unchanged.
 
 [tasks.release]
-description = "Bump pkgver/pkgrel and regenerate sha256sums in packaging/PKGBUILD"
+description = "Bump the Cargo workspace version/pkgrel and refresh packaging/PKGBUILD"
 run = "./scripts/release"
 
 [tasks.test]

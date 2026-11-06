@@ -1,20 +1,39 @@
 #!/usr/bin/env bash
-# release — bump the version and refresh the source checksums.
+# release — bump the product version and refresh the source checksums.
 #
 #   scripts/release                  pkgrel + 1
-#   scripts/release --pkgver 1.2.0   set pkgver, reset pkgrel to 1
+#   scripts/release --pkgver 1.5.0   set the Cargo workspace version, reset pkgrel to 1
 #
-# updpkgsums regenerates sha256sums in source=() order and only writes the
-# PKGBUILD after makepkg succeeds; this adds the version bump on top.
+# The product version lives in the root Cargo.toml under
+# [workspace.package].version (D17). packaging/PKGBUILD derives its pkgver
+# from that field and keeps only the Arch-specific pkgrel. updpkgsums
+# regenerates sha256sums in source=() order and only writes the PKGBUILD after
+# makepkg succeeds; this adds the version bump on top.
 set -euo pipefail
-cd -- "$(dirname -- "$(readlink -f -- "$0")")/../packaging"
+root="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)"
+cd "$root/packaging"
+
+workspace_version() {
+    awk -F'"' '
+        /^\[workspace\.package\]/ { in_package = 1; next }
+        /^\[/ { in_package = 0 }
+        in_package && /^version[[:space:]]*=/ { print $2; exit }
+    ' "$root/Cargo.toml"
+}
 
 if [[ ${1:-} == --pkgver ]]; then
-    [[ ${2:-} =~ ^[a-zA-Z0-9._+~]+$ ]] || { echo "release: bad pkgver: ${2:-}" >&2; exit 1; }
-    sed -i "s/^pkgver=.*/pkgver=$2/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+    version=${2:-}
+    [[ $version =~ ^[a-zA-Z0-9._+~]+$ ]] || { echo "release: bad pkgver: $version" >&2; exit 1; }
+    sed -i "/^\[workspace\.package\]/,/^\[/ s/^version = \".*\"/version = \"$version\"/" "$root/Cargo.toml"
+    [[ $(workspace_version) == "$version" ]] || {
+        echo "release: could not set [workspace.package].version in $root/Cargo.toml" >&2
+        exit 1
+    }
+    ( cd "$root" && cargo update --workspace --offline --quiet )
+    sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
 else
     sed -i "s/^pkgrel=.*/pkgrel=$(( $(sed -n 's/^pkgrel=//p' PKGBUILD) + 1 ))/" PKGBUILD
 fi
 
 updpkgsums
-git --no-pager diff --stat PKGBUILD
+git -C "$root" --no-pager diff --stat -- Cargo.toml Cargo.lock packaging/PKGBUILD

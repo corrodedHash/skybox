@@ -60,6 +60,10 @@ fn run() -> Result<(), i32> {
         print_usage();
         return Ok(());
     }
+    if flags.version {
+        println!("skybox {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if let Some(extra) = args.first() {
         eprintln!(
             "skybox: unexpected argument `{}` — `skybox` takes only its own flags",
@@ -131,6 +135,7 @@ struct Flags {
     unmount: bool,
     bridge: bool,
     help: bool,
+    version: bool,
 }
 
 /// Consume `skybox`'s own leading flags. Anything left over is rejected by
@@ -143,6 +148,7 @@ fn parse_flags(args: &mut Vec<OsString>) -> Flags {
             Some("--unmount") => flags.unmount = true,
             Some("--bridge") => flags.bridge = true,
             Some("--help") | Some("-h") => flags.help = true,
+            Some("--version") | Some("-V") => flags.version = true,
             _ => break,
         }
         args.remove(0);
@@ -157,6 +163,7 @@ fn print_usage() {
          Usage:\n\
          \x20\x20skybox [--bridge]       mount the current directory and open the chat\n\
          \x20\x20skybox --unmount        unmount the current directory's export\n\
+         \x20\x20skybox --version        print the package version\n\
          \x20\x20skybox opencode <...>   run the agent's OpenCode CLI as {}\n\
          \x20\x20skybox vm <...>         manage the disposable test VM\n\
          \n\
@@ -1056,6 +1063,7 @@ mod tests {
                 unmount: true,
                 bridge: true,
                 help: true,
+                version: false,
             }
         );
         assert_eq!(args, vec![OsString::from("--model"), OsString::from("x")]);
@@ -1083,6 +1091,15 @@ mod tests {
         for flag in ["--help", "-h"] {
             let mut args = vec![OsString::from(flag)];
             assert!(parse_flags(&mut args).help);
+            assert!(args.is_empty());
+        }
+    }
+
+    #[test]
+    fn version_is_skybox_version_not_opencode_version() {
+        for flag in ["--version", "-V"] {
+            let mut args = vec![OsString::from(flag)];
+            assert!(parse_flags(&mut args).version);
             assert!(args.is_empty());
         }
     }

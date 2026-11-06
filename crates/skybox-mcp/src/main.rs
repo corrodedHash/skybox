@@ -30,8 +30,8 @@ use skybox_proto::{
 };
 use skybox_types::{limits, CAPABILITIES};
 
-// D4: the package version lives in packaging/PKGBUILD; this is not it.
-const SERVER_VERSION: &str = "unversioned";
+// The product version is inherited from the workspace Cargo.toml (D17).
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_BRIDGES: &str = "/var/lib/opencode-agent/coding/.bridges";
 const SOCKET_SUFFIX: &[u8] = b".sock";
 const MAX_RESPONSE: usize = 1_048_576;
@@ -590,7 +590,7 @@ mod tests {
         );
         assert_eq!(
             response["result"]["serverInfo"],
-            json!({"name": "skybox", "version": "unversioned"})
+            json!({"name": "skybox", "version": env!("CARGO_PKG_VERSION")})
         );
         assert_eq!(
             response["result"]["instructions"],
