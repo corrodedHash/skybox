@@ -639,3 +639,44 @@ reasonable).
 `packaging/PKGBUILD` (`CARCH` guard, `vm/` copy, `skybox-vm` install),
 `vm/src/cli.rs`, `README.md` "Disposable test VM", `vm/README.md`; D10
 annotated.
+
+---
+
+## D16 — `skybox` keeps OpenCode's CLI behind an explicit `opencode` subcommand
+
+**Status:** accepted 2026-11-06, `pkgver 1.4.0` · **Superseded by:** none
+
+**Decision:** plain `skybox` accepts only its own flags (`--bridge`,
+`--unmount`, `--help`) and rejects anything else. It mounts the cwd,
+health-checks the server, and execs `opencode --server … <agent-side-path>` with
+no user arguments. `skybox opencode <args>` execs
+`sudo -u opencode-agent -H opencode <args>` in the agent's home, so `auth`,
+`mcp`, `models` and similar commands read and write the agent's config and
+credentials, not the human's. `skybox vm` remains the same dispatcher.
+
+**Why:**
+
+- **The old implicit pass-through made skybox's CLI a copy of OpenCode's.**
+  Every new OpenCode flag became a skybox flag by accident, and the flag list
+  was never reviewed as part of skybox.
+- **It did not compose with subcommands.** `skybox mcp …` became
+  `opencode --server … <target> mcp …`; `mcp` is parsed as a subcommand only
+  before the directory positional, so the pass-through did not actually expose
+  OpenCode's management commands.
+- **The agent config needs an agent-side CLI.** Provider login and MCP
+  registration are `sudo -u opencode-agent -H opencode …` today; naming that
+  path `skybox opencode` removes the long incantation without moving any MCP
+  policy into `skybox` (the bridge stays opt-in, D12).
+- **No boundary change.** `skybox opencode` runs as the agent, which is less
+  privilege than the human's; it cannot read the human's home or credentials.
+  The chat path still injects `--server` and the agent-side path itself, and
+  OpenCode rejects `--standalone` together with it.
+
+**Would change if:** OpenCode exposes project commands against an explicit
+server through a stable CLI (then `skybox opencode` could forward to the running
+agent server instead of running a second CLI), or the agent-side config commands
+move behind the server API.
+
+**Evidence:** `crates/skybox-cli/src/main.rs` (`opencode_command`, `parse_flags`,
+`exec_opencode`), `README.md` "Agent-side OpenCode commands", the deleted
+implicit `args` forwarding.

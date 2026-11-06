@@ -1,5 +1,7 @@
 //! `skybox` — export the cwd to the agent, unmount it, optionally start the
-//! capability bridge, and dispatch the human-run `vm` subcommand.
+//! capability bridge, attach the human TUI, and dispatch the explicit
+//! `opencode` and `vm` subcommands. OpenCode flags are never forwarded
+//! implicitly; `skybox opencode ...` runs the agent's CLI as `opencode-agent`.
 //!
 //! It replaces the original shell client. It runs local host commands
 //! (`sudo`, `mount`, `umount`, `curl`, `git`, `setsid`, `opencode`,
@@ -44,20 +46,35 @@ fn run() -> Result<(), i32> {
         return busy_holders_command(&args[1..]);
     }
 
-    // `vm` is a subcommand, not an opencode argument. Dispatch before loading
-    // the sidecar so `skybox vm up` works with the server stopped.
+    // `vm` and `opencode` are subcommands, not arguments for the chat client.
+    // Dispatch before loading the sidecar so both work with the server stopped.
     if is_vm_command(&args) {
         return vm_command(&args[1..]);
     }
+    if is_opencode_command(&args) {
+        return opencode_command(&args[1..]);
+    }
+
+    let flags = parse_flags(&mut args);
+    if flags.help {
+        print_usage();
+        return Ok(());
+    }
+    if let Some(extra) = args.first() {
+        eprintln!(
+            "skybox: unexpected argument `{}` — `skybox` takes only its own flags",
+            extra.to_string_lossy()
+        );
+        eprintln!("skybox: use `skybox opencode ...` to run the OpenCode CLI as {AGENT_USER}");
+        return Err(2);
+    }
+    let unmount = flags.unmount;
+    let bridge = flags.bridge;
 
     let (sidecar, agent_gid) = load_sidecar()?;
     let Some(agent_uid) = resolve_agent_uid() else {
         return Err(1);
     };
-
-    let flags = parse_flags(&mut args);
-    let unmount = flags.unmount;
-    let bridge = flags.bridge;
 
     let src = match fs::canonicalize(".") {
         Ok(path) => path,
@@ -106,23 +123,26 @@ fn run() -> Result<(), i32> {
         }
     }
 
-    exec_opencode(&sidecar.url, &choice.target, &sidecar.password, &args)
+    exec_opencode(&sidecar.url, &choice.target, &sidecar.password)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Flags {
     unmount: bool,
     bridge: bool,
+    help: bool,
 }
 
-/// Consume `skybox`'s own leading flags; everything from the first other
-/// argument on belongs to `opencode`.
+/// Consume `skybox`'s own leading flags. Anything left over is rejected by
+/// `run()`; OpenCode flags belong after the explicit `skybox opencode`
+/// subcommand, not here.
 fn parse_flags(args: &mut Vec<OsString>) -> Flags {
     let mut flags = Flags::default();
     while let Some(first) = args.first() {
         match first.to_str() {
             Some("--unmount") => flags.unmount = true,
             Some("--bridge") => flags.bridge = true,
+            Some("--help") | Some("-h") => flags.help = true,
             _ => break,
         }
         args.remove(0);
@@ -130,13 +150,33 @@ fn parse_flags(args: &mut Vec<OsString>) -> Flags {
     flags
 }
 
+fn print_usage() {
+    println!(
+        "skybox — export the current directory and chat with the agent\n\
+         \n\
+         Usage:\n\
+         \x20\x20skybox [--bridge]       mount the current directory and open the chat\n\
+         \x20\x20skybox --unmount        unmount the current directory's export\n\
+         \x20\x20skybox opencode <...>   run the agent's OpenCode CLI as {}\n\
+         \x20\x20skybox vm <...>         manage the disposable test VM\n\
+         \n\
+         OpenCode flags are not forwarded implicitly; use `skybox opencode ...`.",
+        AGENT_USER
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The `vm` subcommand
 // ---------------------------------------------------------------------------
 
-/// The first argument is reserved for subcommands; `vm` is the only one today.
+/// The first argument is reserved for subcommands; `vm` and `opencode` are the
+/// only ones today.
 fn is_vm_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("vm")
+}
+
+fn is_opencode_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("opencode")
 }
 
 /// Fixed path, like `skybox-bridge`, so the agent's `PATH` cannot substitute a
@@ -179,6 +219,40 @@ fn vm_command(args: &[OsString]) -> Result<(), i32> {
     } else {
         1
     })
+}
+
+/// `skybox opencode ...` is the explicit escape hatch for the agent's OpenCode
+/// CLI: config/auth/MCP commands (`mcp add`, `auth login`, `models`, …) must
+/// run as `opencode-agent` against its own home, not as the human. The chat
+/// path never forwards arguments here implicitly.
+fn opencode_command(args: &[OsString]) -> Result<(), i32> {
+    let Some(home) = resolve_agent_home() else {
+        return Err(1);
+    };
+
+    let mut command = opencode_invocation(&home, args);
+    let error = command.exec();
+    eprintln!("skybox: could not run opencode as {AGENT_USER}: {error}");
+    Err(if error.kind() == ErrorKind::NotFound {
+        127
+    } else {
+        1
+    })
+}
+
+/// `sudo` needs `--` before the command so OpenCode flags such as `--help` are
+/// not parsed as sudo options. The cwd is the agent's home: global commands
+/// (`mcp add --global`, `auth login`) do not depend on the human's project.
+fn opencode_invocation(home: &Path, args: &[OsString]) -> Command {
+    let mut command = Command::new("sudo");
+    command.args(["-u", AGENT_USER, "-H", "--", "opencode"]);
+    if args.is_empty() {
+        command.arg("--help");
+    } else {
+        command.args(args);
+    }
+    command.current_dir(home);
+    command
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +362,48 @@ fn find_passwd_uid(passwd: &str, name: &str) -> Option<u32> {
         let _password = fields.next()?;
         fields.next()?.parse().ok()
     })
+}
+
+fn find_passwd_home(passwd: &str, name: &str) -> Option<String> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next()? != name {
+            return None;
+        }
+        let _password = fields.next()?;
+        let _uid = fields.next()?;
+        let _gid = fields.next()?;
+        let _gecos = fields.next()?;
+        fields.next().map(str::to_owned)
+    })
+}
+
+/// The home `sudo -u opencode-agent -H` will use. `getent` covers NSS; the
+/// package creates a local account, so `/etc/passwd` is the fallback.
+fn resolve_agent_home() -> Option<PathBuf> {
+    let from_getent = Command::new("getent")
+        .args(["passwd", AGENT_USER])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout);
+            find_passwd_home(&text, AGENT_USER)
+        });
+    if let Some(home) = from_getent {
+        return Some(PathBuf::from(home));
+    }
+
+    match fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|passwd| find_passwd_home(&passwd, AGENT_USER))
+    {
+        Some(home) => Some(PathBuf::from(home)),
+        None => {
+            eprintln!("skybox: user {AGENT_USER} not found");
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -880,7 +996,7 @@ fn health_check(url: &str, password: &str) -> Result<(), i32> {
     }
 }
 
-fn exec_opencode(url: &str, target: &Path, password: &str, args: &[OsString]) -> Result<(), i32> {
+fn exec_opencode(url: &str, target: &Path, password: &str) -> Result<(), i32> {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
 
@@ -888,7 +1004,6 @@ fn exec_opencode(url: &str, target: &Path, password: &str, args: &[OsString]) ->
         .arg("--server")
         .arg(url)
         .arg(target)
-        .args(args)
         .env("OPENCODE_SERVER_PASSWORD", password)
         .exec();
     eprintln!("skybox: could not run opencode: {error}");
@@ -931,6 +1046,7 @@ mod tests {
         let mut args = vec![
             OsString::from("--bridge"),
             OsString::from("--unmount"),
+            OsString::from("--help"),
             OsString::from("--model"),
             OsString::from("x"),
         ];
@@ -938,7 +1054,8 @@ mod tests {
             parse_flags(&mut args),
             Flags {
                 unmount: true,
-                bridge: true
+                bridge: true,
+                help: true,
             }
         );
         assert_eq!(args, vec![OsString::from("--model"), OsString::from("x")]);
@@ -951,7 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_after_a_positional_belongs_to_opencode() {
+    fn a_flag_after_a_positional_is_left_for_the_caller_to_reject() {
         let mut args = vec![
             OsString::from("--model"),
             OsString::from("x"),
@@ -959,6 +1076,15 @@ mod tests {
         ];
         assert_eq!(parse_flags(&mut args), Flags::default());
         assert_eq!(args.len(), 3);
+    }
+
+    #[test]
+    fn help_is_skybox_help_not_opencode_help() {
+        for flag in ["--help", "-h"] {
+            let mut args = vec![OsString::from(flag)];
+            assert!(parse_flags(&mut args).help);
+            assert!(args.is_empty());
+        }
     }
 
     #[test]
@@ -971,6 +1097,58 @@ mod tests {
             OsString::from("vm")
         ]));
         assert!(!is_vm_command(&[OsString::from("vim")]));
+    }
+
+    #[test]
+    fn opencode_is_reserved_as_the_first_argument() {
+        assert!(is_opencode_command(&[OsString::from("opencode")]));
+        assert!(is_opencode_command(&[
+            OsString::from("opencode"),
+            OsString::from("mcp"),
+        ]));
+        assert!(!is_opencode_command(&[]));
+        assert!(!is_opencode_command(&[
+            OsString::from("--bridge"),
+            OsString::from("opencode"),
+        ]));
+        assert!(!is_opencode_command(&[OsString::from("opencode-foo")]));
+    }
+
+    #[test]
+    fn opencode_invocation_is_explicitly_agent_side() {
+        let command = opencode_invocation(
+            Path::new("/var/lib/opencode-agent/home"),
+            &[OsString::from("mcp"), OsString::from("list")],
+        );
+        assert_eq!(command.get_program(), "sudo");
+        assert_eq!(
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            [
+                "-u",
+                "opencode-agent",
+                "-H",
+                "--",
+                "opencode",
+                "mcp",
+                "list"
+            ]
+        );
+        assert_eq!(
+            command.get_current_dir(),
+            Some(Path::new("/var/lib/opencode-agent/home"))
+        );
+
+        let empty = opencode_invocation(Path::new("/home/agent"), &[]);
+        assert_eq!(
+            empty
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["-u", "opencode-agent", "-H", "--", "opencode", "--help"]
+        );
     }
 
     #[test]
@@ -1155,6 +1333,17 @@ mod tests {
             "root:x:0:0::/root:/bin/sh\nopencode-agent:x:953:952::/home/opencode-agent:/bin/sh\n";
         assert_eq!(find_passwd_uid(passwd, "opencode-agent"), Some(953));
         assert_eq!(find_passwd_uid(passwd, "missing"), None);
+    }
+
+    #[test]
+    fn passwd_home_is_parsed_by_name() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\n\
+                      opencode-agent:x:953:952::/var/lib/opencode-agent/home:/usr/bin/nologin\n";
+        assert_eq!(
+            find_passwd_home(passwd, "opencode-agent").as_deref(),
+            Some("/var/lib/opencode-agent/home")
+        );
+        assert_eq!(find_passwd_home(passwd, "missing"), None);
     }
 
     #[test]

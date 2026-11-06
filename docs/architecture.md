@@ -43,9 +43,16 @@ skybox-bridge (you)                         live-mount allowlist + recorded orig
 skybox (you)
   ├── sudo mount/umount          export / unmount the cwd
   ├── HTTP 127.0.0.1:4096        health check only
+  ├── exec opencode              chat client; injects --server + agent-side path
+  ├── sudo -u opencode-agent     only with `skybox opencode` (agent-side CLI)
   ├── exec skybox-bridge         only with --bridge
   └── exec skybox-vm             only with `skybox vm` (human-run guest lifecycle)
 ```
+
+The chat path forwards no OpenCode arguments: `skybox`'s own flags are parsed
+and anything else is rejected. `skybox opencode …` is the explicit escape hatch
+and runs the CLI as `opencode-agent` in its home, so config/auth/MCP commands
+touch the agent's files, not the human's.
 
 ### The MCP path
 
@@ -89,7 +96,8 @@ crates/
                     git-push / gh command lines
   skybox-mcp/       bin: agent-side MCP shim
   skybox-bridge/    bin: human-side policy server
-  skybox-cli/       bin `skybox`: export, unmount, start the bridge, dispatch `vm`
+  skybox-cli/       bin `skybox`: export, unmount, start the bridge, dispatch
+                    `opencode` and `vm`
 ```
 
 `vm/` is a separate Cargo project, not a workspace member: bin `skybox-vm`
