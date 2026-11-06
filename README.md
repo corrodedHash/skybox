@@ -36,7 +36,10 @@ In a project directory:
 skybox
 ```
 
-which (after one `sudo` prompt) runs the equivalent of:
+`skybox --version` prints the installed product version; `skybox --help` lists
+the client's own flags.
+
+That command (after one `sudo` prompt) runs the equivalent of:
 
 ```sh
 mount -o bind,nosuid,nodev,X-mount.idmap=u:<you>:<agent-uid>:1 g:<you>:<agent-gid>:1 \
@@ -370,27 +373,37 @@ outside it, in `scripts/`, and are wired up as
 
 ## Releasing
 
-A **behavior change** bumps `pkgver`; a **packaging-only** change bumps
-`pkgrel`. `mise run release` does the version bump and refreshes `sha256sums`
-in one step:
+The product version is `[workspace.package].version` in the root `Cargo.toml`;
+`packaging/PKGBUILD` derives `pkgver` from it and keeps only the Arch-specific
+`pkgrel` (D17). A **behavior change** bumps the Cargo version; a
+**packaging-only** change bumps `pkgrel`. `mise run release` does the bump and
+refreshes `sha256sums` in one step:
 
 ```sh
 mise run release                   # refresh the sums, pkgrel + 1
-mise run release --pkgver 1.4.0    # a real version change (resets pkgrel to 1)
+mise run release --pkgver 1.5.0    # a real version change (resets pkgrel to 1)
 ```
 
-The rule lives in `AGENTS.md` ("Versioning & releases"); why the `PKGBUILD` is
-the version and not a `rev. N`: D4.
+Keeping the version in TOML also gives a future Nix flake a machine-readable
+source (`builtins.fromTOML`) and lets `skybox --version` report
+`CARGO_PKG_VERSION` directly. The separate `vm/` crate keeps its own tool
+version; it is not the product version.
+
+The rule lives in `AGENTS.md` ("Versioning & releases"); why the version moved
+from the PKGBUILD to Cargo.toml, and how it relates to the retired `rev. N`
+labels: D4 and D17.
 
 The task body is `scripts/release`, a small bash script that leans on
 `updpkgsums`: that regenerates the checksum block from the files in `source=()`
 order, which is what makepkg itself expects (sums are matched to sources
 **positionally**, so a hand-pasted block that is reordered or partly updated
 verifies the wrong file against the wrong hash). It then bumps the version:
-`pkgrel` goes up by one, and `pkgver` only when you pass `--pkgver`.
+`pkgrel` goes up by one, and on `--pkgver` it rewrites the Cargo workspace
+version and refreshes `Cargo.lock` (`cargo update --workspace`).
 `updpkgsums` writes the `PKGBUILD` only after makepkg succeeds, so a failure
-leaves it untouched. Inspect the result with `git diff packaging/PKGBUILD`;
-committing and tagging stay manual — the commit message is the release note.
+leaves it untouched. Inspect the result with
+`git diff Cargo.toml Cargo.lock packaging/PKGBUILD`; committing and tagging
+stay manual — the commit message is the release note.
 
 After changing the tools, run `mise run test`, `cargo test --manifest-path
 vm/Cargo.toml`, and `mise run check-egress`. The package build itself fetches

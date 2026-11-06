@@ -14,7 +14,15 @@
 # root instead; the remaining sources are plain files next to this PKGBUILD.
 
 pkgname=opencode-skybox
-pkgver=1.4.0
+# The product version lives in the root Cargo.toml; do not duplicate it here.
+# pkgrel stays in this file: it is the Arch package revision, not a product
+# version (D17).
+pkgver=$(awk -F'"' '
+    /^\[workspace\.package\]/ { in_package = 1; next }
+    /^\[/ { in_package = 0 }
+    in_package && /^version[[:space:]]*=/ { print $2; exit }
+' "$startdir/../Cargo.toml")
+: "${pkgver:?cannot read [workspace.package].version from ../Cargo.toml}"
 pkgrel=1
 pkgdesc="OpenCode agent server (systemd service), the skybox client, a human-owned capability bridge, and the disposable test VM"
 arch=('x86_64' 'aarch64')

@@ -25,7 +25,8 @@ One line each; the ID is where the reasoning is.
 - Mount targets live in the root-owned coding root; only `coding/worktrees/` is
   agent-writable. A target the agent can replace with a symlink is not a
   trustworthy allowlist. → D13
-- `packaging/PKGBUILD`'s `pkgver`-`pkgrel` is the only version. → D4
+- The product version lives in the root `Cargo.toml`; `packaging/PKGBUILD`
+  derives `pkgver` from it and owns only `pkgrel`. → D17
 - `skybox` maps the service's **effective** gid (`Group=`, read from the
   sidecar), never `opencode-agent`'s passwd primary group. Mapping the wrong gid
   makes every create fail with `EOVERFLOW` while writes keep working. →
@@ -49,10 +50,13 @@ One line each; the ID is where the reasoning is.
 
 ## Versioning & releases
 
-`packaging/PKGBUILD` is the single source of truth (D4). The rule is Arch's:
+The root `Cargo.toml`'s `[workspace.package].version` is the single product
+version (D17); `packaging/PKGBUILD` derives `pkgver` from it, and `pkgrel` is
+the Arch-only package revision. The rule is Arch's:
 
-- **A behavior change bumps `pkgver`** — new features, fixes, changed defaults.
-  Run `mise run release --pkgver X.Y.Z`, which resets `pkgrel` to 1.
+- **A behavior change bumps the product version** — new features, fixes, changed
+  defaults. Run `mise run release --pkgver X.Y.Z`, which updates `Cargo.toml`
+  and `Cargo.lock` and resets `pkgrel` to 1.
 - **A packaging-only change bumps `pkgrel`** — dependencies, build/install
   hooks, checksum refresh, or an implementation-only rewrite. Run
   `mise run release`. The Rust workspace is copied in `prepare()` and is not in

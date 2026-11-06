@@ -125,7 +125,7 @@ root entirely.
 
 ## D4 — `PKGBUILD`'s `pkgver-pkgrel` is the only version
 
-**Status:** accepted 2026-10-04 · **Superseded by:** none
+**Status:** accepted 2026-10-04 · **Superseded by:** D17
 
 **Decision:** the package is its own upstream, so `pkgver-pkgrel` *is* the
 product version: a behavior change bumps `pkgver` (resetting `pkgrel` to 1), a
@@ -680,3 +680,40 @@ move behind the server API.
 **Evidence:** `crates/skybox-cli/src/main.rs` (`opencode_command`, `parse_flags`,
 `exec_opencode`), `README.md` "Agent-side OpenCode commands", the deleted
 implicit `args` forwarding.
+
+---
+
+## D17 — The product version lives in the root `Cargo.toml`
+
+**Status:** accepted 2026-11-06, `pkgver 1.5.0` · **Superseded by:** none
+
+**Decision:** `[workspace.package].version` in the root `Cargo.toml` is the
+product version. The root workspace crates inherit it; `packaging/PKGBUILD`
+derives `pkgver` from it and owns only `pkgrel`, the Arch package revision.
+`scripts/release --pkgver X.Y.Z` updates `Cargo.toml` and `Cargo.lock` and
+resets `pkgrel`; plain `scripts/release` bumps only `pkgrel`. A Nix flake reads
+the same field with `builtins.fromTOML`. The separate `vm/` crate keeps its own
+tool version and is not the product version.
+
+**Why:**
+
+- **Two packagers need a version file both can read.** Nix reads TOML natively;
+  parsing the bash `PKGBUILD` from a flake would be brittle, while Cargo is
+  already the source of truth for the Rust workspace.
+- **The version is finally useful to the programs.** `skybox --version` and the
+  MCP `serverInfo.version` can use `CARGO_PKG_VERSION` directly instead of a
+  build-time injection or an "unversioned" placeholder.
+- **One source remains one source.** D4's target was the drifting `rev. N`
+  marker and a stuck `pkgver`, not the PKGBUILD specifically. Moving the
+  canonical value to a machine-readable manifest keeps the single version while
+  letting both Arch and Nix consume it.
+
+**Would change if:** the Cargo workspace stops being the primary artifact, a
+non-Rust component needs an independent release cadence, or a packager cannot
+read the manifest at build time; then a neutral `VERSION` file or per-artifact
+versions would be the better split.
+
+**Evidence:** this change, D4, `scripts/release`, `packaging/PKGBUILD`,
+`crates/skybox-cli/src/main.rs` (`--version`), and
+`crates/skybox-mcp/src/main.rs` (`serverInfo.version`). The Nix flake is not in
+the tree yet; the decision records the source it will read.

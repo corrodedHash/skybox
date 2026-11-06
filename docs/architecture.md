@@ -230,9 +230,12 @@ or CI:
   `source=()` tree) and runs `cargo fetch` for each; the build is
   `cargo build --release --locked --offline`. `makedepends=('cargo')`; `git`
   stays (the bridge runs it); `github-cli` and `openssh` stay optional.
-- `packaging/PKGBUILD` is still the only version (D4). Cargo package versions
-  are placeholders; `serverInfo.version` stays informational ("unversioned")
-  unless it is injected from the package version at build time.
+- The product version is `[workspace.package].version` in the root
+  `Cargo.toml` (D17). `packaging/PKGBUILD` derives `pkgver` from that field and
+  owns only the Arch-specific `pkgrel`; a Nix flake can read the same field with
+  `builtins.fromTOML`. The root binaries inherit the version, so `skybox
+  --version` and the MCP `serverInfo.version` report it directly. The separate
+  `vm/` crate keeps its own tool version.
 - `skybox`, `skybox-mcp` and `skybox-bridge` install to the same three paths as
   the original implementations, so an upgrade does not change the unit or the
   MCP entry. On `x86_64` the package also installs the separate `vm/` crate as
