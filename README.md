@@ -93,7 +93,7 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see D2. |
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
-| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. |
+| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
 | VM driver | `/usr/bin/skybox-vm` | x86_64 only. Human-run libvirt lifecycle for the disposable test guest; `skybox vm up`/`down` dispatches to it before the sidecar is read. The agent cannot boot it (no `/dev/kvm`, no sudo). |
 | Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
 | MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge. Contains no credential and no policy. |
@@ -165,6 +165,26 @@ filesystem), then falls back to a lazy `umount -l`. A lazy unmount only
 instance — **including its idmap** — so quit or restart those processes before
 re-running `skybox`, or the session keeps using the stale mount (an old idmap
 keeps failing creation with `EOVERFLOW`).
+
+---
+
+## Agent-side OpenCode commands
+
+`skybox` opens the chat; it does not forward flags to OpenCode. Commands that
+must run as `opencode-agent` — provider login, MCP registration, model listing —
+go through the explicit subcommand:
+
+```sh
+skybox opencode auth login
+skybox opencode mcp add skybox --global -- /usr/bin/skybox-mcp
+skybox opencode mcp list
+```
+
+It runs `sudo -u opencode-agent -H opencode …` in the agent's home, so it reads
+and writes the **agent's** config and credentials, not yours. It does not mount
+the cwd or need the server; use plain `skybox` for a project session. `mcp add`
+writes the default Code Mode entry; set `"codemode": false` by hand if you want
+the direct tool name (see "Capabilities").
 
 ---
 
@@ -256,6 +276,15 @@ shim to `/var/lib/opencode-agent/home/.config/opencode/opencode.json`:
 }
 ```
 
+The equivalent command is:
+
+```sh
+skybox opencode mcp add skybox --global -- /usr/bin/skybox-mcp
+```
+
+`mcp add` cannot set `codemode`; add `"codemode": false` to the generated entry
+if you want the direct tool name instead of Code Mode.
+
 If the agent's policy is deny-by-default, allow `skybox_open_pr` (or
 `skybox_*`). That rule is a guardrail, not the boundary: the agent can reach
 the socket directly because it shares the agent uid. OpenCode watches its
@@ -313,7 +342,7 @@ a restart.
 ## Install
 
 ```sh
-sudo pacman -U opencode-skybox-1.3.0-1-x86_64.pkg.tar.zst
+sudo pacman -U opencode-skybox-1.4.0-1-x86_64.pkg.tar.zst
 sudo usermod -aG agent-workspace "$USER"   # then re-login (or: newgrp agent-workspace)
 skybox                                     # from any project directory
 ```
@@ -322,9 +351,10 @@ The package creates the `agent-workspace` group and the `opencode-agent` system
 account (a package owns its service account — cf. `postgres`, `mysql`), generates
 `/etc/opencode-agent/password`, and enables/starts the service. The agent user
 must be configured once with a deny-by-default `permissions` policy and provider
-credentials (see `commitments.md`). If you want the agent to open pull requests,
-also add the `skybox` MCP entry from "Capabilities" to the agent's OpenCode
-config and run `gh auth login` as yourself — both are manual by design.
+credentials (see `commitments.md`); `skybox opencode auth login` edits the agent's
+own credentials. If you want the agent to open pull requests, also add the
+`skybox` MCP entry from "Capabilities" and run `gh auth login` as yourself — both
+are manual by design.
 
 Everything in `packaging/` installs under `/usr`. The three workspace binaries
 are built from the repository root, and on x86_64 the separate `vm/` crate is
@@ -346,7 +376,7 @@ in one step:
 
 ```sh
 mise run release                   # refresh the sums, pkgrel + 1
-mise run release --pkgver 1.3.0    # a real version change (resets pkgrel to 1)
+mise run release --pkgver 1.4.0    # a real version change (resets pkgrel to 1)
 ```
 
 The rule lives in `AGENTS.md` ("Versioning & releases"); why the `PKGBUILD` is

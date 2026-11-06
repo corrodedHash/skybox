@@ -14,7 +14,7 @@
 # root instead; the remaining sources are plain files next to this PKGBUILD.
 
 pkgname=opencode-skybox
-pkgver=1.3.0
+pkgver=1.4.0
 pkgrel=1
 pkgdesc="OpenCode agent server (systemd service), the skybox client, a human-owned capability bridge, and the disposable test VM"
 arch=('x86_64' 'aarch64')

@@ -40,6 +40,8 @@ One line each; the ID is where the reasoning is.
 - Capability writes go through `skybox-bridge` only: one validated verb
   (`open_pr`), argv-only, live-mount allowlist, remote recorded by `skybox`.
   Never add `gh_api`/`git(args)` or a shell to it. → D12
+- `skybox` opens the chat and forwards no arguments to OpenCode; `skybox
+  opencode …` is the explicit agent-side CLI, run as `opencode-agent`. → D16
 - Remote egress lives only in `skybox-egress`, and only `skybox-bridge` may
   depend on it. `skybox` may run local host commands but must not depend on the
   egress crate; `skybox-mcp` and `skybox-policy` stay free of egress and

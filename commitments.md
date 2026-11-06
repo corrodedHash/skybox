@@ -61,22 +61,32 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] `pacman -R` leaves `/var/lib/opencode-vm` intact; the README's cleanup
       instructions remove it deliberately.
 
+## `1.4.0` — explicit `skybox opencode`
+
+- [ ] `skybox --help` works without the sidecar; `skybox --continue` is rejected
+      with the `skybox opencode` hint instead of being forwarded.
+- [ ] `skybox opencode --help` runs as `opencode-agent` with the service
+      stopped; `skybox opencode mcp list` reads the agent's config, not the
+      human's.
+- [ ] `skybox opencode mcp add skybox --global -- /usr/bin/skybox-mcp` writes
+      the entry to the agent's `opencode.json` (add `codemode: false` if
+      wanted), and a running server reloads it.
+
 ## Untested paths
 
 - [ ] **Mount propagation.** The unit runs in its own mount namespace; a
       host-side `skybox` mount must appear in the server's. Confirm on a fresh
       install — if it does not, that is a design bug, not a mapping bug.
 - [ ] **`skybox` edge cases.** Leftover empty mountpoint dirs are reused rather
-      than treated as collisions; `--`/flag passthrough to `opencode`;
-      `--unmount` from inside a directory that was mounted under a hashed target.
+      than treated as collisions; `--unmount` from inside a directory that was
+      mounted under a hashed target.
 
 ## Setup that is manual by design
 
 - [ ] On a new install: deny-by-default `permissions` policy in
       `/var/lib/opencode-agent/home/.config/opencode/opencode.json`, and provider
-      credentials via
-      `sudo -u opencode-agent -H opencode auth login`. Not automated by the
+      credentials via `skybox opencode auth login`. Not automated by the
       package — the policy is the guardrail and is meant to be read.
 - [ ] If `open_pr` is wanted: `skybox --bridge`, `gh auth login` as yourself, an
       SSH `origin`, and the `skybox` MCP entry in the agent's `opencode.json`
-      (manual, like the policy).
+      (`skybox opencode mcp add …`, manual like the policy).
