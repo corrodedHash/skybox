@@ -14,10 +14,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Boot one disposable guest and give the agent `ssh vm`
+    /// Boot one disposable guest and give the agent `ssh vm-<id>`
     Up(UpArgs),
-    /// Stop and destroy a guest (default: the last one)
+    /// Stop and destroy one guest, or every guest with --all
     Down(DownArgs),
+    /// List recorded guests and their libvirt state
+    List(ListArgs),
 }
 
 #[derive(Debug, Args)]
@@ -26,9 +28,9 @@ pub struct UpArgs {
     #[arg(long)]
     pub id: Option<String>,
 
-    /// Host ssh forward
-    #[arg(long, env = "VM_SSH_PORT", default_value_t = 4097)]
-    pub port: u16,
+    /// Host ssh forward (default: first free port from VM_SSH_PORT)
+    #[arg(long)]
+    pub port: Option<u16>,
 
     /// Guest memory, e.g. 4G
     #[arg(long, env = "VM_MEM", default_value = "4G")]
@@ -53,8 +55,12 @@ pub struct UpArgs {
 
 #[derive(Debug, Args)]
 pub struct DownArgs {
-    /// Run id (default: the last run booted by `skybox vm up`)
+    /// Run id (default: the only run, if there is exactly one)
     pub id: Option<String>,
+
+    /// Stop every recorded or discovered guest
+    #[arg(long, conflicts_with = "id")]
+    pub all: bool,
 
     /// Keep the run directory and the human's copy of the key
     #[arg(long)]
@@ -67,4 +73,11 @@ pub struct DownArgs {
     /// Print the commands instead of running them
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Print machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }

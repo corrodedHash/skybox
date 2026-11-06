@@ -102,7 +102,10 @@ crates/
 
 `vm/` is a separate Cargo project, not a workspace member: bin `skybox-vm`
 (installed on x86_64), the human-run libvirt lifecycle. `skybox vm` execs it;
-it is not linked into `skybox`.
+it is not linked into `skybox`. Each run has a record in the human state dir
+(`~/.local/state/opencode-vm/vms/<id>.json`), its own key and `Host vm-<id>`
+block; one `flock` serializes lifecycle changes, while several libvirt domains
+run concurrently (D18).
 
 Dependency direction (an arrow means "may depend on"):
 

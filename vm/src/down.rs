@@ -1,27 +1,28 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use tempfile::{Builder, TempDir};
 
+use crate::access;
 use crate::cli::DownArgs;
 use crate::config::Config;
-use crate::exec::{
-    elevated, elevated_exists, elevated_read, have, read_text, require_not_root,
-    run as run_command, warm_sudo, write_text,
-};
-use crate::libvirt::{virsh_output, virsh_run, virsh_text};
+use crate::exec::{elevated, have, require_not_root, run as run_command, warm_sudo};
+use crate::libvirt::{libvirt_socket_active, virsh_output, virsh_run, virsh_text};
 use crate::ssh::vm_ssh;
+use crate::state;
 use crate::ui::Stage;
-use crate::values::{fail, strip_block, valid_id};
+use crate::values::{fail, valid_id};
 
 pub struct Down {
     cfg: Config,
     id: String,
     name: String,
+    alias: String,
     run_dir: PathBuf,
     key_dir: PathBuf,
     key: PathBuf,
@@ -32,39 +33,36 @@ pub struct Down {
 }
 
 impl Down {
-    pub fn new(cfg: Config, args: DownArgs) -> Result<Self> {
+    pub fn new(cfg: Config, id: String, keep: bool, force: bool, dry_run: bool) -> Result<Self> {
         let mut cfg = cfg;
-        cfg.dry_run |= args.dry_run;
+        cfg.dry_run |= dry_run;
 
-        let id = match args.id {
-            Some(id) => id,
-            None => {
-                let path = cfg.state.join("last-id");
-                read_text(&path)
-                    .map_err(|_| anyhow!("no ID given and no last run recorded"))?
-                    .trim()
-                    .to_string()
-            }
-        };
         if !valid_id(&id) {
             bail!("bad ID '{id}'");
         }
 
-        let run_dir = cfg.runs.join(&id);
-        if !run_dir.starts_with(&cfg.runs) || run_dir == cfg.runs {
+        let run_dir = cfg.run_dir(&id);
+        if !state::path_is_within(&run_dir, &cfg.runs) {
             bail!("refusing to touch {}", run_dir.display());
         }
-        let name = format!("{}-{}", cfg.domain_prefix, id);
-        let key_dir = cfg.state.join("keys").join(&id);
+        let key_dir = cfg.key_dir(&id);
         let key = key_dir.join("id_ed25519");
-        let mut port = cfg.ssh_port;
-        if let Ok(text) = fs::read_to_string(run_dir.join("meta.env")) {
-            if let Some(line) = text.lines().find_map(|line| line.strip_prefix("ssh_port=")) {
-                if let Ok(value) = line.trim().parse() {
-                    port = value;
+
+        let (port, alias, name) = match state::load_record(&cfg, &id)? {
+            Some(record) => (record.port, record.alias, record.domain),
+            None => {
+                let mut port = cfg.ssh_port;
+                if let Ok(text) = fs::read_to_string(run_dir.join("meta.env")) {
+                    if let Some(value) = state::meta_value(&text, "ssh_port") {
+                        if let Ok(value) = value.parse() {
+                            port = value;
+                        }
+                    }
                 }
+                (port, state::alias_for(&id), cfg.domain_name(&id))
             }
-        }
+        };
+
         let tmp = Builder::new()
             .prefix("opencode-vm-down.")
             .tempdir()
@@ -74,12 +72,13 @@ impl Down {
             cfg,
             id,
             name,
+            alias,
             run_dir,
             key_dir,
             key,
             port,
-            keep: args.keep,
-            force: args.force,
+            keep,
+            force,
             tmp,
         })
     }
@@ -88,6 +87,7 @@ impl Down {
         say!("stopping {}", self.id);
         say!("run:    {}", self.id);
         say!("domain: {}", self.name);
+        say!("alias:  {}", self.alias);
     }
 }
 
@@ -95,7 +95,6 @@ impl Down {
 
 fn preflight(down: &mut Down) -> Result<()> {
     let cfg = down.cfg.clone();
-    require_not_root(&cfg)?;
 
     if !have("virsh") {
         fail(
@@ -187,55 +186,20 @@ fn agent_access(down: &mut Down) -> Result<()> {
         warm_sudo(&cfg)?;
     }
 
-    // The agent's access is per-run: remove it even with --keep, because there
-    // is nothing left to connect to. If the agent's `Host vm` block points at a
-    // different run (two guests, --port), leave it alone.
-    let mut current = String::new();
-    if !cfg.dry_run && elevated_exists(&cfg, &cfg.ssh_dir.join("status"), "-f") {
-        let text = elevated_read(&cfg, &cfg.ssh_dir.join("status"))?;
-        current = text
-            .lines()
-            .find_map(|line| line.strip_prefix("id="))
-            .unwrap_or("")
-            .trim()
-            .to_string();
+    let mut records = state::load_records(&cfg)?;
+    records.retain(|record| record.id != down.id);
+    if !cfg.dry_run {
+        state::remove_record(&cfg, &down.id)?;
     }
 
-    if !current.is_empty() && current != down.id {
-        say!("agent access belongs to {} — leaving it in place", current);
-        return Ok(());
-    }
+    // Only this run's key and known_hosts disappear; other guests keep theirs.
+    access::remove_run_dir(&cfg, &down.id)?;
 
-    let config_path = cfg.agent_home.join(".ssh/config");
-    if !cfg.dry_run && elevated_exists(&cfg, &config_path, "-f") {
-        let existing = elevated_read(&cfg, &config_path)?;
-        let rest = strip_block(&existing);
-        if !rest.trim().is_empty() {
-            let staged = down.tmp.path().join("ssh_config");
-            write_text(&staged, &rest)?;
-            let mut install = elevated(&cfg, "install");
-            install
-                .args([
-                    "-m",
-                    "0600",
-                    "-o",
-                    cfg.agent_user.as_str(),
-                    "-g",
-                    cfg.agent_user.as_str(),
-                ])
-                .arg(&staged)
-                .arg(&config_path);
-            run_command(&cfg, &mut install)?;
-        } else {
-            let mut remove = elevated(&cfg, "rm");
-            remove.arg("-f").arg(&config_path);
-            run_command(&cfg, &mut remove)?;
-        }
-    }
-
-    let mut remove = elevated(&cfg, "rm");
-    remove.args(["-rf", "--"]).arg(&cfg.ssh_dir);
-    run_command(&cfg, &mut remove)
+    let existing = access::read_existing(&cfg)?;
+    let (config, status) = access::render_config(&cfg, &records, &existing);
+    access::install_config(&cfg, &config, &status, down.tmp.path())?;
+    access::remove_legacy(&cfg)?;
+    Ok(())
 }
 
 fn files(down: &mut Down) -> Result<()> {
@@ -263,17 +227,13 @@ fn files(down: &mut Down) -> Result<()> {
 
 fn last_marker(down: &mut Down) -> Result<()> {
     if down.cfg.dry_run {
-        detail!("would clear {}", down.cfg.state.join("last-id").display());
+        detail!("would update {}", down.cfg.last_id_path().display());
         return Ok(());
     }
 
-    let path = down.cfg.state.join("last-id");
-    if let Ok(text) = fs::read_to_string(&path) {
-        if text.trim() == down.id {
-            let _ = fs::remove_file(&path);
-        }
-    }
-    Ok(())
+    let records = state::load_records(&down.cfg)?;
+    let latest = state::latest_ready(&records).map(|record| record.id.clone());
+    state::write_last_id(&down.cfg, latest.as_deref())
 }
 
 const STAGES: &[Stage<Down>] = &[
@@ -284,8 +244,169 @@ const STAGES: &[Stage<Down>] = &[
     ("last-run marker", last_marker),
 ];
 
-pub fn run(cfg: Config, args: DownArgs) -> Result<()> {
-    let mut down = Down::new(cfg, args)?;
+fn run_one(cfg: Config, id: String, keep: bool, force: bool, dry_run: bool) -> Result<()> {
+    let mut down = Down::new(cfg, id, keep, force, dry_run)?;
     down.banner();
     crate::ui::run_stages(&mut down, STAGES)
+}
+
+pub fn run(cfg: Config, args: DownArgs) -> Result<()> {
+    require_not_root(&cfg)?;
+    let dry_run = cfg.dry_run || args.dry_run;
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(state::StateLock::acquire(&cfg)?)
+    };
+
+    if args.all {
+        let ids = resolve_all(&cfg)?;
+        if ids.is_empty() {
+            say!("no runs to stop");
+            return Ok(());
+        }
+
+        let mut failures = Vec::new();
+        for id in ids {
+            say!("");
+            match run_one(cfg.clone(), id.clone(), args.keep, args.force, args.dry_run) {
+                Ok(()) => {}
+                Err(error) => {
+                    warn!("{error:#}");
+                    failures.push(id);
+                }
+            }
+        }
+        if !failures.is_empty() {
+            bail!("failed to stop: {}", failures.join(", "));
+        }
+        return Ok(());
+    }
+
+    let id = match args.id {
+        Some(id) => id,
+        None => resolve_default(&cfg)?,
+    };
+    run_one(cfg, id, args.keep, args.force, args.dry_run)
+}
+
+fn resolve_default(cfg: &Config) -> Result<String> {
+    let mut ids: BTreeSet<String> = state::load_records(cfg)?
+        .into_iter()
+        .map(|record| record.id)
+        .collect();
+    ids.extend(state::run_dir_ids(cfg));
+
+    match ids.len() {
+        1 => return Ok(ids.into_iter().next().unwrap()),
+        count if count > 1 => {
+            bail!(
+                "multiple runs exist ({}) — use `skybox vm down <id>` or `skybox vm down --all`",
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
+        _ => {}
+    }
+
+    if let Some(id) = state::read_last_id(cfg) {
+        return Ok(id);
+    }
+    bail!("no ID given and no recorded runs — use `skybox vm list`")
+}
+
+fn resolve_all(cfg: &Config) -> Result<Vec<String>> {
+    let domains = domain_names(cfg);
+    let domains = state::domain_ids(&cfg.domain_prefix, &domains);
+    state::all_ids(cfg, &domains)
+}
+
+fn domain_names(cfg: &Config) -> String {
+    if cfg.dry_run || !have("virsh") || !libvirt_socket_active() {
+        return String::new();
+    }
+    if let Err(error) = warm_sudo(cfg) {
+        warn!("cannot ask libvirt for domains: {error:#}");
+        return String::new();
+    }
+    match virsh_text(cfg, &["list", "--all", "--name"]) {
+        Ok(text) => text,
+        Err(error) => {
+            warn!("cannot ask libvirt for domains: {error:#}");
+            String::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_config;
+    use crate::state::{self, RunRecord, READY};
+
+    fn record(cfg: &Config, id: &str, port: u16, started: u64) -> RunRecord {
+        RunRecord {
+            id: id.to_string(),
+            domain: cfg.domain_name(id),
+            port,
+            alias: state::alias_for(id),
+            started,
+            created: "2026-11-06T00:00:00+00:00".to_string(),
+            phase: READY.to_string(),
+            strict: true,
+        }
+    }
+
+    #[test]
+    fn one_record_is_the_default_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config();
+        cfg.state = temp.path().join("state");
+        cfg.runs = temp.path().join("runs");
+        let run = record(&cfg, "a", 4097, 1);
+        state::save_record(&cfg, &run).unwrap();
+        assert_eq!(resolve_default(&cfg).unwrap(), "a");
+    }
+
+    #[test]
+    fn several_records_require_an_explicit_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config();
+        cfg.state = temp.path().join("state");
+        cfg.runs = temp.path().join("runs");
+        for (id, port, started) in [("a", 4097, 1), ("b", 4098, 2)] {
+            state::save_record(&cfg, &record(&cfg, id, port, started)).unwrap();
+        }
+        let error = resolve_default(&cfg).unwrap_err().to_string();
+        assert!(error.contains("multiple runs exist"));
+        assert!(error.contains("--all"));
+    }
+
+    #[test]
+    fn a_record_plus_a_legacy_dir_is_not_a_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config();
+        cfg.state = temp.path().join("state");
+        cfg.runs = temp.path().join("runs");
+        state::save_record(&cfg, &record(&cfg, "a", 4097, 1)).unwrap();
+        std::fs::create_dir_all(cfg.run_dir("legacy")).unwrap();
+
+        let error = resolve_default(&cfg).unwrap_err().to_string();
+        assert!(error.contains("multiple runs exist"));
+    }
+
+    #[test]
+    fn a_legacy_run_dir_or_last_id_is_still_a_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config();
+        cfg.state = temp.path().join("state");
+        cfg.runs = temp.path().join("runs");
+        std::fs::create_dir_all(cfg.run_dir("legacy")).unwrap();
+
+        assert_eq!(resolve_default(&cfg).unwrap(), "legacy");
+        std::fs::remove_dir(cfg.run_dir("legacy")).unwrap();
+
+        std::fs::create_dir_all(&cfg.state).unwrap();
+        std::fs::write(cfg.last_id_path(), "old\n").unwrap();
+        assert_eq!(resolve_default(&cfg).unwrap(), "old");
+    }
 }

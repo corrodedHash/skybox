@@ -27,6 +27,7 @@ pub struct Config {
     pub base_size: u64,
 
     pub ssh_port: u16,
+    pub ssh_port_max: u16,
 
     pub state: PathBuf,
     pub agent_user: String,
@@ -50,6 +51,13 @@ impl Config {
             .or_else(|| getent_home(&agent_user))
             .unwrap_or_else(|| PathBuf::from("/var/lib/opencode-agent/home"));
         let ssh_dir = agent_home.join(".ssh").join("opencode-vm");
+        let ssh_port = env_u64("VM_SSH_PORT", 4097).min(u16::MAX as u64) as u16;
+        let ssh_port_max = env_u64(
+            "VM_SSH_PORT_MAX",
+            (ssh_port as u64).saturating_add(100).min(u16::MAX as u64),
+        )
+        .max(ssh_port as u64)
+        .min(u16::MAX as u64) as u16;
 
         Self {
             dry_run: env_flag("DRY_RUN"),
@@ -70,7 +78,8 @@ impl Config {
                 "d25999de0770d4cde1be72c299ba3ad94eac7ea8fd4d18f8cc86c69df69337e2e8a91d64465a9bfd8f2a78c566fcbcb0842eacc91c09efdef72d719d9f13b535",
             ),
             base_size: env_u64("VM_BASE_SIZE", 341_180_416),
-            ssh_port: env_u64("VM_SSH_PORT", 4097) as u16,
+            ssh_port,
+            ssh_port_max,
             state,
             agent_user,
             agent_home,
@@ -80,6 +89,78 @@ impl Config {
 
     pub fn base_size_mib(&self) -> u64 {
         self.base_size / 1024 / 1024
+    }
+
+    pub fn domain_name(&self, id: &str) -> String {
+        format!("{}-{}", self.domain_prefix, id)
+    }
+
+    pub fn run_dir(&self, id: &str) -> PathBuf {
+        self.runs.join(id)
+    }
+
+    pub fn key_dir(&self, id: &str) -> PathBuf {
+        self.state.join("keys").join(id)
+    }
+
+    pub fn records_dir(&self) -> PathBuf {
+        self.state.join("vms")
+    }
+
+    pub fn record_path(&self, id: &str) -> PathBuf {
+        self.records_dir().join(format!("{id}.json"))
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.state.join("lock")
+    }
+
+    pub fn last_id_path(&self) -> PathBuf {
+        self.state.join("last-id")
+    }
+
+    pub fn agent_run_dir(&self, id: &str) -> PathBuf {
+        self.ssh_dir.join(id)
+    }
+
+    pub fn agent_key(&self, id: &str) -> PathBuf {
+        self.agent_run_dir(id).join("id_ed25519")
+    }
+
+    pub fn agent_known_hosts(&self, id: &str) -> PathBuf {
+        self.agent_run_dir(id).join("known_hosts")
+    }
+
+    pub fn agent_status(&self, id: &str) -> PathBuf {
+        self.agent_run_dir(id).join("status")
+    }
+
+    pub fn agent_status_all(&self) -> PathBuf {
+        self.ssh_dir.join("status")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_config() -> Config {
+    Config {
+        dry_run: false,
+        sudo: false,
+        root: PathBuf::from("/tmp/opencode-vm-test"),
+        images: PathBuf::from("/tmp/opencode-vm-test/images"),
+        runs: PathBuf::from("/tmp/opencode-vm-test/runs"),
+        base: PathBuf::from("/tmp/opencode-vm-test/images/base.qcow2"),
+        libvirt_uri: "qemu:///system".to_string(),
+        qemu_user: "libvirt-qemu".to_string(),
+        domain_prefix: "opencode-vm".to_string(),
+        base_url: "https://example.invalid/base.qcow2".to_string(),
+        base_sha512: "00".to_string(),
+        base_size: 0,
+        ssh_port: 4097,
+        ssh_port_max: 4197,
+        state: PathBuf::from("/tmp/opencode-vm-test/state"),
+        agent_user: "opencode-agent".to_string(),
+        agent_home: PathBuf::from("/var/lib/opencode-agent/home"),
+        ssh_dir: PathBuf::from("/var/lib/opencode-agent/home/.ssh/opencode-vm"),
     }
 }
 

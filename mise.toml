@@ -6,12 +6,13 @@
 #
 #   mise tasks                       # list what is here
 #   mise run release                 # refresh the sums, pkgrel + 1
-#   mise run release --pkgver 1.5.0  # a real version change (resets pkgrel)
+#   mise run release --pkgver 1.6.0  # a real version change (resets pkgrel)
 #   mise run test                    # Rust workspace tests
 #   mise run check-egress            # D14 dependency boundary
 #   mise run vm:build                # build vm/target/release/vm
 #   mise run vm:up                   # boot the disposable test guest
 #   mise run vm:down                 # stop and destroy it
+#   mise run vm:list                 # list guests and their state
 #
 # mise runs a task in the directory holding this file and appends everything
 # after the task name to `run`, so arguments reach the program unchanged.
@@ -39,3 +40,7 @@ run = "cargo run --quiet --release --manifest-path vm/Cargo.toml -- up"
 [tasks."vm:down"]
 description = "Stop a guest from source (installed users: `skybox vm down`)"
 run = "cargo run --quiet --release --manifest-path vm/Cargo.toml -- down"
+
+[tasks."vm:list"]
+description = "List guests from source (installed users: `skybox vm list`)"
+run = "cargo run --quiet --release --manifest-path vm/Cargo.toml -- list"

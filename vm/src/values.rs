@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Local, SecondsFormat};
@@ -32,6 +33,13 @@ pub fn now_iso() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub fn to_mb(size: &str) -> Result<u64> {
     let text = size.trim();
     let (index, unit) = text.char_indices().last().ok_or_else(|| bad_size(size))?;
@@ -54,22 +62,29 @@ fn bad_size(size: &str) -> anyhow::Error {
     anyhow!("bad size '{size}' (use 512M, 4G, ...)")
 }
 
-pub fn port_in_use(port: u16) -> bool {
+/// Every TCP port currently listening on the host.
+///
+/// `ss` is optional; when it is missing this returns an empty list and libvirt
+/// is left to reject a colliding forward at start time.
+pub fn ports_in_use() -> Vec<u16> {
     let out = match Command::new("ss").args(["-ltn"]).output() {
         Ok(out) => out,
-        Err(_) => return false,
+        Err(_) => return Vec::new(),
     };
-    let colon = format!(":{port}");
-    let dot = format!(".{port}");
-    String::from_utf8_lossy(&out.stdout)
+    let mut ports: Vec<u16> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .skip(1)
-        .any(|line| {
-            line.split_whitespace()
-                .nth(3)
-                .map(|addr| addr.ends_with(&colon) || addr.ends_with(&dot))
-                .unwrap_or(false)
-        })
+        .filter_map(|line| line.split_whitespace().nth(3))
+        .filter_map(port_of)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn port_of(address: &str) -> Option<u16> {
+    let index = address.rfind(':').or_else(|| address.rfind('.'))?;
+    address[index + 1..].parse().ok()
 }
 
 pub fn verify_sha512(path: &Path, expected: &str) -> Result<()> {
@@ -106,15 +121,20 @@ pub fn qemu_img_is_qcow2(path: &Path) -> Result<bool> {
     Ok(info.get("format").and_then(|value| value.as_str()) == Some("qcow2"))
 }
 
-pub fn strip_block(text: &str) -> String {
+/// Remove every block that `skybox vm` manages, leaving the human's config.
+///
+/// Blocks are marked by a `# >>> opencode-vm…` / `# <<< opencode-vm…` pair.
+/// The prefix covers both the per-run blocks and the legacy single block, so
+/// upgrades do not leave a stale `Host vm` behind.
+pub fn strip_managed(text: &str) -> String {
     let mut out = String::new();
     let mut skip = false;
     for line in text.lines() {
-        if line == "# >>> opencode-vm >>>" {
+        if line.starts_with("# >>> opencode-vm") {
             skip = true;
             continue;
         }
-        if line == "# <<< opencode-vm <<<" {
+        if line.starts_with("# <<< opencode-vm") {
             skip = false;
             continue;
         }
@@ -159,8 +179,29 @@ mod tests {
     }
 
     #[test]
-    fn managed_block_is_removed_and_other_lines_kept() {
-        let text = "Host other\n    User me\n# >>> opencode-vm >>>\nHost vm\n# <<< opencode-vm <<<\nHost last\n";
-        assert_eq!(strip_block(text), "Host other\n    User me\nHost last\n");
+    fn managed_blocks_are_removed_and_other_lines_kept() {
+        let text = concat!(
+            "Host other\n",
+            "    User me\n",
+            "# >>> opencode-vm:run:a >>>\n",
+            "Host vm-a\n",
+            "# <<< opencode-vm:run:a <<<\n",
+            "# >>> opencode-vm:latest >>>\n",
+            "Host vm\n",
+            "# <<< opencode-vm:latest <<<\n",
+            "# >>> opencode-vm >>>\n",
+            "Host vm\n",
+            "# <<< opencode-vm <<<\n",
+            "Host last\n",
+        );
+        assert_eq!(strip_managed(text), "Host other\n    User me\nHost last\n");
+    }
+
+    #[test]
+    fn address_ports_are_parsed() {
+        assert_eq!(port_of("127.0.0.1:4097"), Some(4097));
+        assert_eq!(port_of("[::]:4097"), Some(4097));
+        assert_eq!(port_of("[::1]:4097"), Some(4097));
+        assert_eq!(port_of("0.0.0.0:*"), None);
     }
 }

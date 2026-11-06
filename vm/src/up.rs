@@ -7,29 +7,30 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use tempfile::{Builder, TempDir};
 
+use crate::access;
 use crate::cli::UpArgs;
 use crate::config::{getent_ok, Config};
 use crate::exec::{
-    create_dir_mode, elevated, elevated_as, elevated_exists, elevated_read, have, read_text,
-    require_not_root, run as run_command, set_mode, warm_sudo, write_text,
+    create_dir_mode, elevated, elevated_as, elevated_exists, have, read_text, require_not_root,
+    run as run_command, set_mode, warm_sudo, write_text,
 };
 use crate::libvirt::{libvirt_socket_active, virsh_ok, virsh_output, virsh_run, virsh_text};
 use crate::ssh::{vm_ssh, vm_ssh_ok};
+use crate::state::{self, RunRecord};
 use crate::templates::{self, render};
 use crate::ui::Stage;
-use crate::values::{
-    default_id, fail, now_iso, port_in_use, qemu_img_is_qcow2, strip_block, to_mb, valid_id,
-    verify_sha512,
-};
+use crate::values::{default_id, fail, now_iso, qemu_img_is_qcow2, to_mb, valid_id, verify_sha512};
 
 pub struct Up {
     cfg: Config,
     id: String,
     name: String,
+    alias: String,
     run_dir: PathBuf,
     key_dir: PathBuf,
     key: PathBuf,
     tmp: TempDir,
+    requested_port: Option<u16>,
     port: u16,
     mem: String,
     vcpus: String,
@@ -38,6 +39,7 @@ pub struct Up {
     mem_mb: u64,
     pubkey: String,
     boot_start: Option<Instant>,
+    strict: bool,
 }
 
 impl Up {
@@ -51,10 +53,12 @@ impl Up {
         }
 
         let mem_mb = to_mb(&args.mem)?;
-        let name = format!("{}-{}", cfg.domain_prefix, id);
-        let run_dir = cfg.runs.join(&id);
-        let key_dir = cfg.state.join("keys").join(&id);
+        let name = cfg.domain_name(&id);
+        let alias = state::alias_for(&id);
+        let run_dir = cfg.run_dir(&id);
+        let key_dir = cfg.key_dir(&id);
         let key = key_dir.join("id_ed25519");
+        let port = args.port.unwrap_or(cfg.ssh_port);
         let tmp = Builder::new()
             .prefix("opencode-vm.")
             .tempdir()
@@ -64,11 +68,13 @@ impl Up {
             cfg,
             id,
             name,
+            alias,
             run_dir,
             key_dir,
             key,
             tmp,
-            port: args.port,
+            port,
+            requested_port: args.port,
             mem: args.mem,
             vcpus: args.cpus,
             disk: args.disk,
@@ -76,12 +82,14 @@ impl Up {
             mem_mb,
             pubkey: String::new(),
             boot_start: None,
+            strict: true,
         })
     }
 
     fn banner(&self) {
         say!("run:    {}", self.id);
         say!("domain: {}", self.name);
+        say!("alias:  {}", self.alias);
     }
 
     fn summary(&self) {
@@ -91,10 +99,16 @@ impl Up {
         } else {
             say!("ready: {}", self.name);
         }
-        say!("agent:  ssh vm");
-        say!("human:  sudo -u {} -H ssh vm", self.cfg.agent_user);
-        say!("copy:   rsync -az -e ssh ./ vm:/srv/ws/");
-        say!("stop:   skybox vm down");
+        say!("agent:  ssh {}", self.alias);
+        say!("latest: ssh vm");
+        say!(
+            "human:  sudo -u {} -H ssh {}",
+            self.cfg.agent_user,
+            self.alias
+        );
+        say!("copy:   rsync -az -e ssh ./ {}:/srv/ws/", self.alias);
+        say!("stop:   skybox vm down {}", self.id);
+        say!("list:   skybox vm list");
     }
 }
 
@@ -102,7 +116,6 @@ impl Up {
 
 fn preflight(up: &mut Up) -> Result<()> {
     let cfg = up.cfg.clone();
-    require_not_root(&cfg)?;
 
     if !Path::new("/dev/kvm").exists() {
         fail(
@@ -161,6 +174,16 @@ fn preflight(up: &mut Up) -> Result<()> {
         )?;
     }
 
+    let records = state::load_records(&cfg)?;
+    if let Some(record) = records.iter().find(|record| record.id == up.id) {
+        fail(
+            &cfg,
+            format!(
+                "run {} is already recorded on port {} — pick another --id or skybox vm down {}",
+                record.id, record.port, record.id
+            ),
+        )?;
+    }
     if up.run_dir.exists() {
         fail(
             &cfg,
@@ -171,15 +194,24 @@ fn preflight(up: &mut Up) -> Result<()> {
             ),
         )?;
     }
-    if have("ss") && port_in_use(up.port) {
+    if let Some(other) = records.iter().find(|record| record.alias == up.alias) {
         fail(
             &cfg,
             format!(
-                "port {} is already in use on 127.0.0.1 — use --port",
-                up.port
+                "alias {} is already used by run {} — pick another --id",
+                up.alias, other.id
             ),
         )?;
     }
+
+    match state::allocate_port(&cfg, &records, up.requested_port) {
+        Ok(port) => up.port = port,
+        Err(error) => {
+            fail(&cfg, format!("{error:#}"))?;
+            up.port = up.requested_port.unwrap_or(cfg.ssh_port);
+        }
+    }
+    detail!("ssh port {}", up.port);
 
     if !cfg.dry_run {
         // The first privileged calls: prove sudo and libvirt are both usable
@@ -217,6 +249,18 @@ fn preflight(up: &mut Up) -> Result<()> {
         fail(&cfg, hint)?;
     }
 
+    Ok(())
+}
+
+fn reserve(up: &mut Up) -> Result<()> {
+    if up.cfg.dry_run {
+        detail!("would reserve run {} on ssh port {}", up.id, up.port);
+        return Ok(());
+    }
+
+    let record = RunRecord::starting(&up.cfg, &up.id, up.port);
+    state::save_record(&up.cfg, &record)?;
+    detail!("recorded {}", up.cfg.record_path(&up.id).display());
     Ok(())
 }
 
@@ -361,9 +405,10 @@ fn run_directory(up: &mut Up) -> Result<()> {
     run_command(&cfg, &mut qemu)?;
 
     let meta = format!(
-        "id={}\ndomain={}\nssh_port={}\nmem={}\ncreated={}\n",
+        "id={}\ndomain={}\nalias={}\nssh_port={}\nmem={}\ncreated={}\n",
         up.id,
         up.name,
+        up.alias,
         up.port,
         up.mem,
         now_iso()
@@ -444,9 +489,6 @@ fn start_domain(up: &mut Up) -> Result<()> {
     if cfg.dry_run {
         return Ok(());
     }
-
-    create_dir_mode(&cfg.state, 0o755)?;
-    write_text(&cfg.state.join("last-id"), &format!("{}\n", up.id))?;
 
     // libvirt returns success only once QEMU is running, but it can still exit
     // a moment later (a bad backing chain, a device failure). One cheap check,
@@ -541,8 +583,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
         detail!("dry-run: no host key scanned; StrictHostKeyChecking=accept-new");
     } else {
         // Pin the guest's host key. A fresh overlay has a fresh host key every
-        // run, so the agent's known_hosts is replaced per run rather than
-        // accumulated.
+        // run, so each run keeps its own known_hosts rather than accumulating.
         let mut scan = Command::new("ssh-keyscan");
         let scan_port = up.port.to_string();
         scan.args(["-p", scan_port.as_str(), "-t", "ed25519", "127.0.0.1"])
@@ -559,119 +600,52 @@ fn agent_access(up: &mut Up) -> Result<()> {
             strict = "yes";
         }
     }
+    up.strict = strict == "yes";
 
-    let block = format!(
-        concat!(
-            "# >>> opencode-vm >>>\n",
-            "# managed by skybox vm up; skybox vm down removes this block\n",
-            "Host vm\n",
-            "    HostName 127.0.0.1\n",
-            "    Port {}\n",
-            "    User agent\n",
-            "    IdentityFile ~/.ssh/opencode-vm/id_ed25519\n",
-            "    IdentitiesOnly yes\n",
-            "    StrictHostKeyChecking {}\n",
-            "    UserKnownHostsFile ~/.ssh/opencode-vm/known_hosts\n",
-            "    LogLevel ERROR\n",
-            "# <<< opencode-vm <<<\n",
-        ),
-        up.port, strict
-    );
+    if cfg.dry_run {
+        let mut record = RunRecord::starting(&cfg, &up.id, up.port);
+        record.phase = state::READY.to_string();
+        record.strict = up.strict;
+        let mut records = state::load_records(&cfg).unwrap_or_default();
+        records.retain(|record| record.id != up.id);
+        records.push(record);
+        let (config, _status) = access::render_config(&cfg, &records, "");
+        say!("--- ssh config ---");
+        print!("{config}");
+        say!("--- end ssh config ---");
+        detail!("would write {}", cfg.agent_status_all().display());
+        return Ok(());
+    }
 
-    // Read the agent's existing config as root (the home is 0700) and prepend
-    // our block. Prepending matters: ssh keeps the first value it sees for a
-    // keyword.
-    let config_path = cfg.agent_home.join(".ssh/config");
-    let existing = if !cfg.dry_run && elevated_exists(&cfg, &config_path, "-f") {
-        elevated_read(&cfg, &config_path)?
-    } else {
-        String::new()
+    access::ensure_agent_dirs(&cfg)?;
+    access::ensure_run_dir(&cfg, &up.id)?;
+    access::install_file(&cfg, &up.key, &cfg.agent_key(&up.id), "0600")?;
+    access::install_file(&cfg, &known_hosts, &cfg.agent_known_hosts(&up.id), "0644")?;
+
+    let mut record = match state::load_record(&cfg, &up.id)? {
+        Some(record) => record,
+        None => RunRecord::starting(&cfg, &up.id, up.port),
     };
-    let mut config = block;
-    config.push_str(&strip_block(&existing));
+    record.port = up.port;
+    record.alias = up.alias.clone();
+    record.strict = up.strict;
+    record.phase = state::READY.to_string();
 
-    let staged_config = up.tmp.path().join("ssh_config");
-    let staged_status = up.tmp.path().join("status");
-    write_text(&staged_config, &config)?;
-    write_text(
-        &staged_status,
-        &format!(
-            "id={}\ndomain={}\nssh_port={}\nstarted={}\n",
-            up.id,
-            up.name,
-            up.port,
-            now_iso()
-        ),
+    let staged_status = up.tmp.path().join("run-status");
+    write_text(&staged_status, &record.status_text())?;
+    access::install_file(&cfg, &staged_status, &cfg.agent_status(&up.id), "0644")?;
+    state::save_record(&cfg, &record)?;
+
+    let records = state::load_records(&cfg)?;
+    let existing = access::read_existing(&cfg)?;
+    let (config, status) = access::render_config(&cfg, &records, &existing);
+    access::install_config(&cfg, &config, &status, up.tmp.path())?;
+    state::write_last_id(
+        &cfg,
+        state::latest_ready(&records).map(|record| record.id.as_str()),
     )?;
-
-    let mut dirs = elevated(&cfg, "install");
-    dirs.args([
-        "-d",
-        "-m",
-        "0700",
-        "-o",
-        cfg.agent_user.as_str(),
-        "-g",
-        cfg.agent_user.as_str(),
-    ])
-    .arg(cfg.agent_home.join(".ssh"))
-    .arg(&cfg.ssh_dir);
-    run_command(&cfg, &mut dirs)?;
-
-    let mut key = elevated(&cfg, "install");
-    key.args([
-        "-m",
-        "0600",
-        "-o",
-        cfg.agent_user.as_str(),
-        "-g",
-        cfg.agent_user.as_str(),
-    ])
-    .arg(&up.key)
-    .arg(cfg.ssh_dir.join("id_ed25519"));
-    run_command(&cfg, &mut key)?;
-
-    let mut hosts = elevated(&cfg, "install");
-    hosts
-        .args([
-            "-m",
-            "0644",
-            "-o",
-            cfg.agent_user.as_str(),
-            "-g",
-            cfg.agent_user.as_str(),
-        ])
-        .arg(&known_hosts)
-        .arg(cfg.ssh_dir.join("known_hosts"));
-    run_command(&cfg, &mut hosts)?;
-
-    let mut status = elevated(&cfg, "install");
-    status
-        .args([
-            "-m",
-            "0644",
-            "-o",
-            cfg.agent_user.as_str(),
-            "-g",
-            cfg.agent_user.as_str(),
-        ])
-        .arg(&staged_status)
-        .arg(cfg.ssh_dir.join("status"));
-    run_command(&cfg, &mut status)?;
-
-    let mut config_install = elevated(&cfg, "install");
-    config_install
-        .args([
-            "-m",
-            "0600",
-            "-o",
-            cfg.agent_user.as_str(),
-            "-g",
-            cfg.agent_user.as_str(),
-        ])
-        .arg(&staged_config)
-        .arg(&config_path);
-    run_command(&cfg, &mut config_install)
+    detail!("agent alias {} is ready", up.alias);
+    Ok(())
 }
 
 fn diagnose_boot(cfg: &Config, name: &str, run_dir: &Path) {
@@ -690,6 +664,7 @@ fn diagnose_boot(cfg: &Config, name: &str, run_dir: &Path) {
 
 const STAGES: &[Stage<Up>] = &[
     ("preflight", preflight),
+    ("reserve", reserve),
     ("host directories", host_directories),
     ("base image", base_image),
     ("ssh key", ssh_key),
@@ -702,6 +677,14 @@ const STAGES: &[Stage<Up>] = &[
 ];
 
 pub fn run(cfg: Config, args: UpArgs) -> Result<()> {
+    require_not_root(&cfg)?;
+    let dry_run = cfg.dry_run || args.dry_run;
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(state::StateLock::acquire(&cfg)?)
+    };
+
     let mut up = Up::new(cfg, args)?;
     up.banner();
     crate::ui::run_stages(&mut up, STAGES)?;

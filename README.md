@@ -97,7 +97,7 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
 | Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
-| VM driver | `/usr/bin/skybox-vm` | x86_64 only. Human-run libvirt lifecycle for the disposable test guest; `skybox vm up`/`down` dispatches to it before the sidecar is read. The agent cannot boot it (no `/dev/kvm`, no sudo). |
+| VM driver | `/usr/bin/skybox-vm` | x86_64 only. Human-run libvirt lifecycle for one or more disposable test guests; `skybox vm up`/`down`/`list` dispatches to it before the sidecar is read. The agent cannot boot it (no `/dev/kvm`, no sudo). |
 | Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
 | MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge. Contains no credential and no policy. |
 | Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. Disk-backed (a package directory under `/var/lib`, not tmpfs), `root:agent-workspace 0750`, flushed at every boot by a `tmpfiles.d` `D` entry — so it has the same reboot lifetime the tmpfs `RuntimeDirectory` had. `coding/worktrees/` is the agent-owned scratch space. |
@@ -338,14 +338,15 @@ a restart.
   Both are optional if you do not use capabilities.
 - For `skybox vm`: x86_64, `/dev/kvm`, and `libvirt`, `qemu-base`, `qemu-img`,
   `cloud-image-utils`, `passt` (optional dependencies of the package). The
-  guest lifecycle is a human step; the agent only connects over `ssh vm`.
+  guest lifecycle is a human step; the agent connects over `ssh vm-<id>` (or
+  `ssh vm` for the newest guest).
 
 ---
 
 ## Install
 
 ```sh
-sudo pacman -U opencode-skybox-1.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U opencode-skybox-1.6.0-1-x86_64.pkg.tar.zst
 sudo usermod -aG agent-workspace "$USER"   # then re-login (or: newgrp agent-workspace)
 skybox                                     # from any project directory
 ```
@@ -381,7 +382,7 @@ refreshes `sha256sums` in one step:
 
 ```sh
 mise run release                   # refresh the sums, pkgrel + 1
-mise run release --pkgver 1.5.0    # a real version change (resets pkgrel to 1)
+mise run release --pkgver 1.6.0    # a real version change (resets pkgrel to 1)
 ```
 
 Keeping the version in TOML also gives a future Nix flake a machine-readable
@@ -454,33 +455,38 @@ issue — see limitations.
 
 ---
 
-## Disposable test VM
+## Disposable test VMs
 
 For work that wants a machine of its own — Docker/podman, system packages, an
-opaque build script — the host can boot a disposable Debian guest:
+opaque build script — the host can boot one or more disposable Debian guests:
 
 ```nu
 sudo pacman -S --needed libvirt qemu-base qemu-img cloud-image-utils passt
 skybox vm up
+skybox vm up --id build2          # a second guest, on the next free port
+skybox vm list
 ```
 
-`skybox vm up` and `skybox vm down` dispatch to `/usr/bin/skybox-vm`, a separate
-Cargo binary the package installs on x86_64. Each prints `[n/N]` stage headers,
-so a slow or failed step is named. `skybox vm up` creates a per-run ed25519 key,
-bakes the public half into a cloud-init seed, and defines a libvirt domain
-(`qemu:///system`, KVM, 4G, ssh forwarded to `127.0.0.1:4097`) booting a pinned
-Debian 13 cloud image. QEMU runs as libvirt's own `libvirt-qemu` account, so
-there is no extra user to create and no `kvm` group change. It then installs the
-private half plus a `Host vm` block into the agent's `~/.ssh/config`. The agent
-then runs `ssh vm`, copies work in with
-`rsync -az -e ssh ./ vm:/srv/ws/`, and tests there. `skybox vm down` powers the
-guest off, undefines the domain, and removes the run dir and key.
+`skybox vm up`, `down` and `list` dispatch to `/usr/bin/skybox-vm`, a separate
+Cargo binary the package installs on x86_64. The lifecycle commands print
+`[n/N]` stage headers, so a slow or failed step is named. Each `up` creates a
+per-run ed25519 key, bakes the public half into a cloud-init seed, and defines a
+libvirt domain (`qemu:///system`, KVM, 4G, ssh forwarded to the first free
+loopback port from 4097) booting a pinned Debian 13 cloud image. QEMU runs as
+libvirt's own `libvirt-qemu` account, so there is no extra user to create and no
+`kvm` group change. It then installs that key plus a `Host vm-<id>` block into
+the agent's `~/.ssh/config`; `Host vm` is a convenience alias for the newest
+guest. The agent runs `ssh vm-<id>`, copies work in with
+`rsync -az -e ssh ./ vm-<id>:/srv/ws/`, and tests there. `skybox vm down <id>`
+powers that guest off, undefines the domain, and removes its run dir and key;
+`skybox vm down --all` stops every guest it can find. With exactly one run, plain
+`skybox vm down` still works.
 
-This does not change the skybox boundary: the guest has no host filesystem, no
-host credentials, and a per-run key that dies with it. It is a test box, not a
-network jail — guest egress is open for `apt`/Docker. The agent cannot boot it
-itself (its sandbox has no `/dev/kvm` and no sudo), so `skybox vm up`/`down` are
-human steps. The commands work even when the `opencode-agent` service is
+This does not change the skybox boundary: each guest has no host filesystem, no
+host credentials, and its own per-run key that dies with it. It is a test box,
+not a network jail — guest egress is open for `apt`/Docker. The agent cannot boot
+one itself (its sandbox has no `/dev/kvm` and no sudo), so `skybox vm up`/`down`
+are human steps. The commands work even when the `opencode-agent` service is
 stopped. Build layout and failure notes: `vm/README.md`.
 
 For development, `mise run vm:build` builds `vm/target/release/vm` and
@@ -588,9 +594,9 @@ service: `pacman -R` does not stop it. It exits at logout/reboot, and with no
 live export it can do nothing. Policy and rationale: D6.
 
 VM data is also kept: `/var/lib/opencode-vm` (base image, overlays, serial
-logs) and `~/.local/state/opencode-vm` (per-run keys and `last-id`). Run
-`skybox vm down` before removing the package, then clean up deliberately with
-`sudo rm -rf /var/lib/opencode-vm` and
+logs) and `~/.local/state/opencode-vm` (per-run keys, registry and lock). Run
+`skybox vm down --all` before removing the package, then clean up deliberately
+with `sudo rm -rf /var/lib/opencode-vm` and
 `rm -rf ~/.local/state/opencode-vm`.
 
 ---

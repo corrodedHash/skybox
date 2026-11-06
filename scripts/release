@@ -2,7 +2,7 @@
 # release — bump the product version and refresh the source checksums.
 #
 #   scripts/release                  pkgrel + 1
-#   scripts/release --pkgver 1.5.0   set the Cargo workspace version, reset pkgrel to 1
+#   scripts/release --pkgver 1.6.0   set the Cargo workspace version, reset pkgrel to 1
 #
 # The product version lives in the root Cargo.toml under
 # [workspace.package].version (D17). packaging/PKGBUILD derives its pkgver
