@@ -1,11 +1,14 @@
 #[macro_use]
 mod ui;
+mod access;
 mod cli;
 mod config;
 mod down;
 mod exec;
 mod libvirt;
+mod list;
 mod ssh;
+mod state;
 mod templates;
 mod up;
 mod values;
@@ -24,6 +27,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Up(args) => up::run(cfg, args),
         Command::Down(args) => down::run(cfg, args),
+        Command::List(args) => list::run(cfg, args),
     };
 
     match result {

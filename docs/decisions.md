@@ -717,3 +717,55 @@ versions would be the better split.
 `crates/skybox-cli/src/main.rs` (`--version`), and
 `crates/skybox-mcp/src/main.rs` (`serverInfo.version`). The Nix flake is not in
 the tree yet; the decision records the source it will read.
+
+---
+
+## D18 — Several VM runs are independent, with one lifecycle lock
+
+**Status:** accepted 2026-11-06, `pkgver 1.6.0` · **Superseded by:** none
+
+**Decision:** `skybox vm up` may boot more than one disposable guest. Each run
+gets its own registry entry (`$XDG_STATE_HOME/opencode-vm/vms/<id>.json`), key,
+`known_hosts`, `Host vm-<id>` ssh block, and ssh port (the first free port from
+`VM_SSH_PORT`, unless `--port` is explicit). `Host vm` remains a convenience
+alias for the newest ready run. `skybox vm list` reconciles the registry, run
+directories and libvirt domains; `skybox vm down <id>` stops one and
+`--all` stops every run. With exactly one run, plain `down` still works; with
+several it refuses and names the IDs. `up` and `down` take one blocking flock
+around registry, port, base-image and agent-config changes, so boots serialize
+even though the guests run concurrently.
+
+**Why:**
+
+- **The libvirt side was already multi-guest; the agent side was not.** A shared
+  key, one `Host vm` block and one `last-id` meant a second boot silently stole
+  the first guest's access, and stopping the newest could orphan an older one.
+  Per-run keys and aliases keep the original blast-radius property (one guest's
+  key cannot open another) while making every run addressable.
+- **A single fixed port made the second boot a manual coordination problem.**
+  Allocating and recording the port before `virsh start` removes the collision,
+  and recording it means `down <id>` does not have to guess.
+- **Losing an update is worse than booting one at a time.** Two `up`s rewriting
+  the agent's ssh config would drop one block; two port checks would both pass
+  before either guest listened. One lock around the shared state is smaller
+  than making every write idempotent in the face of a concurrent writer.
+- **A registry is an index, not a second authority.** The run directory,
+  `meta.env` and libvirt still describe the guest; `list` shows legacy runs
+  without registry entries, and `down` can still clean them.
+
+**Rejected:** a shared key or one `Host vm` repointed at the newest guest (the
+limitation this replaces); per-guest network namespaces or a bridge (passt's
+per-domain loopback forward already gives isolation without host network
+state); a scheduler/daemon for VM counts (a human-run CLI with a lock is enough
+for the current scale); deleting the files of a run whose libvirt state cannot
+be queried (D8's "do not delete a guest that may still run" rule still wins).
+
+**Would change if:** the number of concurrent guests grows enough that a
+human-run lock and manual `--all` become a bottleneck, the agent needs to boot
+guests itself (then a narrow helper, not `/dev/kvm`), or a shared
+folder/relay replaces per-guest ssh access.
+
+**Evidence:** `vm/src/state.rs` (records, lock, port allocator), `vm/src/access.rs`
+(per-run ssh blocks), `vm/src/list.rs`, `vm/src/up.rs` / `vm/src/down.rs`
+(`reserve`, `agent_access`, `--all`), `vm/README.md`, `README.md` "Disposable
+test VMs".

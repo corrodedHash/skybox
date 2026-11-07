@@ -31,10 +31,11 @@ One line each; the ID is where the reasoning is.
   sidecar), never `opencode-agent`'s passwd primary group. Mapping the wrong gid
   makes every create fail with `EOVERFLOW` while writes keep working. →
   `README.md` "How the export works"
-- The `vm/` guest is a disposable test box, **not** the skybox boundary: no host
+- Each `vm/` guest is a disposable test box, **not** the skybox boundary: no host
   mounts, no host credentials, one key per run, and `skybox vm up`/`down` stay
-  human-run (the sandbox has no `/dev/kvm`). `skybox-vm` is a separate crate.
-  → D8, D15
+  human-run (the sandbox has no `/dev/kvm`). Runs are independent — own key,
+  `known_hosts` and `Host vm-<id>` alias; `Host vm` is only the newest. → D8,
+  D15, D18
 - The libvirt domain keeps a `<video>` device. libvirt launches with
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11

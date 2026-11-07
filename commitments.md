@@ -72,6 +72,17 @@ Anything without a test or a date is a wish, and wishes start as a question in
       the entry to the agent's `opencode.json` (add `codemode: false` if
       wanted), and a running server reloads it.
 
+## `1.6.0` — multiple VM runs
+
+- [ ] Two `skybox vm up` calls with no `--port` get distinct ports and domains;
+      `ssh vm-<id>` works for both, and `ssh vm` follows the newest.
+- [ ] `skybox vm list` shows both; `skybox vm down <id>` removes only that
+      guest's key and block; `skybox vm down --all` removes both.
+- [ ] Stopping the newest run repoints `Host vm` at the remaining guest; with
+      one run left, plain `skybox vm down` still resolves it.
+- [ ] Two concurrent `up`s serialize on the state lock and neither loses the
+      other's registry entry or ssh block.
+
 ## Untested paths
 
 - [ ] **Mount propagation.** The unit runs in its own mount namespace; a
