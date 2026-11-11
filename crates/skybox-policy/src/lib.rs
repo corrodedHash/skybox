@@ -25,8 +25,8 @@ pub use branch::{
     branch_name_is_safe, choose_default_branch, validate_branch, validate_branch_with_ref_check,
 };
 pub use export::{
-    check_git_identity, find_export_mount, host_export_root, live_export_sources, normalize_path,
-    path_is_under, repos_under, resolve_export, source_for_mount,
+    check_git_identity, find_export_mount, host_export_root, live_export_sources, live_exports,
+    normalize_path, path_is_under, repos_under, resolve_export, source_for_mount, Export,
 };
 pub use git::{
     parse_config_pairs, reject_git_storage, reject_local_url_rewrites, unexpected_url_rewrites,

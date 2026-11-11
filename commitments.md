@@ -23,7 +23,7 @@ Anything without a test or a date is a wish, and wishes start as a question in
       agent's uid:gid; a file created there is stored as you); a second `skybox`
       prints "already mounted"; a second terminal joins the same server.
 - [ ] Basename collision: two projects named `rust` → the second lands at
-      `coding/rust-<sha256[:8]>`, and `skybox --unmount` in each directory removes
+      `coding/rust-<sha256[:8]>`, and `skybox unmount` in each directory removes
       the right mount (D5). A project named `worktrees` or `.bridges` is hashed
       for the same reason.
 - [ ] `pacman -U` over an old-layout install migrates `home` → `home/` before the
@@ -47,7 +47,7 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] Without a bridge (no `skybox --bridge` session), the shim still lists
       `open_pr` and answers "no skybox bridge" instead of failing the MCP
       server.
-- [ ] `skybox --unmount` removes the repository from the allowlist immediately;
+- [ ] `skybox unmount` removes the repository from the allowlist immediately;
       `open_pr` then refuses it even though the bridge keeps running.
 
 ## `1.3.0` — `skybox vm`
@@ -83,14 +83,25 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] Two concurrent `up`s serialize on the state lock and neither loses the
       other's registry entry or ssh block.
 
+## `1.7.0` — exports are listed and closed by name
+
+- [ ] `skybox list` shows a mounted project's coding-root name and host source;
+      an unmounted project is absent, and running it with no exports says so.
+- [ ] `skybox unmount <name>`, `skybox unmount <agent-side path>` and
+      `skybox unmount <host path>` all remove the same mount, including the
+      hashed target on a collision; `skybox unmount` in the project directory
+      still removes the cwd's export.
+- [ ] A bare `skybox --unmount` is rejected with the `skybox unmount [project]`
+      hint instead of doing anything.
+
 ## Untested paths
 
 - [ ] **Mount propagation.** The unit runs in its own mount namespace; a
       host-side `skybox` mount must appear in the server's. Confirm on a fresh
       install — if it does not, that is a design bug, not a mapping bug.
 - [ ] **`skybox` edge cases.** Leftover empty mountpoint dirs are reused rather
-      than treated as collisions; `--unmount` from inside a directory that was
-      mounted under a hashed target.
+      than treated as collisions; `skybox unmount` from inside a directory that
+      was mounted under a hashed target.
 
 ## Setup that is manual by design
 

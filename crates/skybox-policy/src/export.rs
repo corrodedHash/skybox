@@ -125,13 +125,16 @@ fn realpath(path: &Path) -> io::Result<PathBuf> {
 /// A bind mount keeps the source inode and device, but mountinfo records the
 /// *filesystem* source (`/dev/...`) and the path relative to that filesystem's
 /// root. Combine it with a host mount of the same device whose root is a
-/// prefix of the bind's root. The result is verified to be a directory owned
-/// by `uid`, which is what makes it "our" export.
-pub fn source_for_mount(
+/// prefix of the bind's root.
+///
+/// This is the display-side resolution: with `owner = None` it does not check
+/// who owns the source. [`source_for_mount`] passes the bridge user's uid,
+/// which is what makes an export "ours".
+fn source_candidate(
     mount: &Mount,
     mounts: &[Mount],
     projects_root: &Path,
-    uid: u32,
+    owner: Option<u32>,
 ) -> Option<PathBuf> {
     let projects_root = normalize_path(projects_root);
     let mut candidates: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
@@ -163,7 +166,7 @@ pub fn source_for_mount(
         let Ok(host_real) = fs::canonicalize(&host.mountpoint) else {
             continue;
         };
-        if !metadata.is_dir() || metadata.uid() != uid {
+        if !metadata.is_dir() || owner.is_some_and(|uid| metadata.uid() != uid) {
             continue;
         }
         if !path_is_under(&real, &host_real) {
@@ -182,6 +185,51 @@ pub fn source_for_mount(
         .into_iter()
         .next()
         .map(|(_root_len, _mountpoint, real)| real)
+}
+
+/// Rebuild the host path of a bind mount's source and require it to be a
+/// directory owned by `uid`, which is what makes it our export.
+pub fn source_for_mount(
+    mount: &Mount,
+    mounts: &[Mount],
+    projects_root: &Path,
+    uid: u32,
+) -> Option<PathBuf> {
+    source_candidate(mount, mounts, projects_root, Some(uid))
+}
+
+/// One live export under the coding root, as `skybox list` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Export {
+    /// The agent-side mountpoint (`coding/<name>`).
+    pub mountpoint: PathBuf,
+    /// The host directory it exports, when the mount table lets us rebuild it.
+    pub source: Option<PathBuf>,
+}
+
+/// Every live idmapped export under `projects_root`, sorted by mountpoint.
+///
+/// Entries whose source cannot be resolved are kept: they are still open, and
+/// the human needs to see (and be able to close) them. Ownership is not a
+/// filter here; that check belongs to [`live_export_sources`], which decides
+/// what a capability may write to.
+pub fn live_exports(mounts: &[Mount], projects_root: &Path) -> Vec<Export> {
+    let projects_root = normalize_path(projects_root);
+    let mut exports: Vec<Export> = mounts
+        .iter()
+        .filter(|mount| mount.idmapped())
+        .filter(|mount| normalize_path(&mount.mountpoint) != projects_root)
+        .filter(|mount| path_is_under(&mount.mountpoint, &projects_root))
+        .map(|mount| Export {
+            mountpoint: mount.mountpoint.clone(),
+            source: source_candidate(mount, mounts, &projects_root, None),
+        })
+        .collect();
+    exports.sort_by(|left, right| left.mountpoint.cmp(&right.mountpoint));
+    // Mount propagation can expose the same export with several mount IDs;
+    // one line per project is what the human asked for.
+    exports.dedup_by(|later, earlier| later.mountpoint == earlier.mountpoint);
+    exports
 }
 
 /// Host-side sources of every live idmapped export under `projects_root`.
@@ -471,6 +519,53 @@ mod tests {
         let sources = live_export_sources(&mounts, &coding, uid_of(&project));
         assert_eq!(sources, vec![fs::canonicalize(&project).unwrap()]);
         assert!(live_export_sources(&mounts, &coding, uid_of(&project) + 1).is_empty());
+    }
+
+    #[test]
+    fn live_exports_lists_targets_and_their_sources() {
+        let (_temp, coding, project, target, mounts) = fixture();
+        let exports = live_exports(&mounts, &coding);
+        assert_eq!(
+            exports,
+            vec![Export {
+                mountpoint: target,
+                source: Some(fs::canonicalize(&project).unwrap()),
+            }]
+        );
+    }
+
+    #[test]
+    fn live_exports_skips_the_root_and_plain_mounts() {
+        let (temp, coding, _project, target, mounts) = fixture();
+        let plain = coding.join("plain");
+        fs::create_dir(&plain).unwrap();
+        let mut mounts = mounts;
+        mounts.push(
+            parse_mountinfo(&format!(
+                "3 1 0:1 {plain} {plain} rw - btrfs /dev/x rw\n",
+                plain = plain.display(),
+            ))
+            .remove(0),
+        );
+        let exports = live_exports(&mounts, &coding);
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].mountpoint, target);
+        let _ = temp;
+    }
+
+    #[test]
+    fn live_exports_deduplicates_propagated_mounts() {
+        let (_temp, coding, _project, _target, mounts) = fixture();
+        let project = coding.join("project");
+        let mut mounts = mounts;
+        mounts.push(
+            parse_mountinfo(&format!(
+                "3 2 0:1 {project} {project} rw,idmapped - btrfs /dev/x rw\n",
+                project = project.display(),
+            ))
+            .remove(0),
+        );
+        assert_eq!(live_exports(&mounts, &coding).len(), 1);
     }
 
     #[test]

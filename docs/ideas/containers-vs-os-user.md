@@ -66,7 +66,7 @@ Not "a sandbox" in general — this specific machine, with its costs:
 | Containment | `User=opencode-agent` (`opencode-agent.service:7`) + idmapped bind mount | one `sudo` per project (`skybox:153-176`) |
 | Export semantics | `mount -o bind,nosuid,nodev,X-mount.idmap=…` (`skybox:166-175`) | idmap direction is subtle: gid must be the *effective* `Group=` (`skybox:155-167`) |
 | Export bookkeeping | `mounted_from`/`agent_target` device:inode compare, basename collision → `-<sha256[:8]>` (`skybox:57-84`) | ~30 lines |
-| Teardown | `--unmount` + `/proc/*/{cwd,root,fd}` busy-holder scan + lazy-umount stale-idmap warning (`skybox:86-148`) | ~60 lines, the most arcane in the tree |
+| Teardown | `skybox unmount` + `/proc/*/{cwd,root,fd}` busy-holder scan + lazy-umount stale-idmap warning (`skybox:86-148`) | ~60 lines, the most arcane in the tree |
 | Mount root | `/var/lib/opencode-agent/coding`, `0750`, tmpfiles `D` boot flush (`opencode-skybox.tmpfiles:14-19`) | whole D3 |
 | Shared surface | group `agent-workspace` (sidecar readability + traversal) (`.install:81-105`) | a group with two jobs |
 | Client/server handshake | `write-sidecar` → `/run/opencode-agent/server.json` (`write-sidecar:22-27`) | sidecar contract + rotation procedure |
@@ -83,7 +83,7 @@ container makes unnecessary.
    happens inside podman's user namespace.
 2. **The mount bookkeeping disappears.** Fixed `/workspace` inside the
    container: no basename collisions, no hashed targets, no inode/`st_dev`
-   comparison, no `mountpoint -q` reuse check, no `--unmount`. Deletion, not
+   comparison, no `mountpoint -q` reuse check, no `skybox unmount`. Deletion, not
    refactoring — `skybox` shrinks to container lifecycle + health check + exec.
 3. **The coding root disappears.** `coding/`, its `0750` mode, the tmpfiles `D`
    rule, and the whole "disk-backed vs tmpfs `/run`" argument retire with it:
