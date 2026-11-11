@@ -1,5 +1,5 @@
-//! `skybox` — export the cwd to the agent, unmount it, optionally start the
-//! capability bridge, attach the human TUI, and dispatch the explicit
+//! `skybox` — export the cwd to the agent, list and unmount exports, optionally
+//! start the capability bridge, attach the human TUI, and dispatch the explicit
 //! `opencode` and `vm` subcommands. OpenCode flags are never forwarded
 //! implicitly; `skybox opencode ...` runs the agent's CLI as `opencode-agent`.
 //!
@@ -47,7 +47,14 @@ fn run() -> Result<(), i32> {
     }
 
     // `vm` and `opencode` are subcommands, not arguments for the chat client.
-    // Dispatch before loading the sidecar so both work with the server stopped.
+    // `list` and `unmount` manage exports. Dispatch before loading the sidecar
+    // so `vm`/`opencode` work with the server stopped.
+    if is_list_command(&args) {
+        return list_command(&args[1..]);
+    }
+    if is_unmount_command(&args) {
+        return unmount_command(&args[1..]);
+    }
     if is_vm_command(&args) {
         return vm_command(&args[1..]);
     }
@@ -65,6 +72,10 @@ fn run() -> Result<(), i32> {
         return Ok(());
     }
     if let Some(extra) = args.first() {
+        if extra.to_str() == Some("--unmount") {
+            eprintln!("skybox: `--unmount` is now the `skybox unmount [project]` subcommand");
+            return Err(2);
+        }
         eprintln!(
             "skybox: unexpected argument `{}` — `skybox` takes only its own flags",
             extra.to_string_lossy()
@@ -72,7 +83,6 @@ fn run() -> Result<(), i32> {
         eprintln!("skybox: use `skybox opencode ...` to run the OpenCode CLI as {AGENT_USER}");
         return Err(2);
     }
-    let unmount = flags.unmount;
     let bridge = flags.bridge;
 
     let (sidecar, agent_gid) = load_sidecar()?;
@@ -90,10 +100,6 @@ fn run() -> Result<(), i32> {
 
     let mounts = SystemMounts;
     let choice = resolve_target(&sidecar.projects_root, &src, &mounts);
-
-    if unmount {
-        return unmount_target(&choice.target);
-    }
 
     if choice.mounted {
         println!("skybox: already mounted: {}", choice.target.display());
@@ -132,7 +138,6 @@ fn run() -> Result<(), i32> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Flags {
-    unmount: bool,
     bridge: bool,
     help: bool,
     version: bool,
@@ -145,7 +150,6 @@ fn parse_flags(args: &mut Vec<OsString>) -> Flags {
     let mut flags = Flags::default();
     while let Some(first) = args.first() {
         match first.to_str() {
-            Some("--unmount") => flags.unmount = true,
             Some("--bridge") => flags.bridge = true,
             Some("--help") | Some("-h") => flags.help = true,
             Some("--version") | Some("-V") => flags.version = true,
@@ -161,11 +165,15 @@ fn print_usage() {
         "skybox — export the current directory and chat with the agent\n\
          \n\
          Usage:\n\
-         \x20\x20skybox [--bridge]       mount the current directory and open the chat\n\
-         \x20\x20skybox --unmount        unmount the current directory's export\n\
-         \x20\x20skybox --version        print the package version\n\
-         \x20\x20skybox opencode <...>   run the agent's OpenCode CLI as {}\n\
-         \x20\x20skybox vm <...>         manage the disposable test VM\n\
+         \x20\x20skybox [--bridge]         mount the current directory and open the chat\n\
+         \x20\x20skybox list               list the open exports under the coding root\n\
+         \x20\x20skybox unmount [project]  close the current directory's export or a named one\n\
+         \x20\x20skybox --version          print the package version\n\
+         \x20\x20skybox opencode <...>     run the agent's OpenCode CLI as {}\n\
+         \x20\x20skybox vm <...>           manage the disposable test VM\n\
+         \n\
+         `project` is a name from `skybox list`, an agent-side path under the\n\
+         coding root, or the host path of the exported project.\n\
          \n\
          OpenCode flags are not forwarded implicitly; use `skybox opencode ...`.",
         AGENT_USER
@@ -260,6 +268,187 @@ fn opencode_invocation(home: &Path, args: &[OsString]) -> Command {
     }
     command.current_dir(home);
     command
+}
+
+// ---------------------------------------------------------------------------
+// The `list` and `unmount` subcommands
+// ---------------------------------------------------------------------------
+
+fn is_list_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("list")
+}
+
+fn is_unmount_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("unmount")
+}
+
+fn wants_help(arg: &OsStr) -> bool {
+    matches!(arg.to_str(), Some("--help") | Some("-h"))
+}
+
+fn list_command(args: &[OsString]) -> Result<(), i32> {
+    if let Some(first) = args.first() {
+        if wants_help(first) {
+            print_usage();
+            return Ok(());
+        }
+        eprintln!("skybox: `skybox list` takes no arguments");
+        return Err(2);
+    }
+
+    let (sidecar, _agent_gid) = load_sidecar()?;
+    let mounts = read_mounts()?;
+    let exports = skybox_policy::live_exports(&mounts, &sidecar.projects_root);
+
+    if exports.is_empty() {
+        println!(
+            "skybox: no open projects under {}",
+            sidecar.projects_root.display()
+        );
+        return Ok(());
+    }
+
+    let rows: Vec<(String, String)> = exports
+        .iter()
+        .map(|export| {
+            let name = export
+                .mountpoint
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| export.mountpoint.display().to_string());
+            let source = export
+                .source
+                .as_ref()
+                .map(|source| source.display().to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            (name, source)
+        })
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(7)
+        .max(7);
+
+    println!("{:<width$}  SOURCE", "PROJECT", width = width);
+    for (name, source) in rows {
+        println!("{:<width$}  {}", name, source, width = width);
+    }
+    println!("close one: skybox unmount <project>");
+    Ok(())
+}
+
+fn unmount_command(args: &[OsString]) -> Result<(), i32> {
+    if let Some(first) = args.first() {
+        if wants_help(first) {
+            print_usage();
+            return Ok(());
+        }
+    }
+    if args.len() > 1 {
+        eprintln!("skybox: `skybox unmount` takes at most one project");
+        return Err(2);
+    }
+
+    let (sidecar, _agent_gid) = load_sidecar()?;
+    let mounts = SystemMounts;
+    let target = match args.first() {
+        None => {
+            let src = match fs::canonicalize(".") {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("skybox: could not resolve the current directory: {error}");
+                    return Err(1);
+                }
+            };
+            match mountpoint_ancestor(&sidecar.projects_root, &src, &mounts) {
+                Some(target) => target,
+                None => {
+                    let choice = resolve_target(&sidecar.projects_root, &src, &mounts);
+                    if choice.mounted {
+                        choice.target
+                    } else {
+                        mounted_target_from(&sidecar.projects_root, &src, &mounts)
+                            .unwrap_or(choice.target)
+                    }
+                }
+            }
+        }
+        Some(project) => match resolve_unmount_target(&sidecar.projects_root, project, &mounts) {
+            Some(target) => target,
+            None => {
+                eprintln!(
+                    "skybox: no open project matches `{}` — `skybox list` shows the open ones",
+                    project.to_string_lossy()
+                );
+                return Err(1);
+            }
+        },
+    };
+    unmount_target(&target)
+}
+
+fn read_mounts() -> Result<Vec<skybox_policy::Mount>, i32> {
+    skybox_policy::read_mountinfo(Path::new(skybox_policy::mountinfo::DEFAULT_MOUNTINFO)).map_err(
+        |error| {
+            eprintln!("skybox: could not read the mount table: {error}");
+            1
+        },
+    )
+}
+
+/// Resolve a `skybox unmount` argument to a live target: a name from
+/// `skybox list`, a path under the coding root, or a host project path.
+fn resolve_unmount_target(
+    root: &Path,
+    project: &OsStr,
+    mounts: &impl MountProbe,
+) -> Option<PathBuf> {
+    let raw = Path::new(project);
+
+    // A bare name selects the entry `skybox list` prints.
+    if raw.components().count() == 1 && raw.file_name() == Some(project) {
+        let target = root.join(project);
+        if mounts.is_mountpoint(&target) {
+            return Some(target);
+        }
+    }
+
+    let real = fs::canonicalize(raw).ok()?;
+    if let Some(target) = mountpoint_ancestor(root, &real, mounts) {
+        return Some(target);
+    }
+
+    // A host path selects the same target `skybox` would mount.
+    let choice = resolve_target(root, &real, mounts);
+    if choice.mounted {
+        return Some(choice.target);
+    }
+
+    // The clean name may have been freed since a collision put this source at
+    // a hashed target; the mount table still knows where it lives.
+    mounted_target_from(root, &real, mounts)
+}
+
+/// Any live mountpoint under `root` whose source is `src`.
+fn mounted_target_from(root: &Path, src: &Path, mounts: &impl MountProbe) -> Option<PathBuf> {
+    mounts.mountpoints().into_iter().find(|target| {
+        target != root && target.starts_with(root) && mounts.mounted_from(target, src)
+    })
+}
+
+/// The deepest mountpoint under `root` that contains `path`.
+fn mountpoint_ancestor(root: &Path, path: &Path, mounts: &impl MountProbe) -> Option<PathBuf> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut current = path;
+    while current != root && current.starts_with(&root) {
+        if mounts.is_mountpoint(current) {
+            return Some(current.to_path_buf());
+        }
+        current = current.parent()?;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +609,7 @@ fn resolve_agent_home() -> Option<PathBuf> {
 trait MountProbe {
     fn is_mountpoint(&self, path: &Path) -> bool;
     fn mounted_from(&self, target: &Path, src: &Path) -> bool;
+    fn mountpoints(&self) -> Vec<PathBuf>;
 }
 
 struct SystemMounts;
@@ -440,6 +630,12 @@ impl MountProbe for SystemMounts {
             return false;
         };
         target.dev() == src.dev() && target.ino() == src.ino()
+    }
+
+    fn mountpoints(&self) -> Vec<PathBuf> {
+        fs::read_to_string("/proc/self/mountinfo")
+            .map(|data| mountinfo_paths(&data))
+            .unwrap_or_default()
     }
 }
 
@@ -1046,13 +1242,20 @@ mod tests {
         fn mounted_from(&self, target: &Path, src: &Path) -> bool {
             self.is_mountpoint(target) && self.sources.get(target) == Some(&src.to_path_buf())
         }
+
+        fn mountpoints(&self) -> Vec<PathBuf> {
+            if self.unreadable {
+                Vec::new()
+            } else {
+                self.mountpoints.clone()
+            }
+        }
     }
 
     #[test]
     fn flags_are_consumed_in_any_order_at_the_front() {
         let mut args = vec![
             OsString::from("--bridge"),
-            OsString::from("--unmount"),
             OsString::from("--help"),
             OsString::from("--model"),
             OsString::from("x"),
@@ -1060,7 +1263,6 @@ mod tests {
         assert_eq!(
             parse_flags(&mut args),
             Flags {
-                unmount: true,
                 bridge: true,
                 help: true,
                 version: false,
@@ -1165,6 +1367,96 @@ mod tests {
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>(),
             ["-u", "opencode-agent", "-H", "--", "opencode", "--help"]
+        );
+    }
+
+    #[test]
+    fn list_and_unmount_are_reserved_as_the_first_argument() {
+        assert!(is_list_command(&[OsString::from("list")]));
+        assert!(is_unmount_command(&[OsString::from("unmount")]));
+        assert!(is_unmount_command(&[
+            OsString::from("unmount"),
+            OsString::from("rust"),
+        ]));
+        assert!(!is_list_command(&[
+            OsString::from("--bridge"),
+            OsString::from("list"),
+        ]));
+        assert!(!is_unmount_command(&[OsString::from("unmounting")]));
+    }
+
+    #[test]
+    fn unmount_by_name_uses_the_live_coding_root_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("coding");
+        let target = root.join("rust");
+        fs::create_dir_all(&target).unwrap();
+        let mounts = FakeMounts {
+            mountpoints: vec![target.clone()],
+            ..FakeMounts::default()
+        };
+        assert_eq!(
+            resolve_unmount_target(&root, OsStr::new("rust"), &mounts),
+            Some(target)
+        );
+    }
+
+    #[test]
+    fn unmount_by_host_path_resolves_the_collision_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("coding");
+        let src = temp.path().join("home/rust");
+        fs::create_dir_all(&src).unwrap();
+        let src = fs::canonicalize(&src).unwrap();
+        let target = root.join("rust");
+        let hashed = root.join(format!("rust-{}", short_hash(&src)));
+        let mounts = FakeMounts {
+            mountpoints: vec![target.clone(), hashed.clone()],
+            sources: HashMap::from([
+                (target, PathBuf::from("/somewhere/else")),
+                (hashed.clone(), src.clone()),
+            ]),
+            unreadable: false,
+        };
+        assert_eq!(
+            resolve_unmount_target(&root, src.as_os_str(), &mounts),
+            Some(hashed)
+        );
+    }
+
+    #[test]
+    fn unmount_finds_a_hashed_target_after_the_clean_name_is_freed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("coding");
+        let src = temp.path().join("home/rust");
+        fs::create_dir_all(&src).unwrap();
+        let src = fs::canonicalize(&src).unwrap();
+        let hashed = root.join(format!("rust-{}", short_hash(&src)));
+        let mounts = FakeMounts {
+            mountpoints: vec![hashed.clone()],
+            sources: HashMap::from([(hashed.clone(), src.clone())]),
+            unreadable: false,
+        };
+        assert_eq!(
+            resolve_unmount_target(&root, src.as_os_str(), &mounts),
+            Some(hashed)
+        );
+    }
+
+    #[test]
+    fn unmount_by_agent_path_uses_the_containing_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("coding");
+        let target = root.join("rust");
+        let sub = target.join("src");
+        fs::create_dir_all(&sub).unwrap();
+        let mounts = FakeMounts {
+            mountpoints: vec![target.clone()],
+            ..FakeMounts::default()
+        };
+        assert_eq!(
+            resolve_unmount_target(&root, sub.as_os_str(), &mounts),
+            Some(target)
         );
     }
 

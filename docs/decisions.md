@@ -644,7 +644,8 @@ annotated.
 
 ## D16 — `skybox` keeps OpenCode's CLI behind an explicit `opencode` subcommand
 
-**Status:** accepted 2026-11-06, `pkgver 1.4.0` · **Superseded by:** none
+**Status:** accepted 2026-11-06, `pkgver 1.4.0` ·
+**Superseded by:** D19 (the flag list only; the `opencode` split stands)
 
 **Decision:** plain `skybox` accepts only its own flags (`--bridge`,
 `--unmount`, `--help`) and rejects anything else. It mounts the cwd,
@@ -769,3 +770,46 @@ folder/relay replaces per-guest ssh access.
 (per-run ssh blocks), `vm/src/list.rs`, `vm/src/up.rs` / `vm/src/down.rs`
 (`reserve`, `agent_access`, `--all`), `vm/README.md`, `README.md` "Disposable
 test VMs".
+
+---
+
+## D19 — Exports are listed and closed by subcommand, not a flag
+
+**Status:** accepted 2026-11-11, `pkgver 1.7.0` · **Superseded by:** none
+
+**Decision:** `skybox list` prints every live idmapped mount under the coding
+root, one project per line: the coding-root name (the agent-side path) and the
+host source when the mount table lets us rebuild it. `skybox unmount` closes the
+current directory's export; `skybox unmount <project>` closes one named by that
+list, by an agent-side path under `coding/`, or by the host project path.
+`--unmount` is gone. `--bridge`, `--help` and `--version` stay flags.
+
+**Why:**
+
+- **The mount table is already the registry.** D5/D12 make the set of live
+  idmapped mounts the authoritative list of exports; a list command can read
+  it without adding a state file that would go stale after an external umount
+  or a reboot. Rebuilding the source path is best-effort and only labels the
+  entry; the mountpoint is the handle.
+- **Closing a project required standing in it.** The flag derived the target
+  from the cwd, so a human with several exports had to remember each path; a
+  name from the same command that listed it is the shortest correct handle.
+  Paths remain accepted because that is how the mount was created.
+- **A subcommand composes.** `--unmount` could not take a project without
+  inventing argument parsing beside the other subcommands, and `skybox list`
+  had no flag-shaped home. Keeping the old flag as an alias would leave two
+  spellings for the same action.
+
+**Rejected:** a `.exports/` registry in the coding root (the agent can rename it,
+the same reason D13 rejects agent-writable state, and it duplicates the mount
+table); `skybox unmount --all` (a human has to name the export they mean; the
+caller can loop over `skybox list`); keeping `--unmount` as a deprecated alias
+(two spellings, and the flag cannot express a project without ambiguity).
+
+**Would change if:** exports stop being kernel mounts (D1 superseded), or an
+export grows another lifecycle state that the mount table cannot express.
+
+**Evidence:** `crates/skybox-cli/src/main.rs` (`list_command`,
+`unmount_command`, `resolve_unmount_target`), `crates/skybox-policy/src/export.rs`
+(`live_exports`), `README.md` "How `skybox` decides where to mount",
+`commitments.md` `1.7.0`.

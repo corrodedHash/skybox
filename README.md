@@ -96,7 +96,7 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see D2. |
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
-| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
+| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, lists and unmounts exports, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
 | VM driver | `/usr/bin/skybox-vm` | x86_64 only. Human-run libvirt lifecycle for one or more disposable test guests; `skybox vm up`/`down`/`list` dispatches to it before the sidecar is read. The agent cannot boot it (no `/dev/kvm`, no sudo). |
 | Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
 | MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge. Contains no credential and no policy. |
@@ -151,16 +151,21 @@ For `src = realpath($PWD)` and `target = $projects_root/$(basename $src)`:
 3. Otherwise mount at the clean `<basename>` (a leftover empty mountpoint from a
    previous unmount is reused, not treated as a collision).
 
-`skybox --unmount` reverses this for the current directory — including the
-hashed target on a collision. `skybox --bridge` also starts the capability
-bridge for this session; without it, no bridge process runs.
+`skybox unmount` reverses this for the current directory — including the
+hashed target on a collision — and `skybox unmount <project>` closes a named
+export. `skybox list` shows the open ones: the project name (the coding-root
+entry the agent sees) and the host directory it came from, when the mount table
+still lets us reconstruct it. `<project>` can be a name from `skybox list`, an
+agent-side path under the coding root, or the host path of the exported
+project. `skybox --bridge` also starts the capability bridge for this session;
+without it, no bridge process runs.
 
-Mounts live until **reboot or `--unmount`**, not until the client exits: other
-terminals share the same server and may still be using the mount.
+Mounts live until **reboot or `skybox unmount`**, not until the client exits:
+other terminals share the same server and may still be using the mount.
 
 A bind mount is pinned by any process with a cwd, root, or open file *inside* it
 — usually the `opencode` client, which `chdir()`s into the agent-side path.
-`skybox --unmount` names those processes (matching resolved
+`skybox unmount` names those processes (matching resolved
 `/proc/<pid>/{cwd,root,fd}` paths — **`fuser -m` cannot**, because a bind mount
 shares its source's `st_dev`, so `fuser` matches by device and lists the whole
 filesystem), then falls back to a lazy `umount -l`. A lazy unmount only
@@ -300,7 +305,7 @@ a restart.
   export) but watches the `skybox` client PID and exits when that client does.
   Each `skybox --bridge` session starts its own bridge, so a second terminal
   that also passes `--bridge` keeps its own capability. The bridge re-reads the
-  mount table on every call, so `--unmount` removes the repository from the
+  mount table on every call, so `skybox unmount` removes the repository from the
   allowlist immediately. For a 24/7 headless setup, run `skybox-bridge` under
   `systemd --user` with `--parent-pid 0` (and arrange `SSH_AUTH_SOCK`).
 - The socket lives at `coding/.bridges/<your-uid>/bridge-<pid>.sock`
@@ -573,7 +578,7 @@ sessions are signed out.
   (`ProtectSystem=strict`), i.e. its own mount namespace. Host mounts are
   expected to propagate in (the namespace is a slave of the host); confirm this
   on a fresh install.
-- **Mounts persist** until reboot or `skybox --unmount`. If pinned (see the
+- **Mounts persist** until reboot or `skybox unmount`. If pinned (see the
   export section) the unmount falls back to `umount -l`, which detaches the
   mount but does not release the processes still holding the old instance.
 

@@ -41,7 +41,8 @@ skybox-bridge (you)                         live-mount allowlist + recorded orig
 
 ```text
 skybox (you)
-  ├── sudo mount/umount          export / unmount the cwd
+  ├── sudo mount/umount          export / unmount the cwd or a named export
+  ├── /proc/self/mountinfo       list the live exports (`skybox list`)
   ├── HTTP 127.0.0.1:4096        health check only
   ├── exec opencode              chat client; injects --server + agent-side path
   ├── sudo -u opencode-agent     only with `skybox opencode` (agent-side CLI)
@@ -73,7 +74,7 @@ thin `socat`:
   agent uid (`SO_PEERCRED`), and exits when the client that started it does.
   Several sessions may coexist; the agent gets the union of their exports (a
   known limit, D12).
-- The bridge re-reads `/proc/self/mountinfo` on every call, so `--unmount`
+- The bridge re-reads `/proc/self/mountinfo` on every call, so `skybox unmount`
   removes a repository from the allowlist immediately, with no registration
   step. The remote is the snapshot `skybox` wrote to
   `.bridges/<uid>/origins/<mount-name>`, because `.git/config` is inside the
@@ -96,8 +97,8 @@ crates/
                     git-push / gh command lines
   skybox-mcp/       bin: agent-side MCP shim
   skybox-bridge/    bin: human-side policy server
-  skybox-cli/       bin `skybox`: export, unmount, start the bridge, dispatch
-                    `opencode` and `vm`
+  skybox-cli/       bin `skybox`: export, list and unmount exports, start the
+                    bridge, dispatch `opencode` and `vm`
 ```
 
 `vm/` is a separate Cargo project, not a workspace member: bin `skybox-vm`
@@ -116,8 +117,9 @@ types ──▶ proto ──▶ mcp
            ▲          ▲
            └─ bridge ─┘
 
-cli (bin `skybox`) is standalone: local host commands only, no egress crate,
-and no VM code linked in (it execs `skybox-vm`).
+cli (bin `skybox`) depends on the pure `policy` crate for mount-table parsing;
+it has no egress crate and no VM code linked in (it execs `skybox-vm`), and it
+only runs local host commands.
 ```
 
 The load-bearing edges:
