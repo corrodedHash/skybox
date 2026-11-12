@@ -62,9 +62,12 @@ server starts `skybox-mcp` as a stdio child when the *server* starts — which m
 be before any `skybox` session exists. That ordering is why the shim is not a
 thin `socat`:
 
-- `skybox-mcp` answers `initialize`, `ping`, `tools/list`, `resources/list` and
-  `prompts/list` itself, from the capability manifest. It always advertises
-  `open_pr`, whether or not a bridge is listening.
+- `skybox-mcp` answers `initialize`, `ping`, `tools/list`, `resources/list`,
+  `resources/read` and `prompts/list` itself. It always advertises `open_pr`,
+  whether or not a bridge is listening. `resources/list` advertises one
+  read-only resource, `skybox://exports`; `resources/read` builds its JSON from
+  the shim's own mount table (`live_exports`), so an agent can discover the live
+  exports without a bridge, a credential or a shell.
 - It forwards only `tools/call`, lazily, by enumerating
   `coding/.bridges/<uid>/*.sock` and trying each bridge. A bridge that does not
   own the requested export answers `{"data":{"skybox":"not-exported"}}`, which
@@ -95,7 +98,8 @@ crates/
                     remote rules; no process, no socket, no clock
   skybox-egress/    the only crate that names a remote destination or builds
                     git-push / gh command lines
-  skybox-mcp/       bin: agent-side MCP shim
+  skybox-mcp/       bin: agent-side MCP shim (`open_pr` plus read-only
+                    `skybox://exports`)
   skybox-bridge/    bin: human-side policy server
   skybox-cli/       bin `skybox`: export, list and unmount exports, start the
                     bridge, dispatch `opencode` and `vm`
@@ -111,11 +115,16 @@ run concurrently (D18).
 Dependency direction (an arrow means "may depend on"):
 
 ```text
-types ──▶ proto ──▶ mcp
-  │
-  └──▶ policy ──▶ egress
-           ▲          ▲
-           └─ bridge ─┘
+types ──▶ proto ──▶ mcp ──▶ policy
+  └────────────────────────▶ policy
+policy ──▶ egress
+bridge ──▶ policy, egress
+cli ──▶ policy
+```
+
+`skybox-mcp` may depend on the pure `skybox-policy` crate for the read-only
+`skybox://exports` view; it still does not link `skybox-egress` and has no write
+path besides forwarding `open_pr` to the bridge.
 
 cli (bin `skybox`) depends on the pure `policy` crate for mount-table parsing;
 it has no egress crate and no VM code linked in (it execs `skybox-vm`), and it

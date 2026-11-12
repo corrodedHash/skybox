@@ -24,6 +24,8 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use skybox_policy::mountinfo::DEFAULT_MOUNTINFO;
+use skybox_policy::{live_exports, read_mountinfo, DEFAULT_PROJECTS_ROOT};
 use skybox_proto::{
     error, parse_frame, read_frame, result, tool_failure, write_frame, DEFAULT_PROTOCOL,
     SUPPORTED_PROTOCOLS,
@@ -33,6 +35,8 @@ use skybox_types::{limits, CAPABILITIES};
 // The product version is inherited from the workspace Cargo.toml (D17).
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_BRIDGES: &str = "/var/lib/opencode-agent/coding/.bridges";
+const EXPORTS_URI: &str = "skybox://exports";
+const RESOURCE_MIME: &str = "application/json";
 const SOCKET_SUFFIX: &[u8] = b".sock";
 const MAX_RESPONSE: usize = 1_048_576;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -78,6 +82,64 @@ enum RpcFailure {
     Unavailable(String),
     /// The bridge answered, but not with a usable result.
     Tool(String),
+}
+
+/// Read-only view of the live exports under the coding root.
+///
+/// The shim reads the same kernel mount table as `skybox list`; it never asks a
+/// bridge and never writes anything. `main` uses the system paths and tests
+/// point it at fixtures.
+pub struct ExportSource {
+    projects_root: PathBuf,
+    mountinfo: PathBuf,
+}
+
+impl ExportSource {
+    pub fn system() -> Self {
+        Self {
+            projects_root: PathBuf::from(DEFAULT_PROJECTS_ROOT),
+            mountinfo: PathBuf::from(DEFAULT_MOUNTINFO),
+        }
+    }
+
+    #[cfg(test)]
+    fn new(projects_root: impl Into<PathBuf>, mountinfo: impl Into<PathBuf>) -> Self {
+        Self {
+            projects_root: projects_root.into(),
+            mountinfo: mountinfo.into(),
+        }
+    }
+
+    fn payload(&self) -> Result<Value, String> {
+        let mounts = read_mountinfo(&self.mountinfo)
+            .map_err(|err| format!("could not read the mount table: {err}"))?;
+        let exports: Vec<Value> = live_exports(&mounts, &self.projects_root)
+            .iter()
+            .map(|export| {
+                let name = export
+                    .mountpoint
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| export.mountpoint.display().to_string());
+                json!({
+                    "name": name,
+                    "path": export.mountpoint.display().to_string(),
+                    "source": export.source.as_ref().map(|source| source.display().to_string()),
+                })
+            })
+            .collect();
+        Ok(json!({"exports": exports}))
+    }
+}
+
+fn exports_resource() -> Value {
+    json!({
+        "uri": EXPORTS_URI,
+        "name": "exports",
+        "title": "Live skybox exports",
+        "description": "Read-only list of the live skybox exports: project name, agent-side path, and host source when it can be resolved. Worktrees under coding/worktrees/ are not exports.",
+        "mimeType": RESOURCE_MIME,
+    })
 }
 
 /// Bridges are discovered under `.bridges/<uid>/*.sock`, lazily, on every call.
@@ -225,9 +287,20 @@ impl BridgeClient for SocketBridgeClient {
         if !unavailable.is_empty() && not_exported.is_empty() {
             Err(ToolError::new(NO_RUNNING_BRIDGE))
         } else {
-            Err(ToolError::new(NOT_EXPORTED))
+            Err(ToolError::new(not_exported_message(&not_exported)))
         }
     }
+}
+
+/// Keep the generic guidance for an ordinary refusal, but surface a bridge's
+/// worktree hint: it names the exported checkout the caller must pass instead.
+fn not_exported_message(messages: &[String]) -> String {
+    messages
+        .iter()
+        .filter(|message| message.contains("git worktree"))
+        .max_by_key(|message| message.len())
+        .cloned()
+        .unwrap_or_else(|| NOT_EXPORTED.to_owned())
 }
 
 fn bridge_sockets(root: &Path) -> Vec<PathBuf> {
@@ -346,6 +419,14 @@ fn content_text(tool_result: &Value) -> String {
 
 /// Answer one JSON-RPC message. `None` means "notification: no response".
 pub fn handle_request(request: &Value, client: &dyn BridgeClient) -> Option<Value> {
+    handle_request_with(request, client, &ExportSource::system())
+}
+
+fn handle_request_with(
+    request: &Value,
+    client: &dyn BridgeClient,
+    exports: &ExportSource,
+) -> Option<Value> {
     let Value::Object(request) = request else {
         return Some(error(None, -32600, "invalid request", None));
     };
@@ -366,7 +447,10 @@ pub fn handle_request(request: &Value, client: &dyn BridgeClient) -> Option<Valu
                 Some(id),
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
+                    "capabilities": {
+                        "tools": {"listChanged": false},
+                        "resources": {"listChanged": false},
+                    },
                     "serverInfo": {"name": "skybox", "version": SERVER_VERSION},
                     "instructions": skybox_types::OPEN_PR.instructions,
                 }),
@@ -399,7 +483,32 @@ pub fn handle_request(request: &Value, client: &dyn BridgeClient) -> Option<Valu
                 Err(err) => Some(tool_failure(Some(id), err.message())),
             }
         }
-        Some("resources/list") => Some(result(Some(id), json!({"resources": []}))),
+        Some("resources/list") => {
+            Some(result(Some(id), json!({"resources": [exports_resource()]})))
+        }
+        Some("resources/read") => {
+            let uri = request
+                .get("params")
+                .and_then(Value::as_object)
+                .and_then(|params| params.get("uri"))
+                .and_then(Value::as_str);
+            if uri != Some(EXPORTS_URI) {
+                return Some(error(Some(id), -32602, "unknown resource", None));
+            }
+            match exports.payload() {
+                Ok(payload) => Some(result(
+                    Some(id),
+                    json!({
+                        "contents": [{
+                            "uri": EXPORTS_URI,
+                            "mimeType": RESOURCE_MIME,
+                            "text": payload.to_string(),
+                        }]
+                    }),
+                )),
+                Err(message) => Some(error(Some(id), -32603, &message, None)),
+            }
+        }
         Some("prompts/list") => Some(result(Some(id), json!({"prompts": []}))),
         Some("notifications/initialized") => None,
         _ => {
@@ -420,11 +529,19 @@ pub fn handle_request(request: &Value, client: &dyn BridgeClient) -> Option<Valu
 
 /// Answer one parsed line: a single request or a JSON-RPC batch.
 pub fn handle_message(message: Value, client: &dyn BridgeClient) -> Option<Value> {
+    handle_message_with(message, client, &ExportSource::system())
+}
+
+fn handle_message_with(
+    message: Value,
+    client: &dyn BridgeClient,
+    exports: &ExportSource,
+) -> Option<Value> {
     match message {
         Value::Array(items) => {
             let responses: Vec<Value> = items
                 .iter()
-                .filter_map(|item| handle_request(item, client))
+                .filter_map(|item| handle_request_with(item, client, exports))
                 .collect();
             if responses.is_empty() {
                 None
@@ -432,7 +549,7 @@ pub fn handle_message(message: Value, client: &dyn BridgeClient) -> Option<Value
                 Some(Value::Array(responses))
             }
         }
-        single => handle_request(&single, client),
+        single => handle_request_with(&single, client, exports),
     }
 }
 
@@ -586,7 +703,10 @@ mod tests {
         assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(
             response["result"]["capabilities"],
-            json!({"tools": {"listChanged": false}})
+            json!({
+                "tools": {"listChanged": false},
+                "resources": {"listChanged": false},
+            })
         );
         assert_eq!(
             response["result"]["serverInfo"],
@@ -679,8 +799,16 @@ mod tests {
                 &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
                 &client
             )
-            .unwrap()["result"],
-            json!({"resources": []})
+            .unwrap()["result"]["resources"][0]["uri"],
+            EXPORTS_URI
+        );
+        assert_eq!(
+            handle_request(
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
+                &client
+            )
+            .unwrap()["result"]["resources"][0]["mimeType"],
+            RESOURCE_MIME
         );
         assert_eq!(
             handle_request(
@@ -690,6 +818,109 @@ mod tests {
             .unwrap()["result"],
             json!({"prompts": []})
         );
+    }
+
+    fn export_fixture() -> (tempfile::TempDir, ExportSource, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let home = base.join("home");
+        let coding = base.join("coding");
+        let project = home.join("project");
+        let target = coding.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let mountinfo = base.join("mountinfo");
+        fs::write(
+            &mountinfo,
+            format!(
+                "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
+                 2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
+                home = home.display(),
+                project = project.display(),
+                target = target.display(),
+            ),
+        )
+        .unwrap();
+        (temp, ExportSource::new(&coding, &mountinfo), target)
+    }
+
+    #[test]
+    fn exports_resource_lists_live_exports() {
+        let (_temp, source, target) = export_fixture();
+        let client = FakeClient::err("resources/read must not call the bridge");
+        let response = handle_request_with(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "resources/read",
+                "params": {"uri": EXPORTS_URI},
+            }),
+            &client,
+            &source,
+        )
+        .unwrap();
+
+        assert!(response.get("error").is_none());
+        assert_eq!(response["result"]["contents"][0]["uri"], EXPORTS_URI);
+        assert_eq!(response["result"]["contents"][0]["mimeType"], RESOURCE_MIME);
+        let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["exports"][0]["name"], "project");
+        assert_eq!(payload["exports"][0]["path"], target.display().to_string());
+        assert!(payload["exports"][0]["source"]
+            .as_str()
+            .unwrap()
+            .ends_with("project"));
+        assert!(client.seen().is_none());
+    }
+
+    #[test]
+    fn exports_resource_is_empty_without_live_exports() {
+        let temp = tempfile::tempdir().unwrap();
+        let mountinfo = temp.path().join("mountinfo");
+        fs::write(&mountinfo, "").unwrap();
+        let source = ExportSource::new(temp.path().join("coding"), &mountinfo);
+        let response = handle_request_with(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "resources/read",
+                "params": {"uri": EXPORTS_URI},
+            }),
+            &FakeClient::err("unused"),
+            &source,
+        )
+        .unwrap();
+        let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap()["exports"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn reading_an_unknown_resource_is_invalid_params() {
+        let response = handle_request_with(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": {"uri": "skybox://other"},
+            }),
+            &FakeClient::err("unused"),
+            &ExportSource::system(),
+        )
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["error"]["message"], "unknown resource");
+
+        let response = handle_request_with(
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "resources/read"}),
+            &FakeClient::err("unused"),
+            &ExportSource::system(),
+        )
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32602);
     }
 
     #[test]
@@ -1018,6 +1249,33 @@ mod tests {
         server.join().unwrap();
 
         assert_eq!(err.message(), NOT_EXPORTED);
+    }
+
+    #[test]
+    fn a_worktree_hint_from_a_bridge_reaches_the_caller() {
+        let root = tempfile::tempdir().unwrap();
+        let hint = "not a live skybox export: /var/lib/opencode-agent/coding/worktrees/wt \
+                    — this is a git worktree, not an export; pass the exported main checkout \
+                    /var/lib/opencode-agent/coding/skybox as `repo` and the worktree's branch \
+                    name as `branch`";
+        let server = start_bridge(root.path(), "bridge-1.sock", move |request| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "error": {
+                    "code": -32000,
+                    "message": hint,
+                    "data": {"skybox": "not-exported"},
+                },
+            })
+        });
+
+        let err = SocketBridgeClient::new(root.path())
+            .call(&json!({"repo": "/var/lib/opencode-agent/coding/worktrees/wt"}))
+            .unwrap_err();
+        server.join().unwrap();
+
+        assert_eq!(err.message(), hint);
     }
 
     #[test]

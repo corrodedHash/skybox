@@ -813,3 +813,48 @@ export grows another lifecycle state that the mount table cannot express.
 `unmount_command`, `resolve_unmount_target`), `crates/skybox-policy/src/export.rs`
 (`live_exports`), `README.md` "How `skybox` decides where to mount",
 `commitments.md` `1.7.0`.
+
+---
+
+## D20 — Worktree guidance is in the tool text, and live exports are a read-only MCP resource
+
+**Status:** accepted 2026-11-12, `pkgver 1.8.0` · **Superseded by:** none
+
+**Decision:** `open_pr`'s description and its `repo`/`branch` parameter text say
+that `repo` is the agent-side path of a live export, not the remote repository,
+and that a worktree under `coding/worktrees/<name>` is not an export: pass the
+exported main checkout as `repo` and the worktree's branch as `branch`. A
+refusal for a path under `coding/worktrees/` appends that hint, naming the
+exported checkout when the worktree's `.git` file resolves through the mount
+table; the shim surfaces the hint instead of replacing it with its generic
+not-exported message. The shim also serves one read-only MCP resource,
+`skybox://exports`, listing the live exports (name, agent-side path, host
+source when resolvable) from its own mount table.
+
+**Why:**
+
+- **The convention and the documentation disagreed.** The repository asks agents
+  to develop in `coding/worktrees/<name>` (D13), but `repo` was described as
+  "usually the current workspace". An agent following the convention therefore
+  had to inspect the bridge or run `git show-ref`/`git remote -v` to learn the
+  mapping.
+- **The mount table is already the export registry.** D19 makes it the source
+  for `skybox list`; the shim can read the same table in its own namespace, so
+  discovery needs no state file, no bridge and no new authority.
+- **A resource keeps D12 intact.** Discovery is read-only and contains no
+  credential. It is not a tool and adds no verb: the only write path stays
+  `open_pr` through the human-owned bridge.
+
+**Rejected:** a second tool for listing exports (it would enlarge the tool
+surface for a read that MCP resources already express); teaching the shim to
+read `skybox list` by running the CLI (a `Command` in agent-side code, D14);
+adding an agent-writable export registry (D13 rejects state the agent can
+replace, and it would go stale against the mount table).
+
+**Would change if:** the exports stop being kernel mounts (D1 superseded), the
+agent's mount namespace stops showing them, OpenCode drops MCP resources, or a
+read resource would need data the agent must not see.
+
+**Evidence:** `crates/skybox-types/src/lib.rs` (manifest text),
+`crates/skybox-policy/src/export.rs` (`worktree_hint`), `crates/skybox-mcp/src/main.rs`
+(`ExportSource`, `resources/read`), their tests, and `README.md` "Capabilities".

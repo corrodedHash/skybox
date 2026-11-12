@@ -253,6 +253,79 @@ pub fn live_export_sources(mounts: &[Mount], projects_root: &Path, uid: u32) -> 
     sources
 }
 
+/// The exported checkout that owns a worktree under `coding/worktrees/`, if the
+/// worktree's `.git` file points into a live export.
+fn worktree_main_checkout(repo: &Path, projects_root: &Path, mounts: &[Mount]) -> Option<PathBuf> {
+    let worktrees = normalize_path(&projects_root.join("worktrees"));
+    let repo = normalize_path(repo);
+    if repo == worktrees || !path_is_under(&repo, &worktrees) {
+        return None;
+    }
+
+    let mut current = repo.as_path();
+    while path_is_under(current, &worktrees) && normalize_path(current) != worktrees {
+        if let Ok(contents) = fs::read_to_string(current.join(".git")) {
+            if let Some(gitdir) = worktree_gitdir(&contents, current) {
+                return mounts
+                    .iter()
+                    .filter(|mount| {
+                        mount.idmapped()
+                            && normalize_path(&mount.mountpoint) != normalize_path(projects_root)
+                            && path_is_under(&mount.mountpoint, projects_root)
+                            && path_is_under(&gitdir, &mount.mountpoint)
+                    })
+                    .max_by_key(|mount| mount.mountpoint.to_string_lossy().chars().count())
+                    .map(|mount| mount.mountpoint.clone());
+            }
+        }
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    None
+}
+
+/// Parse a linked worktree's `.git` file (`gitdir: <path>`). The path may be
+/// relative to the worktree.
+fn worktree_gitdir(contents: &str, worktree: &Path) -> Option<PathBuf> {
+    let value = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?
+        .trim();
+    if value.is_empty() {
+        return None;
+    }
+    let path = Path::new(value);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        worktree.join(path)
+    };
+    Some(normalize_path(&path))
+}
+
+/// An actionable suffix for a path under `coding/worktrees/`, which is the
+/// agent's scratch space, never an export (D13).
+fn worktree_hint(repo: &Path, projects_root: &Path, mounts: &[Mount]) -> Option<String> {
+    let worktrees = normalize_path(&projects_root.join("worktrees"));
+    let repo = normalize_path(repo);
+    if repo == worktrees || !path_is_under(&repo, &worktrees) {
+        return None;
+    }
+    let main = worktree_main_checkout(&repo, projects_root, mounts);
+    Some(match main {
+        Some(main) => format!(
+            "this is a git worktree, not an export; pass the exported main checkout {} \
+             as `repo` and the worktree's branch name as `branch`",
+            main.display()
+        ),
+        None => "this is a git worktree, not an export; pass the exported main checkout \
+                 as `repo` and the worktree's branch name as `branch`"
+            .to_owned(),
+    })
+}
+
 /// The deepest live idmapped mount that contains `repo`.
 pub fn find_export_mount<'a>(
     repo: &Path,
@@ -261,8 +334,14 @@ pub fn find_export_mount<'a>(
 ) -> Result<&'a Mount, Refusal> {
     let repo = normalize_path(repo);
     let projects_root = normalize_path(projects_root);
-    let not_exported =
-        || Refusal::not_exported(format!("not a live skybox export: {}", repo.display()));
+    let not_exported = || {
+        let mut message = format!("not a live skybox export: {}", repo.display());
+        if let Some(hint) = worktree_hint(&repo, &projects_root, mounts) {
+            message.push_str(" — ");
+            message.push_str(&hint);
+        }
+        Refusal::not_exported(message)
+    };
     if !repos_under(&repo, &projects_root) {
         return Err(not_exported());
     }
@@ -454,6 +533,58 @@ mod tests {
             resolve_export(&coding.join("other"), &coding, &mounts, uid_of(&coding)).unwrap_err();
         assert_eq!(refusal.kind, crate::RefusalKind::NotExported);
         assert!(refusal.message.starts_with("not a live skybox export:"));
+        assert!(!refusal.message.contains("git worktree"));
+    }
+
+    #[test]
+    fn a_worktree_refusal_names_the_exported_main_checkout() {
+        let (_temp, coding, _project, target, mounts) = fixture();
+        let worktree = coding.join("worktrees/feature");
+        fs::create_dir_all(worktree.join("sub")).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}/.git/worktrees/feature\n", target.display()),
+        )
+        .unwrap();
+
+        let refusal = resolve_export(&worktree, &coding, &mounts, uid_of(&coding)).unwrap_err();
+        assert_eq!(refusal.kind, crate::RefusalKind::NotExported);
+        assert!(refusal.message.contains("git worktree, not an export"));
+        assert!(refusal.message.contains(&target.display().to_string()));
+        assert!(refusal.message.contains("worktree's branch name"));
+    }
+
+    #[test]
+    fn a_worktree_subdirectory_gets_the_same_hint() {
+        let (_temp, coding, _project, target, mounts) = fixture();
+        let worktree = coding.join("worktrees/feature");
+        fs::create_dir_all(worktree.join("src/deep")).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}/.git/worktrees/feature\n", target.display()),
+        )
+        .unwrap();
+
+        let refusal = resolve_export(
+            &worktree.join("src/deep"),
+            &coding,
+            &mounts,
+            uid_of(&coding),
+        )
+        .unwrap_err();
+        assert!(refusal.message.contains("git worktree, not an export"));
+        assert!(refusal.message.contains(&target.display().to_string()));
+    }
+
+    #[test]
+    fn a_worktree_without_a_readable_git_file_still_gets_the_generic_hint() {
+        let (_temp, coding, _project, _target, mounts) = fixture();
+        let worktree = coding.join("worktrees/lost");
+        fs::create_dir_all(&worktree).unwrap();
+
+        let refusal = resolve_export(&worktree, &coding, &mounts, uid_of(&coding)).unwrap_err();
+        assert!(refusal.message.contains("git worktree, not an export"));
+        assert!(refusal.message.contains("exported main checkout"));
     }
 
     #[test]
