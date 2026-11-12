@@ -79,20 +79,30 @@ pub static OPEN_PR: &Capability = &Capability {
     name: "open_pr",
     description: concat!(
         "Push a local branch from an exported repository and open a GitHub pull ",
-        "request. `repo` is the agent-side path (the current workspace or a ",
-        "subdirectory of it), not the host path. The bridge pushes with the ",
-        "human's SSH credentials and creates the PR with their `gh` login. ",
-        "The branch must start with feat/, fix/, docs/, chore/, refactor/, ",
-        "test/, perf/, build/, ci/ or style/; it must not be the default branch; ",
-        "and it must not already exist on the remote at a different commit. ",
-        "Returns the pull-request URL."
+        "request. `repo` is the absolute agent-side path of a live skybox export ",
+        "(the exported checkout, not the remote repository); a subdirectory of ",
+        "the export is accepted. Worktrees under `coding/worktrees/` are not ",
+        "exports: if you developed in a worktree, pass the exported main ",
+        "checkout as `repo` and the worktree's branch name as `branch`; the ",
+        "branch is visible through the shared git directory. Preconditions: the ",
+        "export is live (run `skybox` in the project); the branch exists as a ",
+        "local ref in the exported checkout (it does not need to be checked out ",
+        "there); `origin` is the remote recorded when the export was created; ",
+        "the branch starts with feat/, fix/, docs/, chore/, refactor/, test/, ",
+        "perf/, build/, ci/ or style/; it is not the default branch; and it does ",
+        "not already exist on the remote at a different commit. The bridge ",
+        "pushes with the human's SSH credentials and creates the pull request ",
+        "with their `gh` login. Returns the pull-request URL."
     ),
     instructions: concat!(
         "The skybox capability bridge can push a branch from an exported repository ",
         "and open a pull request using the human's own credentials. It is a narrow ",
         "bridge, not a general GitHub client: only `open_pr` is available, only ",
-        "repository paths under a live skybox export are accepted, and the branch ",
-        "must use an allowed prefix and not already exist at a different commit."
+        "paths under a live skybox export are accepted, and the branch must use an ",
+        "allowed prefix, differ from the default branch, and not already exist at ",
+        "a different commit. `repo` is the exported checkout, not the remote ",
+        "repository. A worktree under `coding/worktrees/` is not an export: pass ",
+        "the exported main checkout and the worktree's branch."
     ),
     egress: &[Egress::GitPushSsh, Egress::GithubApi],
     outbound: &[Field::Branch, Field::Title, Field::Body],
@@ -115,12 +125,12 @@ fn open_pr_schema() -> Value {
         "properties": {
             "repo": {
                 "type": "string",
-                "description": "Absolute agent-side path of the exported repository, usually the current workspace.",
+                "description": "Absolute agent-side path of the live export (the exported checkout, not the remote repository). A subdirectory of the export is accepted. Worktrees under coding/worktrees/ are not exports; pass the exported main checkout as `repo` and the worktree's branch name as `branch`.",
                 "maxLength": limits::MAX_REPO,
             },
             "branch": {
                 "type": "string",
-                "description": "Local branch to push (not the default branch).",
+                "description": "Local branch to push. It must exist as a local ref in the exported checkout (a branch checked out only in a worktree is fine), use an allowed prefix, and not be the default branch.",
                 "maxLength": limits::MAX_BRANCH,
             },
             "title": {
@@ -174,5 +184,26 @@ mod tests {
         let tool = OPEN_PR.tool_json();
         assert_eq!(tool["name"], "open_pr");
         assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+
+    #[test]
+    fn open_pr_description_explains_exports_and_worktrees() {
+        let description = OPEN_PR.description;
+        assert!(description.contains("live skybox export"));
+        assert!(description.contains("not the remote repository"));
+        assert!(description.contains("coding/worktrees/"));
+        assert!(description.contains("exported main checkout"));
+        assert!(description.contains("does not need to be checked out"));
+        assert!(description.contains("feat/"));
+        assert!(description.contains("recorded when the export was created"));
+    }
+
+    #[test]
+    fn the_repo_parameter_is_an_export_path() {
+        let repo = &(OPEN_PR.schema)()["properties"]["repo"]["description"];
+        let repo = repo.as_str().unwrap();
+        assert!(repo.contains("live export"));
+        assert!(repo.contains("not the remote repository"));
+        assert!(repo.contains("coding/worktrees/"));
     }
 }

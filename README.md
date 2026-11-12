@@ -99,7 +99,7 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, lists and unmounts exports, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
 | VM driver | `/usr/bin/skybox-vm` | x86_64 only. Human-run libvirt lifecycle for one or more disposable test guests; `skybox vm up`/`down`/`list` dispatches to it before the sidecar is read. The agent cannot boot it (no `/dev/kvm`, no sudo). |
 | Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
-| MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge. Contains no credential and no policy. |
+| MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge, and serves the read-only `skybox://exports` resource from the mount table. Contains no credential and no policy. |
 | Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. Disk-backed (a package directory under `/var/lib`, not tmpfs), `root:agent-workspace 0750`, flushed at every boot by a `tmpfiles.d` `D` entry — so it has the same reboot lifetime the tmpfs `RuntimeDirectory` had. `coding/worktrees/` is the agent-owned scratch space. |
 
 The shared group `agent-workspace` has three jobs: letting **you** read the
@@ -228,8 +228,14 @@ Two rules keep the boundary intact:
 
 ### What it accepts
 
-`repo` is the **agent-side** path of the export (normally the workspace), not
-your host path. The bridge:
+`repo` is the **agent-side** path of a live export — the exported checkout, not
+your host path and not the GitHub/Git remote. A subdirectory of the export is
+accepted. A worktree under `coding/worktrees/` is not an export: if you
+developed in one, pass the exported main checkout as `repo` and the worktree's
+branch name as `branch`; the branch is visible through the shared git directory,
+and it does not need to be checked out in the export.
+
+The bridge:
 
 1. resolves it to the source of a live, idmapped bind mount under `coding/`,
    and requires that source to be owned by you;
@@ -240,7 +246,8 @@ your host path. The bridge:
 3. accepts only GitHub **SSH** remotes (an alias such as `github:owner/repo`
    is fine; HTTPS is not, because a repository-controlled credential helper
    would be another way to execute code as you);
-4. requires `branch` to exist locally, start with one of `feat/`, `fix/`,
+4. requires `branch` to exist as a local ref in the exported checkout (a branch
+   checked out only in a worktree is fine), start with one of `feat/`, `fix/`,
    `docs/`, `chore/`, `refactor/`, `test/`, `perf/`, `build/`, `ci/`,
    `style/`, and differ from the default branch;
 5. refuses a branch that already exists on the remote at a different commit
@@ -252,6 +259,12 @@ your host path. The bridge:
 `open_pr` returns `{"url": "https://github.com/…/pull/N"}`. If an open PR
 already exists for the branch, it returns that URL instead of creating a
 duplicate.
+
+The shim also serves one read-only MCP resource, `skybox://exports`. Its JSON
+lists the same live exports as `skybox list`: project name, agent-side path, and
+host source when the mount table lets us rebuild it. Worktrees under
+`coding/worktrees/` are not listed. The resource reads the mount table directly,
+asks no bridge, handles no credential, and adds no write verb (D20).
 
 ### Enable it
 
