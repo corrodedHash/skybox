@@ -16,6 +16,7 @@ use std::error::Error;
 pub mod branch;
 pub mod export;
 pub mod git;
+pub mod issue;
 pub mod mountinfo;
 pub mod plan;
 pub mod remote;
@@ -32,12 +33,21 @@ pub use git::{
     parse_config_pairs, reject_git_storage, reject_local_url_rewrites, unexpected_url_rewrites,
     MAX_GIT_ENTRIES,
 };
+pub use issue::{
+    parse_issue_limit, parse_issue_number, parse_issue_state, CreateIssuePlan, GetIssuePlan,
+    IssueListPlan, IssueState,
+};
 pub use mountinfo::{parse_mountinfo, read_mountinfo, Mount};
 pub use plan::OpenPrPlan;
 pub use remote::{parse_github_remote, GithubSshRemote};
-pub use text::{check_text, check_title, find_pull_request_url, is_pull_request_url, text_value};
+pub use text::{
+    check_text, check_title, find_issue_url, find_pull_request_url, is_issue_url,
+    is_pull_request_url, text_value,
+};
 
-pub use skybox_types::limits::{MAX_BODY, MAX_BRANCH, MAX_REPO, MAX_TITLE, MAX_URL};
+pub use skybox_types::limits::{
+    DEFAULT_ISSUE_LIMIT, MAX_BODY, MAX_BRANCH, MAX_ISSUE_LIMIT, MAX_REPO, MAX_TITLE, MAX_URL,
+};
 
 /// The coding root shared with the sandbox (D13).
 pub const DEFAULT_PROJECTS_ROOT: &str = "/var/lib/opencode-agent/coding";

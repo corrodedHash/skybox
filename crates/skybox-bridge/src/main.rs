@@ -16,11 +16,11 @@
 //!   `.git/config` is writable by the agent and therefore cannot pin the
 //!   remote by itself.
 //!
-//! The only verb is `open_pr(repo, branch, title, body)`. Do not add
-//! `gh_api(args)` or `git(args)`: the agent already has arbitrary execution
-//! *inside* the sandbox, and this process must not lend it arbitrary execution
-//! *outside* it. Every string received here is untrusted: pass it as argv,
-//! never through a shell, and cap its length.
+//! The verb set is `open_pr`, `list_issues`, `get_issue` and `create_issue`.
+//! Do not add `gh_api(args)` or `git(args)`: the agent already has arbitrary
+//! execution *inside* the sandbox, and this process must not lend it arbitrary
+//! execution *outside* it. Every string received here is untrusted: pass it as
+//! argv, never through a shell, and cap its length.
 //!
 //! The wire protocol is newline-delimited JSON-RPC 2.0 over the socket; the
 //! agent-side shim answers MCP `initialize`/`tools/list` itself and forwards
@@ -50,13 +50,15 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{mkdirat, openat, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{geteuid, Gid};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use skybox_egress::{EgressError, Output, GIT_TIMEOUT};
 use skybox_policy::{
-    check_git_identity, check_title, choose_default_branch, find_export_mount, is_pull_request_url,
-    normalize_path, parse_config_pairs, parse_github_remote, read_mountinfo,
+    check_git_identity, check_title, choose_default_branch, find_export_mount, find_issue_url,
+    is_pull_request_url, normalize_path, parse_config_pairs, parse_github_remote,
+    parse_issue_limit, parse_issue_number, parse_issue_state, read_mountinfo,
     reject_local_url_rewrites, resolve_export, text_value, validate_branch_with_ref_check,
-    OpenPrPlan, Refusal, MAX_BODY, MAX_BRANCH, MAX_REPO, MAX_TITLE, MAX_URL,
+    CreateIssuePlan, GetIssuePlan, IssueListPlan, Mount, OpenPrPlan, Refusal, MAX_BODY, MAX_BRANCH,
+    MAX_REPO, MAX_TITLE, MAX_URL,
 };
 use skybox_proto::{
     error, parse_frame, read_frame, result, tool_failure, tool_success, write_frame,
@@ -600,12 +602,12 @@ fn decode_frame(frame: Option<&[u8]>) -> Result<Value, Value> {
 
 /// A refused capability call, or a bug in the bridge. The distinction matters
 /// only for the audit record and the message shown to the agent.
-enum OpenPrError {
+enum CapabilityError {
     Refused(Refusal),
     Internal { kind: &'static str, detail: String },
 }
 
-impl OpenPrError {
+impl CapabilityError {
     fn internal(kind: &'static str, detail: impl Into<String>) -> Self {
         Self::Internal {
             kind,
@@ -614,7 +616,7 @@ impl OpenPrError {
     }
 }
 
-impl From<Refusal> for OpenPrError {
+impl From<Refusal> for CapabilityError {
     fn from(refusal: Refusal) -> Self {
         Self::Refused(refusal)
     }
@@ -627,16 +629,23 @@ fn handle_request(
     log: &mut dyn Write,
     request: &Value,
 ) -> Option<Value> {
-    let mut open_pr = |arguments: &Value| match std::panic::catch_unwind(AssertUnwindSafe(|| {
-        open_pr(context, arguments)
-    })) {
-        Ok(result) => result,
-        Err(payload) => Err(OpenPrError::internal(
-            "panic",
-            panic_message(payload.as_ref()),
-        )),
+    let mut call = |name: &str, arguments: &Value| {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| match name {
+            "open_pr" => open_pr(context, arguments),
+            "list_issues" => list_issues(context, arguments),
+            "get_issue" => get_issue(context, arguments),
+            "create_issue" => create_issue(context, arguments),
+            _ => Err(Refusal::refused("capability is not implemented").into()),
+        }));
+        match result {
+            Ok(result) => result,
+            Err(payload) => Err(CapabilityError::internal(
+                "panic",
+                panic_message(payload.as_ref()),
+            )),
+        }
     };
-    handle_request_with(request, audit, log, &mut open_pr)
+    handle_request_with(request, audit, log, &mut call)
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -654,7 +663,7 @@ fn handle_request_with(
     request: &Value,
     audit: &mut Audit,
     log: &mut dyn Write,
-    open_pr: &mut dyn FnMut(&Value) -> Result<Value, OpenPrError>,
+    call: &mut dyn FnMut(&str, &Value) -> Result<Value, CapabilityError>,
 ) -> Option<Value> {
     let Some(request) = request.as_object() else {
         return Some(error(None, -32600, "invalid request", None));
@@ -682,36 +691,23 @@ fn handle_request_with(
     let Some(params) = request.get("params").and_then(Value::as_object) else {
         return Some(error(id, -32602, "params must be an object", None));
     };
-    if params.get("name").and_then(Value::as_str) != Some("open_pr") {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Some(error(id, -32602, "unknown tool", None));
+    };
+    if skybox_types::find(name).is_none() {
         return Some(error(id, -32602, "unknown tool", None));
     }
     let Some(arguments) = params.get("arguments").filter(|value| value.is_object()) else {
         return Some(error(id, -32602, "arguments must be an object", None));
     };
 
-    match open_pr(arguments) {
+    match call(name, arguments) {
         Ok(payload) => {
-            audit.write(json!({
-                "ok": true,
-                "repo": audit_field(arguments.get("repo"), MAX_REPO),
-                "branch": audit_field(arguments.get("branch"), MAX_BRANCH),
-                "url": audit_field(payload.get("url"), MAX_URL),
-            }));
+            audit.write(audit_success(name, arguments, &payload));
             Some(tool_success(id, &payload))
         }
-        Err(OpenPrError::Refused(refusal)) => {
-            let kind = if refusal.is_not_exported() {
-                "not-exported"
-            } else {
-                "error"
-            };
-            audit.write(json!({
-                "ok": false,
-                "kind": kind,
-                "error": truncate_chars(&refusal.message, 500),
-                "repo": audit_field(arguments.get("repo"), MAX_REPO),
-                "branch": audit_field(arguments.get("branch"), MAX_BRANCH),
-            }));
+        Err(CapabilityError::Refused(refusal)) => {
+            audit.write(audit_refusal(name, arguments, &refusal));
             if refusal.is_not_exported() {
                 // The shim understands this marker and tries the next bridge:
                 // another session may own the requested repository.
@@ -725,12 +721,8 @@ fn handle_request_with(
                 Some(tool_failure(id, &refusal.message))
             }
         }
-        Err(OpenPrError::Internal { kind, detail }) => {
-            audit.write(json!({
-                "ok": false,
-                "kind": "internal",
-                "error": kind,
-            }));
+        Err(CapabilityError::Internal { kind, detail }) => {
+            audit.write(audit_internal(name, kind));
             let _ = writeln!(log, "unexpected error:\n{detail}");
             Some(tool_failure(
                 id,
@@ -738,6 +730,66 @@ fn handle_request_with(
             ))
         }
     }
+}
+
+/// Audit fields copied (bounded) from the request. The body is deliberately
+/// absent: it can be large, and the title identifies the call.
+const AUDIT_ARGUMENTS: &[(&str, usize)] = &[
+    ("repo", MAX_REPO),
+    ("branch", MAX_BRANCH),
+    ("title", MAX_TITLE),
+    ("state", 16),
+];
+
+fn audit_record(ok: bool, tool: &str, arguments: &Value) -> Map<String, Value> {
+    let mut record = Map::new();
+    record.insert("ok".to_owned(), json!(ok));
+    record.insert("tool".to_owned(), json!(tool));
+    for (key, limit) in AUDIT_ARGUMENTS {
+        if let Some(value) = arguments.get(*key) {
+            record.insert((*key).to_owned(), json!(audit_field(Some(value), *limit)));
+        }
+    }
+    for key in ["limit", "number"] {
+        if let Some(value) = arguments.get(key) {
+            match value.as_u64() {
+                Some(number) => {
+                    record.insert(key.to_owned(), json!(number));
+                }
+                None => {
+                    record.insert(key.to_owned(), json!(audit_field(Some(value), 32)));
+                }
+            }
+        }
+    }
+    record
+}
+
+fn audit_success(tool: &str, arguments: &Value, payload: &Value) -> Value {
+    let mut record = audit_record(true, tool, arguments);
+    if let Some(url) = payload.get("url") {
+        record.insert("url".to_owned(), json!(audit_field(Some(url), MAX_URL)));
+    }
+    Value::Object(record)
+}
+
+fn audit_refusal(tool: &str, arguments: &Value, refusal: &Refusal) -> Value {
+    let kind = if refusal.is_not_exported() {
+        "not-exported"
+    } else {
+        "error"
+    };
+    let mut record = audit_record(false, tool, arguments);
+    record.insert("kind".to_owned(), json!(kind));
+    record.insert(
+        "error".to_owned(),
+        json!(truncate_chars(&refusal.message, 500)),
+    );
+    Value::Object(record)
+}
+
+fn audit_internal(tool: &str, kind: &'static str) -> Value {
+    json!({"ok": false, "tool": tool, "kind": "internal", "error": kind})
 }
 
 /// Python's `repr` of the `method` field, as used in `method not found: ...`.
@@ -771,27 +823,77 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 // ---------------------------------------------------------------------------
 // `open_pr`
 
-fn open_pr(context: &Context, arguments: &Value) -> Result<Value, OpenPrError> {
-    let Some(arguments) = arguments.as_object() else {
-        return Err(Refusal::refused("arguments must be an object").into());
-    };
-
-    let known = ["repo", "branch", "title", "body"];
+fn reject_unknown(arguments: &Map<String, Value>, known: &[&str]) -> Result<(), Refusal> {
     let unknown: BTreeSet<&str> = arguments
         .keys()
         .map(String::as_str)
         .filter(|key| !known.contains(key))
         .collect();
-    if !unknown.is_empty() {
-        let names: Vec<&str> = unknown.into_iter().collect();
-        return Err(Refusal::refused(format!("unknown argument(s): {}", names.join(", "))).into());
+    if unknown.is_empty() {
+        return Ok(());
     }
+    let names: Vec<&str> = unknown.into_iter().collect();
+    Err(Refusal::refused(format!(
+        "unknown argument(s): {}",
+        names.join(", ")
+    )))
+}
 
+fn repo_argument(arguments: &Map<String, Value>) -> Result<String, Refusal> {
     let repo = text_value(
         arguments.get("repo").unwrap_or(&Value::Null),
         "repo",
         MAX_REPO,
     )?;
+    if !repo.starts_with('/') {
+        return Err(Refusal::refused("repo must be an absolute agent-side path"));
+    }
+    Ok(repo)
+}
+
+/// The host paths behind an export and the remote `skybox` recorded for it.
+struct ResolvedExport {
+    source_root: PathBuf,
+    source: PathBuf,
+    recorded: String,
+    mounts: Vec<Mount>,
+}
+
+/// Resolve the agent-side path through the live mount table and read the
+/// recorded origin. The recorded value, not `.git/config`, is the remote every
+/// capability uses.
+fn resolve_recorded(context: &Context, repo: &str) -> Result<ResolvedExport, CapabilityError> {
+    let mounts = read_mountinfo(&context.mountinfo)
+        .map_err(|err| CapabilityError::internal("OSError", err.to_string()))?;
+    let repo_path = Path::new(repo);
+    let (source_root, source) = resolve_export(
+        repo_path,
+        &context.projects_root,
+        &mounts,
+        context.source_uid,
+    )?;
+    let mount = find_export_mount(repo_path, &context.projects_root, &mounts)?;
+    let key = mount
+        .mountpoint
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    let recorded = read_recorded_origin(&context.origins_fd, key, &source_root)?;
+    Ok(ResolvedExport {
+        source_root,
+        source,
+        recorded,
+        mounts,
+    })
+}
+
+fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityError> {
+    let Some(arguments) = arguments.as_object() else {
+        return Err(Refusal::refused("arguments must be an object").into());
+    };
+    reject_unknown(arguments, &["repo", "branch", "title", "body"])?;
+
+    let repo = repo_argument(arguments)?;
     let branch = text_value(
         arguments.get("branch").unwrap_or(&Value::Null),
         "branch",
@@ -808,26 +910,12 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, OpenPrError> {
         MAX_BODY,
     )?;
     check_title(&title)?;
-    if !repo.starts_with('/') {
-        return Err(Refusal::refused("repo must be an absolute agent-side path").into());
-    }
 
-    let mounts = read_mountinfo(&context.mountinfo)
-        .map_err(|err| OpenPrError::internal("OSError", err.to_string()))?;
-    let repo_path = Path::new(&repo);
-    let (source_root, source) = resolve_export(
-        repo_path,
-        &context.projects_root,
-        &mounts,
-        context.source_uid,
-    )?;
-    let mount = find_export_mount(repo_path, &context.projects_root, &mounts)?;
-    let key = mount
-        .mountpoint
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    let recorded = read_recorded_origin(&context.origins_fd, key, &source_root)?;
+    let resolved = resolve_recorded(context, &repo)?;
+    let source_root = resolved.source_root;
+    let source = resolved.source;
+    let recorded = resolved.recorded;
+    let mounts = resolved.mounts;
 
     let top_raw = git_out(&source, &["rev-parse", "--show-toplevel"])?;
     let top_path = Path::new(&top_raw);
@@ -904,7 +992,7 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, OpenPrError> {
         }
         Err(EgressError::GhMissing) => {
             return Err(Refusal::refused(
-                "gh is not installed; install github-cli to open pull requests",
+                "gh is not installed; install github-cli to use GitHub capabilities",
             )
             .into());
         }
@@ -933,7 +1021,7 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, OpenPrError> {
     };
 
     let listing = skybox_egress::ls_remote(&plan)
-        .map_err(|err| OpenPrError::Refused(Refusal::refused(err.to_string())))?;
+        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
     if !listing.success() {
         return Err(
             Refusal::refused(format!("could not read the remote: {}", listing.detail())).into(),
@@ -954,7 +1042,7 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, OpenPrError> {
         }
     } else {
         let pushed = skybox_egress::push(&plan)
-            .map_err(|err| OpenPrError::Refused(Refusal::refused(err.to_string())))?;
+            .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
         if !pushed.success() {
             return Err(Refusal::refused(format!("git push failed: {}", pushed.detail())).into());
         }
@@ -977,7 +1065,7 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, OpenPrError> {
     }
 
     let created = skybox_egress::pr_create(&plan)
-        .map_err(|err| OpenPrError::Refused(Refusal::refused(err.to_string())))?;
+        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
     if !created.success() {
         return Err(Refusal::refused(format!("gh pr create failed: {}", created.detail())).into());
     }
@@ -989,6 +1077,104 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, OpenPrError> {
     match url {
         Some(url) => Ok(json!({"url": url})),
         None => Err(Refusal::refused("gh pr create did not print a pull-request URL").into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue reads and creation
+
+fn list_issues(context: &Context, arguments: &Value) -> Result<Value, CapabilityError> {
+    let Some(arguments) = arguments.as_object() else {
+        return Err(Refusal::refused("arguments must be an object").into());
+    };
+    reject_unknown(arguments, &["repo", "state", "limit"])?;
+
+    let repo = repo_argument(arguments)?;
+    let state = parse_issue_state(arguments.get("state"))?;
+    let limit = parse_issue_limit(arguments.get("limit"))?;
+
+    let resolved = resolve_recorded(context, &repo)?;
+    let remote = parse_github_remote(&resolved.recorded)?;
+    let plan = IssueListPlan {
+        remote,
+        state,
+        limit,
+    };
+    let output =
+        skybox_egress::issue_list(&plan).map_err(|err| Refusal::refused(err.to_string()))?;
+    if !output.success() {
+        return Err(Refusal::refused(format!("gh issue list failed: {}", output.detail())).into());
+    }
+    let issues: Value = serde_json::from_str(&output.stdout)
+        .map_err(|_| Refusal::refused("gh issue list did not return JSON"))?;
+    if !issues.is_array() {
+        return Err(Refusal::refused("gh issue list did not return a JSON array").into());
+    }
+    Ok(json!({"issues": issues}))
+}
+
+fn get_issue(context: &Context, arguments: &Value) -> Result<Value, CapabilityError> {
+    let Some(arguments) = arguments.as_object() else {
+        return Err(Refusal::refused("arguments must be an object").into());
+    };
+    reject_unknown(arguments, &["repo", "number"])?;
+
+    let repo = repo_argument(arguments)?;
+    let number = parse_issue_number(arguments.get("number").unwrap_or(&Value::Null))?;
+
+    let resolved = resolve_recorded(context, &repo)?;
+    let remote = parse_github_remote(&resolved.recorded)?;
+    let plan = GetIssuePlan { remote, number };
+    let output =
+        skybox_egress::issue_view(&plan).map_err(|err| Refusal::refused(err.to_string()))?;
+    if !output.success() {
+        return Err(Refusal::refused(format!("gh issue view failed: {}", output.detail())).into());
+    }
+    let issue: Value = serde_json::from_str(&output.stdout)
+        .map_err(|_| Refusal::refused("gh issue view did not return JSON"))?;
+    if !issue.is_object() {
+        return Err(Refusal::refused("gh issue view did not return a JSON object").into());
+    }
+    Ok(json!({"issue": issue}))
+}
+
+fn create_issue(context: &Context, arguments: &Value) -> Result<Value, CapabilityError> {
+    let Some(arguments) = arguments.as_object() else {
+        return Err(Refusal::refused("arguments must be an object").into());
+    };
+    reject_unknown(arguments, &["repo", "title", "body"])?;
+
+    let repo = repo_argument(arguments)?;
+    let title = text_value(
+        arguments.get("title").unwrap_or(&Value::Null),
+        "title",
+        MAX_TITLE,
+    )?;
+    check_title(&title)?;
+    let body = text_value(
+        arguments.get("body").unwrap_or(&Value::Null),
+        "body",
+        MAX_BODY,
+    )?;
+
+    let resolved = resolve_recorded(context, &repo)?;
+    let remote = parse_github_remote(&resolved.recorded)?;
+    let plan = CreateIssuePlan {
+        remote,
+        title,
+        body,
+    };
+    let output =
+        skybox_egress::issue_create(&plan).map_err(|err| Refusal::refused(err.to_string()))?;
+    if !output.success() {
+        return Err(
+            Refusal::refused(format!("gh issue create failed: {}", output.detail())).into(),
+        );
+    }
+    let combined = format!("{}\n{}", output.stdout, output.stderr);
+    match find_issue_url(&combined) {
+        Some(url) => Ok(json!({"url": url})),
+        None => Err(Refusal::refused("gh issue create did not print an issue URL").into()),
     }
 }
 
@@ -1420,11 +1606,31 @@ mod tests {
     fn call(
         request: &Value,
         audit: &mut Audit,
-        open_pr: &mut dyn FnMut(&Value) -> Result<Value, OpenPrError>,
+        open_pr: &mut dyn FnMut(&Value) -> Result<Value, CapabilityError>,
+    ) -> (Option<Value>, String) {
+        let mut dispatch = |_name: &str, arguments: &Value| open_pr(arguments);
+        let mut log = Vec::new();
+        let response = handle_request_with(request, audit, &mut log, &mut dispatch);
+        (response, String::from_utf8_lossy(&log).into_owned())
+    }
+
+    fn call_named(
+        request: &Value,
+        audit: &mut Audit,
+        dispatch: &mut dyn FnMut(&str, &Value) -> Result<Value, CapabilityError>,
     ) -> (Option<Value>, String) {
         let mut log = Vec::new();
-        let response = handle_request_with(request, audit, &mut log, open_pr);
+        let response = handle_request_with(request, audit, &mut log, dispatch);
         (response, String::from_utf8_lossy(&log).into_owned())
+    }
+
+    fn tool_call(name: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
     }
 
     fn tools_call(arguments: Value) -> Value {
@@ -1481,7 +1687,7 @@ mod tests {
     #[test]
     fn unknown_methods_and_tools_are_protocol_errors() {
         let mut fixture = AuditFixture::new();
-        let mut open = |_arguments: &Value| -> Result<Value, OpenPrError> {
+        let mut open = |_arguments: &Value| -> Result<Value, CapabilityError> {
             Err(Refusal::refused("unused").into())
         };
 
@@ -1515,7 +1721,7 @@ mod tests {
     #[test]
     fn params_and_arguments_must_be_objects() {
         let mut fixture = AuditFixture::new();
-        let mut open = |_arguments: &Value| -> Result<Value, OpenPrError> {
+        let mut open = |_arguments: &Value| -> Result<Value, CapabilityError> {
             Err(Refusal::refused("unused").into())
         };
 
@@ -1548,7 +1754,7 @@ mod tests {
     #[test]
     fn a_not_exported_refusal_routes_to_the_next_bridge() {
         let mut fixture = AuditFixture::new();
-        let mut open = |_arguments: &Value| -> Result<Value, OpenPrError> {
+        let mut open = |_arguments: &Value| -> Result<Value, CapabilityError> {
             Err(Refusal::not_exported("not a live skybox export: /x").into())
         };
         let (response, _) = call(
@@ -1580,7 +1786,7 @@ mod tests {
     #[test]
     fn any_other_refusal_is_a_tool_failure_result() {
         let mut fixture = AuditFixture::new();
-        let mut open = |_arguments: &Value| -> Result<Value, OpenPrError> {
+        let mut open = |_arguments: &Value| -> Result<Value, CapabilityError> {
             Err(Refusal::refused("branch is too long").into())
         };
         let (response, _) = call(
@@ -1628,10 +1834,34 @@ mod tests {
     }
 
     #[test]
+    fn tools_call_passes_the_manifest_name_to_dispatch() {
+        for name in ["open_pr", "list_issues", "get_issue", "create_issue"] {
+            let mut fixture = AuditFixture::new();
+            let mut seen = String::new();
+            let mut dispatch = |tool: &str, _arguments: &Value| {
+                seen = tool.to_owned();
+                Ok(json!({"ok": true}))
+            };
+            let (response, _) = call_named(
+                &tool_call(name, json!({"repo": "/repo"})),
+                &mut fixture.audit,
+                &mut dispatch,
+            );
+            drop(dispatch);
+            assert_eq!(response.unwrap()["result"]["isError"], false);
+            assert_eq!(seen, name);
+
+            let audit = fixture.lines();
+            assert_eq!(audit[0]["tool"], name);
+            assert_eq!(audit[0]["repo"], "/repo");
+        }
+    }
+
+    #[test]
     fn an_internal_error_is_generic_and_logged() {
         let mut fixture = AuditFixture::new();
-        let mut open = |_arguments: &Value| -> Result<Value, OpenPrError> {
-            Err(OpenPrError::internal(
+        let mut open = |_arguments: &Value| -> Result<Value, CapabilityError> {
+            Err(CapabilityError::internal(
                 "TestError",
                 "traceback: something broke",
             ))
@@ -1660,7 +1890,7 @@ mod tests {
     fn audit_error_messages_are_bounded_to_500_characters() {
         let mut fixture = AuditFixture::new();
         let message = "x".repeat(600);
-        let mut open = |_arguments: &Value| -> Result<Value, OpenPrError> {
+        let mut open = |_arguments: &Value| -> Result<Value, CapabilityError> {
             Err(Refusal::refused(message.clone()).into())
         };
         let (response, _) = call(&tools_call(json!({})), &mut fixture.audit, &mut open);
@@ -1753,6 +1983,9 @@ gh)
         *"auth status"*) exit 0 ;;
         *"pr list"*) printf '[]\n' ;;
         *"pr create"*) printf '%s\n' "$FAKE_BRIDGE_URL" ;;
+        *"issue list"*) printf '%s\n' "${FAKE_BRIDGE_ISSUES:-[]}" ;;
+        *"issue view"*) printf '%s\n' "$FAKE_BRIDGE_ISSUE" ;;
+        *"issue create"*) printf '%s\n' "$FAKE_BRIDGE_ISSUE_URL" ;;
         *) exit 1 ;;
     esac
     ;;
@@ -1914,5 +2147,142 @@ esac
             target.to_string_lossy().into_owned(),
             "the audit keeps the agent-side path"
         );
+    }
+
+    #[test]
+    fn issue_verbs_run_the_whole_flow_against_fake_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let bin = base.join("bin");
+        write_fake_tools(&bin);
+
+        let home = base.join("home");
+        let project = home.join("project");
+        let coding = base.join("coding");
+        let target = coding.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let source = fs::canonicalize(&project).unwrap();
+
+        let mountinfo = base.join("mountinfo");
+        fs::write(
+            &mountinfo,
+            format!(
+                "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
+                 2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
+                home = home.display(),
+                project = project.display(),
+                target = target.display(),
+            ),
+        )
+        .unwrap();
+
+        let origins_path = base.join("origins");
+        fs::create_dir(&origins_path).unwrap();
+        let origins_fd = open_dir(&origins_path);
+        write_record(
+            &origins_path.join("project"),
+            &json!({"source": source, "remote": FAKE_REMOTE}),
+        );
+
+        let list_payload = concat!(
+            r#"[{"number":7,"title":"An issue","state":"OPEN","#,
+            r#""url":"https://github.com/owner/repo/issues/7","#,
+            r#""author":{"login":"someone"},"labels":[],"#,
+            r#""createdAt":"2026-01-01T00:00:00Z"}]"#
+        );
+        let issue_payload = concat!(
+            r#"{"number":7,"title":"An issue","#,
+            r#""url":"https://github.com/owner/repo/issues/7","#,
+            r#""body":"The body","comments":[{"body":"A comment"}]}"#
+        );
+        let created_url = "https://github.com/owner/repo/issues/9";
+
+        let fake = FakePath::install(
+            &bin,
+            vec![
+                ("FAKE_BRIDGE_ISSUES", OsString::from(list_payload)),
+                ("FAKE_BRIDGE_ISSUE", OsString::from(issue_payload)),
+                ("FAKE_BRIDGE_ISSUE_URL", OsString::from(created_url)),
+            ],
+        );
+
+        let context = Context {
+            projects_root: coding.clone(),
+            peer_uid: geteuid().as_raw(),
+            source_uid: geteuid().as_raw(),
+            origins_fd,
+            mountinfo,
+        };
+        let audit_path = base.join("audit.log");
+        let mut audit = Audit::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&audit_path)
+                .unwrap(),
+        );
+        let mut log = Vec::new();
+
+        let list = handle_request(
+            &context,
+            &mut audit,
+            &mut log,
+            &tool_call(
+                "list_issues",
+                json!({"repo": target, "state": "all", "limit": 5}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(list["result"]["isError"], false, "{list}");
+        let payload: Value =
+            serde_json::from_str(list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["issues"][0]["number"], 7);
+
+        let get = handle_request(
+            &context,
+            &mut audit,
+            &mut log,
+            &tool_call("get_issue", json!({"repo": target, "number": 7})),
+        )
+        .unwrap();
+        assert_eq!(get["result"]["isError"], false, "{get}");
+        let payload: Value =
+            serde_json::from_str(get["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["issue"]["body"], "The body");
+        assert_eq!(payload["issue"]["comments"][0]["body"], "A comment");
+
+        let created = handle_request(
+            &context,
+            &mut audit,
+            &mut log,
+            &tool_call(
+                "create_issue",
+                json!({"repo": target, "title": "New issue", "body": "Details\n"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        assert_eq!(
+            created["result"]["content"][0]["text"],
+            format!("{{\"url\":\"{created_url}\"}}")
+        );
+
+        drop(fake);
+
+        let audit = fs::read_to_string(&audit_path).unwrap();
+        let records: Vec<Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["tool"], "list_issues");
+        assert_eq!(records[0]["state"], "all");
+        assert_eq!(records[0]["limit"], 5);
+        assert_eq!(records[1]["tool"], "get_issue");
+        assert_eq!(records[1]["number"], 7);
+        assert_eq!(records[2]["tool"], "create_issue");
+        assert_eq!(records[2]["url"], created_url);
+        assert_eq!(records[2]["title"], "New issue");
     }
 }

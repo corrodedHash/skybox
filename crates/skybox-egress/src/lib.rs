@@ -22,7 +22,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skybox_policy::OpenPrPlan;
+use skybox_policy::{CreateIssuePlan, GetIssuePlan, IssueListPlan, OpenPrPlan};
 
 /// The options from the Python bridge: hooks, filesystem monitor, SSH command,
 /// pager, editor, askpass, credential helper, and the `ext::`/`file`
@@ -92,6 +92,10 @@ pub const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PR_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PR_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// `gh issue list` and `gh issue view` are one read each.
+pub const ISSUE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// `gh issue create` posts one issue.
+pub const ISSUE_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// `git ls-remote` talks to the recorded remote.
 pub const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -163,7 +167,7 @@ impl fmt::Display for EgressError {
         match self {
             Self::GitMissing => f.write_str("git is not installed"),
             Self::GhMissing => {
-                f.write_str("gh is not installed; install github-cli to open pull requests")
+                f.write_str("gh is not installed; install github-cli to use GitHub capabilities")
             }
             Self::Timeout { program, argument } => match (*program, argument) {
                 ("git", Some(argument)) => write!(f, "git {argument} timed out"),
@@ -449,10 +453,81 @@ pub fn pr_create(plan: &OpenPrPlan) -> Result<Output, EgressError> {
     )
 }
 
+/// The `gh issue list` summary fields. Fixed here, never agent-supplied.
+const ISSUE_LIST_FIELDS: &str = "number,title,state,url,author,labels,createdAt";
+/// The `gh issue view` fields, including the body and the thread.
+const ISSUE_VIEW_FIELDS: &str = concat!(
+    "number,title,state,url,author,body,labels,",
+    "createdAt,updatedAt,comments"
+);
+
+/// List issues in the plan's repository.
+pub fn issue_list(plan: &IssueListPlan) -> Result<Output, EgressError> {
+    let slug = plan.remote.slug();
+    let limit = plan.limit.to_string();
+    gh(
+        &[
+            "issue",
+            "list",
+            "--repo",
+            slug.as_str(),
+            "--state",
+            plan.state.as_str(),
+            "--limit",
+            limit.as_str(),
+            "--json",
+            ISSUE_LIST_FIELDS,
+        ],
+        None,
+        ISSUE_READ_TIMEOUT,
+    )
+}
+
+/// Read one issue, including its body and comments.
+pub fn issue_view(plan: &GetIssuePlan) -> Result<Output, EgressError> {
+    let slug = plan.remote.slug();
+    let number = plan.number.to_string();
+    gh(
+        &[
+            "issue",
+            "view",
+            "--repo",
+            slug.as_str(),
+            number.as_str(),
+            "--json",
+            ISSUE_VIEW_FIELDS,
+            "--comments",
+        ],
+        None,
+        ISSUE_READ_TIMEOUT,
+    )
+}
+
+/// Create an issue; the body goes on stdin, never in the argv.
+pub fn issue_create(plan: &CreateIssuePlan) -> Result<Output, EgressError> {
+    let slug = plan.remote.slug();
+    let title = format!("--title={}", plan.title);
+    gh(
+        &[
+            "issue",
+            "create",
+            "--repo",
+            slug.as_str(),
+            title.as_str(),
+            "--body-file",
+            "-",
+        ],
+        Some(&plan.body),
+        ISSUE_CREATE_TIMEOUT,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skybox_types::{Egress, Field, CAPABILITIES, OPEN_PR};
+    use skybox_types::{
+        Egress, Field, CAPABILITIES, CREATE_ISSUE, GET_ISSUE, LIST_ISSUES, OPEN_PR,
+    };
 
     /// One implementation per manifest egress variant. The exhaustive match
     /// is the check: a new [`Egress`] variant stops this file compiling.
@@ -483,6 +558,19 @@ mod tests {
         assert!(OPEN_PR.outbound.contains(&Field::Title));
         assert!(OPEN_PR.outbound.contains(&Field::Body));
         assert!(!OPEN_PR.outbound.contains(&Field::Repo));
+    }
+
+    #[test]
+    fn issue_capabilities_use_only_the_github_api_and_send_their_own_fields() {
+        for capability in [LIST_ISSUES, GET_ISSUE, CREATE_ISSUE] {
+            assert_eq!(capability.egress, &[Egress::GithubApi]);
+            assert!(!capability.outbound.contains(&Field::Repo));
+        }
+        assert!(LIST_ISSUES.outbound.contains(&Field::IssueState));
+        assert!(LIST_ISSUES.outbound.contains(&Field::Limit));
+        assert!(GET_ISSUE.outbound.contains(&Field::IssueNumber));
+        assert!(CREATE_ISSUE.outbound.contains(&Field::Title));
+        assert!(CREATE_ISSUE.outbound.contains(&Field::Body));
     }
 
     #[test]

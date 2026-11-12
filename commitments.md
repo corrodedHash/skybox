@@ -94,6 +94,17 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] A bare `skybox --unmount` is rejected with the `skybox unmount [project]`
       hint instead of doing anything.
 
+## `1.9.0` — issue tools
+
+- [ ] With `skybox --bridge` and the MCP entry configured, `list_issues` returns
+      the exported repository's issues; `get_issue` returns one issue with its
+      body and comments; `create_issue` returns the new issue URL.
+- [ ] Each verb refuses a path that is not a live export; after `skybox unmount`
+      all three refuse the repository; without a bridge the shim still lists
+      them and answers "no skybox bridge".
+- [ ] `create_issue` refuses a blank or multi-line title; `list_issues` refuses
+      `state` outside open/closed/all and `limit` outside 1–100.
+
 ## Untested paths
 
 - [ ] **Mount propagation.** The unit runs in its own mount namespace; a

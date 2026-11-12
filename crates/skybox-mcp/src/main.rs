@@ -5,9 +5,9 @@
 //! `tools/list`, `resources/list` and `prompts/list` itself from the capability
 //! manifest, and connects to the bridge lazily on `tools/call`.
 //!
-//! If no bridge is listening it still advertises `open_pr` and returns a clean
-//! tool error when called. The bridge validates every call; this process only
-//! routes.
+//! If no bridge is listening it still advertises the capability manifest and
+//! returns a clean tool error when called. The bridge validates every call;
+//! this process only routes.
 
 #![forbid(unsafe_code)]
 
@@ -74,7 +74,7 @@ impl std::error::Error for ToolError {}
 
 /// The one thing the handler needs from the bridge. Tests substitute a fake.
 pub trait BridgeClient {
-    fn call(&self, arguments: &Value) -> Result<Value, ToolError>;
+    fn call(&self, name: &str, arguments: &Value) -> Result<Value, ToolError>;
 }
 
 enum RpcFailure {
@@ -180,12 +180,12 @@ impl SocketBridgeClient {
         self
     }
 
-    fn rpc(&self, path: &Path, arguments: &Value) -> Result<Value, RpcFailure> {
+    fn rpc(&self, path: &Path, name: &str, arguments: &Value) -> Result<Value, RpcFailure> {
         let request = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "open_pr", "arguments": arguments},
+            "params": {"name": name, "arguments": arguments},
         });
         let mut payload = serde_json::to_vec(&request)
             .map_err(|err| RpcFailure::Tool(format!("could not encode the request: {err}")))?;
@@ -234,7 +234,7 @@ impl SocketBridgeClient {
 }
 
 impl BridgeClient for SocketBridgeClient {
-    fn call(&self, arguments: &Value) -> Result<Value, ToolError> {
+    fn call(&self, name: &str, arguments: &Value) -> Result<Value, ToolError> {
         let paths = bridge_sockets(&self.root);
         if paths.is_empty() {
             return Err(ToolError::new(NO_BRIDGE));
@@ -243,7 +243,7 @@ impl BridgeClient for SocketBridgeClient {
         let mut not_exported: Vec<String> = Vec::new();
         let mut unavailable: Vec<String> = Vec::new();
         for path in paths {
-            let response = match self.rpc(&path, arguments) {
+            let response = match self.rpc(&path, name, arguments) {
                 Ok(response) => response,
                 Err(RpcFailure::Unavailable(reason)) => {
                     let directory = path
@@ -452,7 +452,7 @@ fn handle_request_with(
                         "resources": {"listChanged": false},
                     },
                     "serverInfo": {"name": "skybox", "version": SERVER_VERSION},
-                    "instructions": skybox_types::OPEN_PR.instructions,
+                    "instructions": skybox_types::INSTRUCTIONS,
                 }),
             ))
         }
@@ -468,13 +468,16 @@ fn handle_request_with(
             let Some(params) = request.get("params").and_then(Value::as_object) else {
                 return Some(error(Some(id), -32602, "params must be an object", None));
             };
-            if params.get("name").and_then(Value::as_str) != Some("open_pr") {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(error(Some(id), -32602, "unknown tool", None));
+            };
+            if skybox_types::find(name).is_none() {
                 return Some(error(Some(id), -32602, "unknown tool", None));
             }
             let Some(arguments) = params.get("arguments").filter(|value| value.is_object()) else {
                 return Some(error(Some(id), -32602, "arguments must be an object", None));
             };
-            match client.call(arguments) {
+            match client.call(name, arguments) {
                 Ok(tool_result) if tool_result.is_object() => Some(result(Some(id), tool_result)),
                 Ok(_) => Some(tool_failure(
                     Some(id),
@@ -647,7 +650,7 @@ mod tests {
 
     struct FakeClient {
         response: Result<Value, ToolError>,
-        seen: RefCell<Option<Value>>,
+        seen: RefCell<Option<(String, Value)>>,
     }
 
     impl FakeClient {
@@ -666,13 +669,20 @@ mod tests {
         }
 
         fn seen(&self) -> Option<Value> {
+            self.seen
+                .borrow()
+                .as_ref()
+                .map(|(_name, arguments)| arguments.clone())
+        }
+
+        fn seen_call(&self) -> Option<(String, Value)> {
             self.seen.borrow().clone()
         }
     }
 
     impl BridgeClient for FakeClient {
-        fn call(&self, arguments: &Value) -> Result<Value, ToolError> {
-            *self.seen.borrow_mut() = Some(arguments.clone());
+        fn call(&self, name: &str, arguments: &Value) -> Result<Value, ToolError> {
+            *self.seen.borrow_mut() = Some((name.to_owned(), arguments.clone()));
             self.response.clone()
         }
     }
@@ -714,7 +724,7 @@ mod tests {
         );
         assert_eq!(
             response["result"]["instructions"],
-            skybox_types::OPEN_PR.instructions
+            skybox_types::INSTRUCTIONS
         );
         assert!(client.seen().is_none());
     }
@@ -777,10 +787,34 @@ mod tests {
             &FakeClient::err("tools/list must not call the bridge"),
         )
         .unwrap();
-        assert_eq!(
-            response["result"]["tools"],
-            json!([skybox_types::OPEN_PR.tool_json()])
-        );
+        let expected: Vec<Value> = skybox_types::CAPABILITIES
+            .iter()
+            .map(|capability| capability.tool_json())
+            .collect();
+        assert_eq!(response["result"]["tools"], json!(expected));
+    }
+
+    #[test]
+    fn every_manifest_tool_name_is_forwarded() {
+        for name in ["list_issues", "get_issue", "create_issue"] {
+            let client = FakeClient::ok(json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "isError": false,
+            }));
+            let response = handle_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": {"repo": "/x"}},
+                }),
+                &client,
+            )
+            .unwrap();
+            assert_eq!(response["result"]["isError"], false, "{name}");
+            assert_eq!(client.seen_call().unwrap().0, name);
+            assert_eq!(client.seen().unwrap(), json!({"repo": "/x"}));
+        }
     }
 
     #[test]
@@ -1188,14 +1222,14 @@ mod tests {
         });
 
         let result = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("list_issues", &json!({"repo": "/x"}))
             .unwrap();
         server.join().unwrap();
 
         assert_eq!(result["content"][0]["text"], "{\"url\":\"u\"}");
         let request = seen.lock().unwrap().clone().unwrap();
         assert_eq!(request["method"], "tools/call");
-        assert_eq!(request["params"]["name"], "open_pr");
+        assert_eq!(request["params"]["name"], "list_issues");
         assert_eq!(request["params"]["arguments"], json!({"repo": "/x"}));
     }
 
@@ -1219,7 +1253,7 @@ mod tests {
         let second = start_bridge(root.path(), "b.sock", |request| success_response(&request));
 
         let result = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap();
         first.join().unwrap();
         second.join().unwrap();
@@ -1244,7 +1278,7 @@ mod tests {
         });
 
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
 
@@ -1271,7 +1305,10 @@ mod tests {
         });
 
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/var/lib/opencode-agent/coding/worktrees/wt"}))
+            .call(
+                "open_pr",
+                &json!({"repo": "/var/lib/opencode-agent/coding/worktrees/wt"}),
+            )
             .unwrap_err();
         server.join().unwrap();
 
@@ -1282,13 +1319,13 @@ mod tests {
     fn no_sockets_is_the_no_bridge_error() {
         let root = tempfile::tempdir().unwrap();
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         assert_eq!(err.message(), NO_BRIDGE);
 
         let missing = root.path().join("missing");
         let err = SocketBridgeClient::new(missing)
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         assert_eq!(err.message(), NO_BRIDGE);
     }
@@ -1302,7 +1339,7 @@ mod tests {
         let server = start_bridge(root.path(), "b.sock", |request| success_response(&request));
 
         let result = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap();
         server.join().unwrap();
 
@@ -1317,7 +1354,7 @@ mod tests {
         drop(listener);
 
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         assert_eq!(err.message(), NO_RUNNING_BRIDGE);
     }
@@ -1339,7 +1376,7 @@ mod tests {
 
         let err = SocketBridgeClient::new(root.path())
             .with_read_timeout(Duration::from_millis(50))
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
 
@@ -1359,7 +1396,7 @@ mod tests {
 
         let err = SocketBridgeClient::new(root.path())
             .with_response_cap(64)
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
 
@@ -1381,7 +1418,7 @@ mod tests {
         });
 
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
 
@@ -1400,7 +1437,7 @@ mod tests {
         });
 
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
 
@@ -1415,7 +1452,7 @@ mod tests {
         });
 
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
 
@@ -1428,7 +1465,7 @@ mod tests {
         let server = start_bridge(root.path(), "bridge-1.sock", |_request| json!(["nope"]));
 
         let err = SocketBridgeClient::new(root.path())
-            .call(&json!({"repo": "/x"}))
+            .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
 

@@ -858,3 +858,50 @@ read resource would need data the agent must not see.
 **Evidence:** `crates/skybox-types/src/lib.rs` (manifest text),
 `crates/skybox-policy/src/export.rs` (`worktree_hint`), `crates/skybox-mcp/src/main.rs`
 (`ExportSource`, `resources/read`), their tests, and `README.md` "Capabilities".
+## D21 — Issues are fixed read/create verbs, not a `gh` passthrough
+
+**Status:** accepted 2026-11-12, `pkgver 1.9.0` · **Superseded by:** none
+
+**Decision:** the bridge adds `list_issues(repo, state?, limit?)`,
+`get_issue(repo, number)` and `create_issue(repo, title, body)`. All three
+resolve `repo` through the same live-export allowlist and use the GitHub SSH
+remote `skybox` recorded at export time; they run `gh issue list/view/create`
+with argv only, a fixed `--json` field set, and the issue body on stdin.
+`gh --repo` needs only `owner/repo`, so these verbs never read `.git/config` and
+cannot be redirected by editing it. The MCP shim forwards the requested tool
+name from the manifest instead of hard-coding `open_pr`.
+
+**Why:**
+
+- **The boundary does not change.** Reading and filing issues is the same class
+  of capability as opening a PR: the agent describes an action, the human-owned
+  process performs it with the human's credentials, and the live mount table
+  plus the recorded remote decide scope (D12).
+- **Fixed verbs preserve the review property.** A `gh issue` passthrough would
+  lend the agent arbitrary GitHub authority outside the sandbox, exactly what
+  D12 rejects for `gh_api(args)`. Three verbs with closed argument schemas and a
+  fixed JSON field list keep each outbound field a manifest decision.
+- **Reads are marked read-only.** `list_issues` and `get_issue` carry
+  `readOnlyHint`, so a client can treat them as inspection rather than a write;
+  `create_issue` is the only one that posts. The state/limit filters bound how
+  much a read pulls back.
+- **One manifest drives both sides.** The shim, the bridge dispatch and the
+  documentation use `skybox_types::CAPABILITIES`; the bridge rejects a name the
+  manifest does not declare before it validates any arguments.
+
+**Rejected:** a `gh_api(args)` verb (arbitrary authority); deriving the
+repository from `.git/config` at call time (agent-writable, D12); accepting
+HTTPS remotes for the issue verbs while `open_pr` remains SSH-only (one recorded
+remote is simpler; a scoped credential-helper design is the prerequisite for
+HTTPS, D12); labels, assignees and comments on creation (each is another
+outbound field, add it deliberately).
+
+**Would change if:** HTTPS remotes become supported, the issue surface grows to
+labels/assignees/editing (more manifest fields and policy), or GitHub Projects
+(v2) is wanted — project items need the project owner/number recorded by
+`skybox`, not just the repository slug.
+
+**Evidence:** `crates/skybox-types/src/lib.rs` (manifest), `crates/skybox-policy/src/issue.rs`,
+`crates/skybox-egress/src/lib.rs` (`issue_list`, `issue_view`, `issue_create`),
+`crates/skybox-bridge/src/main.rs` (dispatch), `README.md` "Capabilities",
+`crates/skybox-egress/tests/fake_tools.rs`.

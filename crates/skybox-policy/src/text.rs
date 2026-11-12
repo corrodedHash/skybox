@@ -45,12 +45,12 @@ fn is_name_byte(byte: u8) -> bool {
 }
 
 /// Where the regex
-/// `https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`
+/// `https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/<kind>/[0-9]+`
 /// would end, starting at the beginning of `candidate`.
 ///
 /// Like the regex, this accepts a prefix of a longer string: a trailing `:`
 /// or word character after the digits is outside the match.
-fn pull_request_url_end(candidate: &str) -> Option<usize> {
+fn github_item_url_end(candidate: &str, kind: &str) -> Option<usize> {
     let rest = candidate.strip_prefix(PULL_URL_PREFIX)?;
     let bytes = rest.as_bytes();
     let mut index = 0;
@@ -64,10 +64,11 @@ fn pull_request_url_end(candidate: &str) -> Option<usize> {
         }
         index += 1;
     }
-    if !rest[index..].starts_with("pull/") {
+    let marker = format!("{kind}/");
+    if !rest[index..].starts_with(&marker) {
         return None;
     }
-    index += "pull/".len();
+    index += marker.len();
     let digits = index;
     while index < bytes.len() && bytes[index].is_ascii_digit() {
         index += 1;
@@ -78,26 +79,49 @@ fn pull_request_url_end(candidate: &str) -> Option<usize> {
     Some(PULL_URL_PREFIX.len() + index)
 }
 
-/// The full-match equivalent of
-/// `https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`.
-pub fn is_pull_request_url(url: &str) -> bool {
-    pull_request_url_end(url) == Some(url.len())
+fn pull_request_url_end(candidate: &str) -> Option<usize> {
+    github_item_url_end(candidate, "pull")
 }
 
-/// Find the first pull-request URL in `text`, the way `PULL_URL_RE.search`
-/// does over a `gh` output line.
-pub fn find_pull_request_url(text: &str) -> Option<String> {
+fn issue_url_end(candidate: &str) -> Option<usize> {
+    github_item_url_end(candidate, "issues")
+}
+
+fn find_url(text: &str, end: fn(&str) -> Option<usize>) -> Option<String> {
     for line in text.lines() {
         let mut from = 0;
         while let Some(offset) = line[from..].find(PULL_URL_PREFIX) {
             let start = from + offset;
-            if let Some(end) = pull_request_url_end(&line[start..]) {
+            if let Some(end) = end(&line[start..]) {
                 return Some(line[start..start + end].to_owned());
             }
             from = start + 1;
         }
     }
     None
+}
+
+/// The full-match equivalent of
+/// `https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`.
+pub fn is_pull_request_url(url: &str) -> bool {
+    pull_request_url_end(url) == Some(url.len())
+}
+
+/// The full-match equivalent of
+/// `https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+`.
+pub fn is_issue_url(url: &str) -> bool {
+    issue_url_end(url) == Some(url.len())
+}
+
+/// Find the first pull-request URL in `text`, the way `PULL_URL_RE.search`
+/// does over a `gh` output line.
+pub fn find_pull_request_url(text: &str) -> Option<String> {
+    find_url(text, pull_request_url_end)
+}
+
+/// Find the first issue URL in `gh issue create` output.
+pub fn find_issue_url(text: &str) -> Option<String> {
+    find_url(text, issue_url_end)
 }
 
 #[cfg(test)]
@@ -169,6 +193,21 @@ mod tests {
     }
 
     #[test]
+    fn recognises_issue_urls() {
+        assert!(is_issue_url("https://github.com/owner/repo/issues/7"));
+        for url in [
+            "http://github.com/owner/repo/issues/7",
+            "https://github.com/owner/repo/issues/",
+            "https://github.com/owner/repo/issues/7/comments",
+            "https://github.com/owner/repo/pull/7",
+            "https://github.com/owner/repo/issues/7e",
+            "https://gitlab.com/owner/repo/issues/7",
+        ] {
+            assert!(!is_issue_url(url), "{url} was accepted");
+        }
+    }
+
+    #[test]
     fn finds_a_url_inside_gh_output() {
         let output = "Creating pull request for feat/x into main in owner/repo\n\
                       https://github.com/owner/repo/pull/42\n";
@@ -187,5 +226,18 @@ mod tests {
             Some("https://github.com/owner/repo/pull/42")
         );
         assert_eq!(find_pull_request_url("no url here"), None);
+    }
+
+    #[test]
+    fn finds_issue_urls_inside_gh_output() {
+        assert_eq!(
+            find_issue_url("https://github.com/owner/repo/issues/42\n").as_deref(),
+            Some("https://github.com/owner/repo/issues/42")
+        );
+        assert_eq!(
+            find_issue_url("Created issue: (https://github.com/owner/repo/issues/42).").as_deref(),
+            Some("https://github.com/owner/repo/issues/42")
+        );
+        assert_eq!(find_issue_url("no url here"), None);
     }
 }

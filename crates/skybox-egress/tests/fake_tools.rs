@@ -11,9 +11,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use skybox_egress::{
-    auth_status, gh, git, ls_remote, pr_create, pr_list, push, EgressError, GIT_SAFE_OPTS,
+    auth_status, gh, git, issue_create, issue_list, issue_view, ls_remote, pr_create, pr_list,
+    push, EgressError, GIT_SAFE_OPTS,
 };
-use skybox_policy::{GithubSshRemote, OpenPrPlan};
+use skybox_policy::{
+    CreateIssuePlan, GetIssuePlan, GithubSshRemote, IssueListPlan, IssueState, OpenPrPlan,
+};
 
 /// `PATH` and the fake record path are process-global; tests share one lock.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -142,16 +145,43 @@ fn plan() -> OpenPrPlan {
         source_root: PathBuf::from(TOP),
         source: PathBuf::from(TOP),
         top: PathBuf::from(TOP),
-        remote: GithubSshRemote {
-            owner: "owner".to_owned(),
-            repo: "repo".to_owned(),
-            url: REMOTE_URL.to_owned(),
-        },
+        remote: remote(),
         branch: "feat/thing".to_owned(),
         base: "main".to_owned(),
         commit: "0123456789abcdef".to_owned(),
         title: "A title".to_owned(),
         body: "A body\n".to_owned(),
+    }
+}
+
+fn remote() -> GithubSshRemote {
+    GithubSshRemote {
+        owner: "owner".to_owned(),
+        repo: "repo".to_owned(),
+        url: REMOTE_URL.to_owned(),
+    }
+}
+
+fn list_plan() -> IssueListPlan {
+    IssueListPlan {
+        remote: remote(),
+        state: IssueState::Closed,
+        limit: 7,
+    }
+}
+
+fn get_plan() -> GetIssuePlan {
+    GetIssuePlan {
+        remote: remote(),
+        number: 42,
+    }
+}
+
+fn create_plan() -> CreateIssuePlan {
+    CreateIssuePlan {
+        remote: remote(),
+        title: "An issue title".to_owned(),
+        body: "An issue body\n".to_owned(),
     }
 }
 
@@ -237,7 +267,7 @@ fn reports_a_missing_git_or_gh() {
     assert!(matches!(gh_error, EgressError::GhMissing));
     assert_eq!(
         gh_error.to_string(),
-        "gh is not installed; install github-cli to open pull requests"
+        "gh is not installed; install github-cli to use GitHub capabilities"
     );
 }
 
@@ -350,6 +380,78 @@ fn pr_create_puts_the_title_in_argv_and_the_body_only_on_stdin() {
     assert!(!argv.iter().any(|argument| argument == &plan.body));
     assert_eq!(tools.stdin(), plan.body);
     assert!(!tools.stdin().contains(&plan.title));
+}
+
+#[test]
+fn issue_list_argv_is_exact() {
+    let tools = FakeTools::new();
+    let output = issue_list(&list_plan()).unwrap();
+    assert!(output.success());
+    let argv = tools.argv();
+    tools.assert_program(&argv, "gh");
+    assert_eq!(
+        &argv[1..],
+        &[
+            "issue",
+            "list",
+            "--repo",
+            "owner/repo",
+            "--state",
+            "closed",
+            "--limit",
+            "7",
+            "--json",
+            "number,title,state,url,author,labels,createdAt",
+        ]
+    );
+    assert_eq!(tools.stdin(), "");
+}
+
+#[test]
+fn issue_view_argv_is_exact() {
+    let tools = FakeTools::new();
+    let output = issue_view(&get_plan()).unwrap();
+    assert!(output.success());
+    let argv = tools.argv();
+    tools.assert_program(&argv, "gh");
+    assert_eq!(
+        &argv[1..],
+        &[
+            "issue",
+            "view",
+            "--repo",
+            "owner/repo",
+            "42",
+            "--json",
+            "number,title,state,url,author,body,labels,createdAt,updatedAt,comments",
+            "--comments",
+        ]
+    );
+    assert_eq!(tools.stdin(), "");
+}
+
+#[test]
+fn issue_create_puts_the_title_in_argv_and_the_body_only_on_stdin() {
+    let tools = FakeTools::new();
+    let plan = create_plan();
+    let output = issue_create(&plan).unwrap();
+    assert!(output.success());
+    let argv = tools.argv();
+    tools.assert_program(&argv, "gh");
+    assert_eq!(
+        &argv[1..],
+        &[
+            "issue",
+            "create",
+            "--repo",
+            "owner/repo",
+            "--title=An issue title",
+            "--body-file",
+            "-",
+        ]
+    );
+    assert!(!argv.iter().any(|argument| argument == &plan.body));
+    assert_eq!(tools.stdin(), plan.body);
 }
 
 #[test]
