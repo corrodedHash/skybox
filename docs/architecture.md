@@ -34,7 +34,9 @@ skybox-mcp (opencode-agent)                 no credential, no policy
 skybox-bridge (you)                         live-mount allowlist + recorded origin
   │  argv only, no shell
   ├──▶ git push  ── SSH ──▶ GitHub          commits + branch name
-  └──▶ gh pr create ─ HTTPS ▶ GitHub        title + body
+  ├──▶ gh pr create ─ HTTPS ▶ GitHub        title + body
+  └──▶ gh issue list/view/create ─ HTTPS ▶ GitHub
+                                            number, title, body, state
 ```
 
 `skybox` (you) is beside this path, not on it:
@@ -63,7 +65,8 @@ be before any `skybox` session exists. That ordering is why the shim is not a
 thin `socat`:
 
 - `skybox-mcp` answers `initialize`, `ping`, `tools/list`, `resources/list`,
-  `resources/read` and `prompts/list` itself. It always advertises `open_pr`,
+  `resources/read` and `prompts/list` itself. It always advertises the
+  capability manifest (`open_pr`, `list_issues`, `get_issue`, `create_issue`),
   whether or not a bridge is listening. `resources/list` advertises one
   read-only resource, `skybox://exports`; `resources/read` builds its JSON from
   the shim's own mount table (`live_exports`), so an agent can discover the live
@@ -94,12 +97,13 @@ without touching the bridge.
 crates/
   skybox-types/     ids, limits, the capability manifest; no I/O
   skybox-proto/     JSON-RPC envelopes and line framing; no I/O beyond serde
-  skybox-policy/    pure decisions: mountinfo, export resolution, branch and
-                    remote rules; no process, no socket, no clock
+  skybox-policy/    pure decisions: mountinfo, export resolution, branch,
+                    remote and issue-request rules; no process, no socket,
+                    no clock
   skybox-egress/    the only crate that names a remote destination or builds
-                    git-push / gh command lines
-  skybox-mcp/       bin: agent-side MCP shim (`open_pr` plus read-only
-                    `skybox://exports`)
+                    git-push / gh command lines (PR and issue verbs)
+  skybox-mcp/       bin: agent-side MCP shim (the capability manifest plus
+                    read-only `skybox://exports`)
   skybox-bridge/    bin: human-side policy server
   skybox-cli/       bin `skybox`: export, list and unmount exports, start the
                     bridge, dispatch `opencode` and `vm`
@@ -124,7 +128,7 @@ cli ──▶ policy
 
 `skybox-mcp` may depend on the pure `skybox-policy` crate for the read-only
 `skybox://exports` view; it still does not link `skybox-egress` and has no write
-path besides forwarding `open_pr` to the bridge.
+path besides forwarding the capability verbs to the bridge.
 
 cli (bin `skybox`) depends on the pure `policy` crate for mount-table parsing;
 it has no egress crate and no VM code linked in (it execs `skybox-vm`), and it
@@ -164,14 +168,14 @@ binaries keep the property visible in `/usr/bin` and in `cargo tree`.
    `Refusal`. No `Command`, no sockets, no `SystemTime`, no `env::var`.
    Filesystem reads needed to resolve an export are passed in or read through a
    small trait, so the decisions can be unit-tested without a sandbox.
-4. **One capability manifest.** `open_pr` is declared once: name, description,
+4. **One capability manifest.** Every verb is declared once: name, description,
    input schema, egress classes, and the fields that leave the machine. The MCP
-   `tools/list` output, the policy dispatch, the documentation table and the
+   `tools/list` output, the bridge dispatch, the documentation table and the
    egress tests all derive from it. Adding a verb is one deliberate change.
-5. **Plan, then execute.** The bridge validates and builds an immutable
-   `OpenPrPlan` (source root, remote, branch, commit, base, title, body). The
-   egress crate turns the plan into argv and runs it. A plan is data, so it can
-   be logged, printed by `skybox pr --dry-run`, and asserted on in tests.
+5. **Plan, then execute.** The bridge validates and builds an immutable plan
+   per verb (`OpenPrPlan`, `IssueListPlan`, `GetIssuePlan`, `CreateIssuePlan`).
+   The egress crate turns the plan into argv and runs it. A plan is data, so it
+   can be logged and asserted on in tests.
 6. **No shell.** Every agent-supplied string is an argv element. There is no
    `sh -c` on either side of the boundary.
 
@@ -182,18 +186,21 @@ The manifest is the small, reviewable answer to "what can be sent where":
 ```rust
 pub enum Egress {
     GitPushSsh,   // commits + ref name to the recorded remote
-    GithubApi,    // PR metadata to github.com through gh
+    GithubApi,    // PR/issue metadata to github.com through gh
 }
 
+pub enum Field { Repo, Branch, Title, Body, IssueNumber, IssueState, Limit }
+
 pub struct Capability {
-    pub name: &'static str,            // "open_pr"
+    pub name: &'static str,            // "open_pr", "list_issues", ...
     pub description: &'static str,
     pub egress: &'static [Egress],
-    pub outbound: &'static [Field],    // branch, commit, title, body
+    pub outbound: &'static [Field],
     pub schema: fn() -> serde_json::Value,
 }
 
-pub static OPEN_PR: Capability = Capability { /* ... */ };
+pub static CAPABILITIES: &[&Capability] =
+    &[OPEN_PR, LIST_ISSUES, GET_ISSUE, CREATE_ISSUE];
 ```
 
 `skybox-mcp` uses `name`/`description`/`schema` to answer `tools/list`; it never
@@ -208,13 +215,14 @@ variant, and a test fails if a declared variant has no implementation.
 | `repo` (agent-side path) | agent | request memory; audit log | — (local only) | — |
 | `branch` | agent | request memory; git ref | `git push` refspec, `gh --head` | recorded remote, `github.com` |
 | commits | the export | `.git` in the export | `git push` | recorded remote |
-| `title`, `body` | agent | request memory; audit log | `gh pr create` | `github.com` |
+| `title`, `body` | agent | request memory; audit log (`title` only) | `gh pr create` / `gh issue create` | `github.com` |
+| issue `number`, `state`, `limit` | agent | request memory; audit log | `gh issue list/view/create` argv | `github.com` |
 | SSH key, `gh` token | you | your home / keyring | read by `git`/`gh` children only | never read by our code |
 | audit record | bridge | `.bridges/<uid>/audit.log` | never | local |
 
-The audit record is JSON per call (`ok`, `repo`, `branch`, `url`, bounded
-error). It is the human's log of what the bridge did, not a second policy
-input.
+The audit record is JSON per call (`ok`, `tool`, `repo`, the bounded scalar
+arguments, `url`, bounded error). It is the human's log of what the bridge did,
+not a second policy input.
 
 ## Enforcement
 

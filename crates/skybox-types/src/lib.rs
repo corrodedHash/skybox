@@ -16,6 +16,11 @@ pub mod limits {
     pub const MAX_TITLE: usize = 256;
     pub const MAX_BODY: usize = 64 * 1024;
     pub const MAX_URL: usize = 2048;
+    /// Default and maximum for `list_issues`.
+    pub const DEFAULT_ISSUE_LIMIT: u64 = 30;
+    pub const MAX_ISSUE_LIMIT: u64 = 100;
+    /// GitHub issue and pull-request numbers are far below this.
+    pub const MAX_ISSUE_NUMBER: u64 = 999_999_999;
 }
 
 pub const BRANCH_PREFIXES: &[&str] = &[
@@ -51,12 +56,14 @@ pub enum Field {
     Branch,
     Title,
     Body,
+    IssueNumber,
+    IssueState,
+    Limit,
 }
 
 pub struct Capability {
     pub name: &'static str,
     pub description: &'static str,
-    pub instructions: &'static str,
     pub egress: &'static [Egress],
     pub outbound: &'static [Field],
     pub schema: fn() -> Value,
@@ -74,6 +81,19 @@ impl Capability {
         })
     }
 }
+
+/// The `initialize` instructions: one description of the whole bridge.
+pub static INSTRUCTIONS: &str = concat!(
+    "The skybox capability bridge can act on an exported repository with the ",
+    "human's own credentials. It is a narrow bridge, not a general GitHub ",
+    "client: `open_pr` pushes a branch and opens a pull request, `list_issues` ",
+    "reads issue summaries, `get_issue` reads one issue with its comments, and ",
+    "`create_issue` opens an issue. Only paths under a live skybox export are ",
+    "accepted. `repo` is the exported checkout, not the remote repository; a ",
+    "worktree under `coding/worktrees/` is not an export, so pass the exported ",
+    "main checkout and the worktree's branch. Issues are read from and created ",
+    "in the remote recorded when `skybox` exported the project."
+);
 
 pub static OPEN_PR: &Capability = &Capability {
     name: "open_pr",
@@ -94,23 +114,56 @@ pub static OPEN_PR: &Capability = &Capability {
         "pushes with the human's SSH credentials and creates the pull request ",
         "with their `gh` login. Returns the pull-request URL."
     ),
-    instructions: concat!(
-        "The skybox capability bridge can push a branch from an exported repository ",
-        "and open a pull request using the human's own credentials. It is a narrow ",
-        "bridge, not a general GitHub client: only `open_pr` is available, only ",
-        "paths under a live skybox export are accepted, and the branch must use an ",
-        "allowed prefix, differ from the default branch, and not already exist at ",
-        "a different commit. `repo` is the exported checkout, not the remote ",
-        "repository. A worktree under `coding/worktrees/` is not an export: pass ",
-        "the exported main checkout and the worktree's branch."
-    ),
     egress: &[Egress::GitPushSsh, Egress::GithubApi],
     outbound: &[Field::Branch, Field::Title, Field::Body],
     schema: open_pr_schema,
     annotations: open_pr_annotations,
 };
 
-pub static CAPABILITIES: &[&Capability] = &[OPEN_PR];
+pub static LIST_ISSUES: &Capability = &Capability {
+    name: "list_issues",
+    description: concat!(
+        "List issues in the exported repository. `repo` is the agent-side path of ",
+        "the live export, not the host path. ",
+        "`state` is open (default), closed or all; `limit` is 1-100 (default ",
+        "30). Returns `{\"issues\": [...]}` with number, title, state, url, ",
+        "author, labels and createdAt. Use `get_issue` to read an issue's body ",
+        "and comments."
+    ),
+    egress: &[Egress::GithubApi],
+    outbound: &[Field::IssueState, Field::Limit],
+    schema: list_issues_schema,
+    annotations: list_issues_annotations,
+};
+
+pub static GET_ISSUE: &Capability = &Capability {
+    name: "get_issue",
+    description: concat!(
+        "Read one issue from the exported repository, including its body and ",
+        "comments. `repo` is the agent-side path of the live export, not the host ",
+        "path; `number` is the issue number. Returns the issue object as JSON."
+    ),
+    egress: &[Egress::GithubApi],
+    outbound: &[Field::IssueNumber],
+    schema: get_issue_schema,
+    annotations: get_issue_annotations,
+};
+
+pub static CREATE_ISSUE: &Capability = &Capability {
+    name: "create_issue",
+    description: concat!(
+        "Open an issue in the exported repository with the human's `gh` login. ",
+        "`repo` is the agent-side path of the live export, not the host path. ",
+        "`title` must be one non-blank line; `body` is Markdown. Returns the ",
+        "issue URL."
+    ),
+    egress: &[Egress::GithubApi],
+    outbound: &[Field::Title, Field::Body],
+    schema: create_issue_schema,
+    annotations: create_issue_annotations,
+};
+
+pub static CAPABILITIES: &[&Capability] = &[OPEN_PR, LIST_ISSUES, GET_ISSUE, CREATE_ISSUE];
 
 pub fn find(name: &str) -> Option<&'static Capability> {
     CAPABILITIES
@@ -119,15 +172,21 @@ pub fn find(name: &str) -> Option<&'static Capability> {
         .find(|capability| capability.name == name)
 }
 
+const REPO_DESCRIPTION: &str = "Absolute agent-side path of the live export (the exported checkout, not the remote repository). A subdirectory of the export is accepted. Worktrees under coding/worktrees/ are not exports; pass the exported main checkout as `repo` and the worktree's branch name as `branch`.";
+
+fn repo_schema(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": description,
+        "maxLength": limits::MAX_REPO,
+    })
+}
+
 fn open_pr_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "repo": {
-                "type": "string",
-                "description": "Absolute agent-side path of the live export (the exported checkout, not the remote repository). A subdirectory of the export is accepted. Worktrees under coding/worktrees/ are not exports; pass the exported main checkout as `repo` and the worktree's branch name as `branch`.",
-                "maxLength": limits::MAX_REPO,
-            },
+            "repo": repo_schema(REPO_DESCRIPTION),
             "branch": {
                 "type": "string",
                 "description": "Local branch to push. It must exist as a local ref in the exported checkout (a branch checked out only in a worktree is fine), use an allowed prefix, and not be the default branch.",
@@ -159,6 +218,98 @@ fn open_pr_annotations() -> Value {
     })
 }
 
+fn list_issues_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "repo": repo_schema(REPO_DESCRIPTION),
+            "state": {
+                "type": "string",
+                "description": "Issue state to list.",
+                "enum": ["open", "closed", "all"],
+                "default": "open",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of issues to return.",
+                "minimum": 1,
+                "maximum": limits::MAX_ISSUE_LIMIT,
+                "default": limits::DEFAULT_ISSUE_LIMIT,
+            },
+        },
+        "required": ["repo"],
+        "additionalProperties": false,
+    })
+}
+
+fn list_issues_annotations() -> Value {
+    json!({
+        "title": "List issues",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+    })
+}
+
+fn get_issue_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "repo": repo_schema(REPO_DESCRIPTION),
+            "number": {
+                "type": "integer",
+                "description": "Issue number.",
+                "minimum": 1,
+                "maximum": limits::MAX_ISSUE_NUMBER,
+            },
+        },
+        "required": ["repo", "number"],
+        "additionalProperties": false,
+    })
+}
+
+fn get_issue_annotations() -> Value {
+    json!({
+        "title": "Read an issue",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true,
+    })
+}
+
+fn create_issue_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "repo": repo_schema(REPO_DESCRIPTION),
+            "title": {
+                "type": "string",
+                "description": "Issue title (single line).",
+                "maxLength": limits::MAX_TITLE,
+            },
+            "body": {
+                "type": "string",
+                "description": "Issue body in Markdown.",
+                "maxLength": limits::MAX_BODY,
+            },
+        },
+        "required": ["repo", "title", "body"],
+        "additionalProperties": false,
+    })
+}
+
+fn create_issue_annotations() -> Value {
+    json!({
+        "title": "Create an issue",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +328,38 @@ mod tests {
         let schema = (OPEN_PR.schema)();
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["required"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn issue_schemas_are_closed_and_typed() {
+        let list = (LIST_ISSUES.schema)();
+        assert_eq!(list["additionalProperties"], false);
+        assert_eq!(
+            list["properties"]["state"]["enum"],
+            json!(["open", "closed", "all"])
+        );
+        assert_eq!(
+            list["properties"]["limit"]["maximum"],
+            json!(limits::MAX_ISSUE_LIMIT)
+        );
+
+        let get = (GET_ISSUE.schema)();
+        assert_eq!(get["required"], json!(["repo", "number"]));
+        assert_eq!(get["properties"]["number"]["minimum"], 1);
+
+        let create = (CREATE_ISSUE.schema)();
+        assert_eq!(create["required"], json!(["repo", "title", "body"]));
+        assert_eq!(create["additionalProperties"], false);
+    }
+
+    #[test]
+    fn read_tools_are_marked_read_only() {
+        for capability in [LIST_ISSUES, GET_ISSUE] {
+            assert_eq!((capability.annotations)()["readOnlyHint"], true);
+        }
+        for capability in [OPEN_PR, CREATE_ISSUE] {
+            assert_eq!((capability.annotations)()["readOnlyHint"], false);
+        }
     }
 
     #[test]

@@ -122,12 +122,14 @@ fn run() -> Result<(), i32> {
         if ensure_bridges(&sidecar.projects_root, agent_gid) {
             let bridges = bridges_dir(&sidecar.projects_root);
             if !record_origin(&bridges, &choice.target, &src) {
-                eprintln!("skybox: could not snapshot the repository remote — open_pr disabled");
+                eprintln!(
+                    "skybox: could not snapshot the repository remote — capabilities disabled"
+                );
             }
             start_bridge(&bridges, &sidecar.projects_root, agent_uid, agent_gid);
         } else {
             eprintln!(
-                "skybox: could not prepare {} — open_pr disabled",
+                "skybox: could not prepare {} — capabilities disabled",
                 bridges_root(&sidecar.projects_root).display()
             );
         }
@@ -1100,12 +1102,15 @@ fn start_bridge(bridges: &Path, projects_root: &Path, agent_uid: u32, agent_gid:
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_BRIDGE));
     if !is_executable(&bridge) {
-        eprintln!("skybox: {} not found — open_pr disabled", bridge.display());
+        eprintln!(
+            "skybox: {} not found — capabilities disabled",
+            bridge.display()
+        );
         return;
     }
 
     let Some(setsid) = find_in_path("setsid") else {
-        eprintln!("skybox: setsid not found — open_pr disabled");
+        eprintln!("skybox: setsid not found — capabilities disabled");
         return;
     };
 
@@ -1144,7 +1149,7 @@ fn start_bridge(bridges: &Path, projects_root: &Path, agent_uid: u32, agent_gid:
 
     // `setsid --fork` exits as soon as the bridge is reparented; reap it so it
     // does not linger as a zombie after we exec opencode. A failure here only
-    // disables `open_pr`, like the shell's backgrounded subshell.
+    // disables capabilities, like the shell's backgrounded subshell.
     let _ = command.status();
 }
 

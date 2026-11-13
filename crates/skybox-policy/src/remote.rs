@@ -84,7 +84,7 @@ pub fn parse_github_remote(url: &str) -> Result<GithubSshRemote, Refusal> {
     }
     if url.starts_with("https://") || url.starts_with("http://") {
         return Err(Refusal::refused(
-            "the capability bridge pushes only over SSH; use an SSH remote for origin",
+            "the capability bridge requires a GitHub SSH remote; use an SSH remote for origin",
         ));
     }
 
@@ -225,6 +225,6 @@ mod tests {
         let refusal = parse_github_remote("https://github.com/owner/repo").unwrap_err();
         assert!(refusal
             .message
-            .starts_with("the capability bridge pushes only over SSH"));
+            .starts_with("the capability bridge requires a GitHub SSH remote"));
     }
 }

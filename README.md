@@ -98,8 +98,8 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
 | Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, lists and unmounts exports, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
 | VM driver | `/usr/bin/skybox-vm` | x86_64 only. Human-run libvirt lifecycle for one or more disposable test guests; `skybox vm up`/`down`/`list` dispatches to it before the sidecar is read. The agent cannot boot it (no `/dev/kvm`, no sudo). |
-| Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr` verb after checking a live export and the remote recorded at export time. |
-| MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises `open_pr` and forwards calls to the bridge, and serves the read-only `skybox://exports` resource from the mount table. Contains no credential and no policy. |
+| Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr`, `list_issues`, `get_issue` and `create_issue` verbs after checking a live export and the remote recorded at export time. |
+| MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises the capability manifest and forwards calls to the bridge, and serves the read-only `skybox://exports` resource from the mount table. Contains no credential and no policy. |
 | Coding root | `/var/lib/opencode-agent/coding` | Mount targets live here. Disk-backed (a package directory under `/var/lib`, not tmpfs), `root:agent-workspace 0750`, flushed at every boot by a `tmpfiles.d` `D` entry — so it has the same reboot lifetime the tmpfs `RuntimeDirectory` had. `coding/worktrees/` is the agent-owned scratch space. |
 
 The shared group `agent-workspace` has three jobs: letting **you** read the
@@ -196,15 +196,18 @@ the direct tool name (see "Capabilities").
 
 ---
 
-## Capabilities: opening a pull request
+## Capabilities: pull requests and issues
 
-An exported repository is editable but has no authority to push. `skybox`
-starts a **bridge** as you, in the same session, and the agent gets one verb
-through it:
+An exported repository is editable but has no authority to push or call GitHub.
+`skybox` starts a **bridge** as you, in the same session, and the agent gets
+four narrow verbs through it:
 
 ```text
 opencode server (opencode-agent)
-  └─ MCP tool: open_pr(repo, branch, title, body)
+  └─ MCP tools: open_pr(repo, branch, title, body)
+                list_issues(repo, state, limit)
+                get_issue(repo, number)
+                create_issue(repo, title, body)
         │ stdio, JSON-RPC
         ▼
   skybox-mcp (opencode-agent; untrusted transport)
@@ -213,7 +216,8 @@ opencode server (opencode-agent)
   skybox-bridge (you)
         │ live mount allowlist + recorded remote
         ▼
-     git push (your SSH config) → gh pr create (your gh login)
+     gh issue list/view/create (your gh login)
+     git push → gh pr create (your SSH + gh login)
 ```
 
 Two rules keep the boundary intact:
@@ -221,12 +225,12 @@ Two rules keep the boundary intact:
 1. **The shim is untrusted transport.** It runs as the agent, contains no
    credential and no policy, and the agent can replace or bypass it. All
    authority and validation live in the bridge.
-2. **The bridge is not a `gh` passthrough.** It exposes `open_pr`, not
+2. **The bridge is not a `gh` passthrough.** It exposes four fixed verbs, not
    `gh_api(args)` or `git(args)`. The agent already has arbitrary execution
    *inside* the sandbox; the bridge must not lend it arbitrary execution
    *outside* it.
 
-### What it accepts
+### What they accept
 
 `repo` is the **agent-side** path of a live export — the exported checkout, not
 your host path and not the GitHub/Git remote. A subdirectory of the export is
@@ -235,7 +239,7 @@ developed in one, pass the exported main checkout as `repo` and the worktree's
 branch name as `branch`; the branch is visible through the shared git directory,
 and it does not need to be checked out in the export.
 
-The bridge:
+For every verb the bridge:
 
 1. resolves it to the source of a live, idmapped bind mount under `coding/`,
    and requires that source to be owned by you;
@@ -245,7 +249,10 @@ The bridge:
    snapshot trusts what is in your working tree at that moment);
 3. accepts only GitHub **SSH** remotes (an alias such as `github:owner/repo`
    is fine; HTTPS is not, because a repository-controlled credential helper
-   would be another way to execute code as you);
+   would be another way to execute code as you).
+
+`open_pr` additionally:
+
 4. requires `branch` to exist as a local ref in the exported checkout (a branch
    checked out only in a worktree is fine), start with one of `feat/`, `fix/`,
    `docs/`, `chore/`, `refactor/`, `test/`, `perf/`, `build/`, `ci/`,
@@ -255,6 +262,18 @@ The bridge:
 6. pushes with argv only — no shell, no force, hooks disabled, no submodule
    recursion, `GIT_TERMINAL_PROMPT=0` — then runs `gh pr create` with a bounded
    title/body.
+
+The issue verbs use the same recorded remote and never run `git`:
+
+- `list_issues` runs `gh issue list --repo owner/repo --state open|closed|all
+  --limit N` and returns `{"issues": [...]}` with number, title, state, url,
+  author, labels and createdAt. `state` defaults to `open`; `limit` is 1–100
+  and defaults to 30.
+- `get_issue` runs `gh issue view <number> --repo owner/repo --comments` and
+  returns `{"issue": {...}}`, including the body and comments.
+- `create_issue` runs `gh issue create --repo owner/repo --title=… --body-file -`
+  and returns `{"url": "https://github.com/…/issues/N"}`. The title is one
+  non-blank line; the body is Markdown, bounded, and sent on stdin.
 
 `open_pr` returns `{"url": "https://github.com/…/pull/N"}`. If an open PR
 already exists for the branch, it returns that URL instead of creating a
@@ -269,10 +288,10 @@ asks no bridge, handles no credential, and adds no write verb (D20).
 ### Enable it
 
 The bridge is opt-in: run `skybox --bridge` (instead of plain `skybox`) in the
-session where you want `open_pr`. There is no service restart and nothing left
-running afterwards — each bridge lives and dies with the client that started
-it, so every session that wants `open_pr` passes the flag. It needs `gh`
-authenticated as *you* for `github.com`, and an SSH remote for `origin`:
+session where you want capabilities. There is no service restart and nothing
+left running afterwards — each bridge lives and dies with the client that
+started it, so every session that wants capabilities passes the flag. It needs
+`gh` authenticated as *you* for `github.com`, and an SSH remote for `origin`:
 
 ```sh
 gh auth login
@@ -306,11 +325,12 @@ skybox opencode mcp add skybox --global -- /usr/bin/skybox-mcp
 `mcp add` cannot set `codemode`; add `"codemode": false` to the generated entry
 if you want the direct tool name instead of Code Mode.
 
-If the agent's policy is deny-by-default, allow `skybox_open_pr` (or
-`skybox_*`). That rule is a guardrail, not the boundary: the agent can reach
-the socket directly because it shares the agent uid. OpenCode watches its
-config and reloads MCP servers, so a running server picks the entry up without
-a restart.
+If the agent's policy is deny-by-default, allow `skybox_*` (for example
+`skybox_open_pr`, `skybox_list_issues`, `skybox_get_issue`,
+`skybox_create_issue`). That rule is a guardrail, not the boundary: the agent
+can reach the socket directly because it shares the agent uid. OpenCode watches
+its config and reloads MCP servers, so a running server picks the entry up
+without a restart.
 
 ### Lifecycle and limits
 
@@ -338,7 +358,8 @@ a restart.
   `pull_request` runs, that is an exfiltration path the bridge does not fix.
 - **The bridge runs with your authority.** A bug in its argument handling is a
   real escalation across the boundary; keep the code small, argv-only, and free
-  of shell interpolation. The only verb is `open_pr`.
+  of shell interpolation. The fixed verbs are `open_pr`, `list_issues`,
+  `get_issue` and `create_issue`.
 
 ---
 
@@ -351,9 +372,10 @@ a restart.
 - `sudo` for the one-time mount per project.
 - Building the package needs `cargo` (`makedepends`); the installed binaries
   need no Python or Rust runtime.
-- For `open_pr`: `gh` (github-cli) authenticated as you for `github.com`, and
-  an SSH remote for `origin` (for example an alias from your `~/.ssh/config`).
-  Both are optional if you do not use capabilities.
+- For capabilities (`open_pr`, `list_issues`, `get_issue`, `create_issue`):
+  `gh` (github-cli) authenticated as you for `github.com`, and an SSH remote for
+  `origin` (for example an alias from your `~/.ssh/config`). Both are optional
+  if you do not use capabilities.
 - For `skybox vm`: x86_64, `/dev/kvm`, and `libvirt`, `qemu-base`, `qemu-img`,
   `cloud-image-utils`, `passt` (optional dependencies of the package). The
   guest lifecycle is a human step; the agent connects over `ssh vm-<id>` (or
@@ -552,9 +574,10 @@ sessions are signed out.
 - **Non-recursive bind:** nested mounts under the exported directory are not
   exposed (same as bindfs), which is good for containment.
 - **Capabilities cross the boundary only through the bridge.** The agent never
-  receives a GitHub credential. `open_pr` is executed by a process you own,
-  limited to live exports and the remote recorded when you ran `skybox`. The
-  bridge's authority is yours, so its argv handling is boundary code.
+  receives a GitHub credential. `open_pr` and the issue verbs are executed by a
+  process you own, limited to live exports and the remote recorded when you ran
+  `skybox`. The bridge's authority is yours, so its argv handling is boundary
+  code.
 - **Guardrail on top:** the OS user is the boundary; a deny-by-default
   `permissions` policy in the agent user's OpenCode config is the guardrail.
 
@@ -574,8 +597,8 @@ sessions are signed out.
   give a *narrower* privilege than bindfs did.
 - **The capability bridge trusts the remote at export time.** `.git/config` is
   writable by the agent, so `skybox` snapshots `remote.origin.url`; changing
-  the remote after the export makes `open_pr` refuse until you re-run `skybox`.
-  HTTPS remotes are not supported.
+  the remote after the export makes every capability refuse until you re-run
+  `skybox`. HTTPS remotes are not supported.
 - **Only an exported repository root can open a PR.** Export the repository
   (or worktree) root, not a subdirectory of a larger repository; the bridge
   refuses a git root outside the export.

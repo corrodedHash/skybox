@@ -39,9 +39,10 @@ One line each; the ID is where the reasoning is.
 - The libvirt domain keeps a `<video>` device. libvirt launches with
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11
-- Capability writes go through `skybox-bridge` only: one validated verb
-  (`open_pr`), argv-only, live-mount allowlist, remote recorded by `skybox`.
-  Never add `gh_api`/`git(args)` or a shell to it. → D12
+- Capability calls go through `skybox-bridge` only: validated verbs
+  (`open_pr`, `list_issues`, `get_issue`, `create_issue`), argv-only,
+  live-mount allowlist, remote recorded by `skybox`. Never add
+  `gh_api`/`git(args)` or a shell to it. → D12, D21
 - The MCP surface may expose live exports read-only (`skybox://exports`); never
   turn that into a tool or a write path. → D12, D20
 - `skybox` opens the chat and forwards no arguments to OpenCode; `skybox

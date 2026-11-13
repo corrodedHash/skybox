@@ -31,7 +31,7 @@ license=('MIT')
 depends=('opencode' 'curl' 'git')
 makedepends=('cargo')
 optdepends=(
-    'github-cli: create pull requests from the agent through the capability bridge'
+    'github-cli: open pull requests and read or create issues from the agent through the capability bridge'
     'openssh: push capability branches over SSH remotes'
 )
 # `skybox vm` is x86_64-only for now: the crate hardcodes qemu-system-x86_64
