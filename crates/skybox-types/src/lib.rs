@@ -54,6 +54,7 @@ pub enum Egress {
 pub enum Field {
     Repo,
     Branch,
+    Base,
     Title,
     Body,
     IssueNumber,
@@ -110,12 +111,15 @@ pub static OPEN_PR: &Capability = &Capability {
         "there); `origin` is the remote recorded when the export was created; ",
         "the branch starts with feat/, fix/, docs/, chore/, refactor/, test/, ",
         "perf/, build/, ci/ or style/; it is not the default branch; and it does ",
-        "not already exist on the remote at a different commit. The bridge ",
-        "pushes with the human's SSH credentials and creates the pull request ",
-        "with their `gh` login. Returns the pull-request URL."
+        "not already exist on the remote at a different commit. `base` is ",
+        "optional: it must be an existing branch on the recorded remote and ",
+        "defaults to the default branch; pass the parent branch to open a ",
+        "stacked pull request. The base is never pushed. The bridge pushes ",
+        "with the human's SSH credentials and creates the pull request with ",
+        "their `gh` login. Returns the pull-request URL."
     ),
     egress: &[Egress::GitPushSsh, Egress::GithubApi],
-    outbound: &[Field::Branch, Field::Title, Field::Body],
+    outbound: &[Field::Branch, Field::Base, Field::Title, Field::Body],
     schema: open_pr_schema,
     annotations: open_pr_annotations,
 };
@@ -190,6 +194,11 @@ fn open_pr_schema() -> Value {
             "branch": {
                 "type": "string",
                 "description": "Local branch to push. It must exist as a local ref in the exported checkout (a branch checked out only in a worktree is fine), use an allowed prefix, and not be the default branch.",
+                "maxLength": limits::MAX_BRANCH,
+            },
+            "base": {
+                "type": "string",
+                "description": "Existing branch on the remote to target (the `gh pr create --base` branch). Defaults to the default branch. Pass the parent branch to open a stacked pull request; the base is never pushed.",
                 "maxLength": limits::MAX_BRANCH,
             },
             "title": {
@@ -328,6 +337,18 @@ mod tests {
         let schema = (OPEN_PR.schema)();
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["required"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            schema["properties"]["base"]["maxLength"],
+            json!(limits::MAX_BRANCH)
+        );
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "base"),
+            "base is optional"
+        );
     }
 
     #[test]
@@ -379,6 +400,8 @@ mod tests {
         assert!(description.contains("does not need to be checked out"));
         assert!(description.contains("feat/"));
         assert!(description.contains("recorded when the export was created"));
+        assert!(description.contains("stacked"));
+        assert!(description.contains("never pushed"));
     }
 
     #[test]

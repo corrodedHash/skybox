@@ -905,3 +905,56 @@ labels/assignees/editing (more manifest fields and policy), or GitHub Projects
 `crates/skybox-egress/src/lib.rs` (`issue_list`, `issue_view`, `issue_create`),
 `crates/skybox-bridge/src/main.rs` (dispatch), `README.md` "Capabilities",
 `crates/skybox-egress/tests/fake_tools.rs`.
+
+---
+
+## D22 — `open_pr` takes an optional base branch, any existing branch on the recorded remote
+
+**Status:** accepted 2026-11-27, `pkgver 1.10.0` · **Superseded by:** none
+
+**Decision:** `open_pr` accepts an optional `base`. Without it the target is the
+default branch, as before. With it, the name must pass the same ref-safety and
+`git check-ref-format --branch` checks as a head, differ from `branch`, and
+exist as a head on the recorded remote (`git ls-remote --heads`); the bridge
+never pushes it. The head-branch prefix rule does not apply to a base, and the
+default branch is a valid base. `pr_list` filters on `--head` and `--base`, so
+the same head can have one reused PR per target. `base` is copied to the audit
+record; it is not stored anywhere else.
+
+**Why:**
+
+- **Stacks need the target at creation time.** The bridge already pushes a
+  branch and creates one PR; without `base`, every PR targets the default
+  branch and a child can only be retargeted later by a human. That is not a
+  supported agent workflow.
+- **It is not new scope.** A PR only proposes a merge: it does not write the
+  base branch, and GitHub requires the base to exist already. The remote is
+  still the one recorded at export time and the agent already has push access
+  to create the head there. Branch protection and human review remain the gate
+  on what lands.
+- **The prefix rule is about the pushed ref, not about review destinations.**
+  It keeps agent-created heads named for review. Applying it to bases would
+  block legitimate stacks off `develop` or a release branch without protecting
+  anything: the base is never written by the bridge.
+- **Idempotence has to include the base.** An open PR for the same head but a
+  different target is not the requested PR. Filtering the list on both fields
+  keeps a second call with the same target returning the same URL and lets a
+  different target create its own PR.
+
+**Rejected:** restricting bases to the allowed prefixes (no security gain, and
+it blocks stacks off non-prefixed branches); accepting a commit SHA or a full
+`refs/...` as `base` (`gh --base` names a branch; the existence probe would
+miss it); remembering a parent PR and retargeting it (`gh pr edit`, state, and a
+second write verb); creating a whole stack in one call (each push and PR is a
+separate audited capability call).
+
+**Would change if:** GitHub stops retargeting children when the base branch is
+deleted, stacked PRs need atomic multi-PR operations, or branch protection
+differences make arbitrary existing bases unsafe in practice.
+
+**Evidence:** `crates/skybox-types/src/lib.rs` (manifest, `Field::Base`),
+`crates/skybox-policy/src/branch.rs` (`validate_base`),
+`crates/skybox-egress/src/lib.rs` (`ls_remote_branch`, `pr_list`, `pr_create`),
+`crates/skybox-bridge/src/main.rs` (`open_pr`, audit), `README.md`
+"Capabilities", `crates/skybox-egress/tests/fake_tools.rs`, the bridge
+fake-tool tests.

@@ -105,6 +105,18 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] `create_issue` refuses a blank or multi-line title; `list_issues` refuses
       `state` outside open/closed/all and `limit` outside 1–100.
 
+## `1.10.0` — explicit PR base
+
+- [ ] With `skybox --bridge`, `open_pr` on `feat/child` with `base` set to an
+      already-pushed `feat/parent` opens the PR against `feat/parent` (not the
+      default branch); a second call with the same head and base returns the
+      same URL.
+- [ ] `open_pr` refuses an explicit base that does not exist on the recorded
+      remote, one equal to `branch`, and a malformed base, without pushing the
+      head; omitting `base` still targets the default branch.
+- [ ] An open PR for the same head with a different base is not reused: the
+      call creates (or finds) the PR for the requested base.
+
 ## Untested paths
 
 - [ ] **Mount propagation.** The unit runs in its own mount namespace; a

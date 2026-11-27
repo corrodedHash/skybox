@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "skybox-bridge"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "rustix",
  "serde_json",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "skybox-cli"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "hex",
  "rustix",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "skybox-egress"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde_json",
  "skybox-policy",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "skybox-mcp"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde_json",
  "skybox-policy",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "skybox-policy"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde_json",
  "skybox-types",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "skybox-proto"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "skybox-types"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde_json",
 ]

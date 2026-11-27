@@ -204,7 +204,7 @@ four narrow verbs through it:
 
 ```text
 opencode server (opencode-agent)
-  └─ MCP tools: open_pr(repo, branch, title, body)
+  └─ MCP tools: open_pr(repo, branch, title, body, base?)
                 list_issues(repo, state, limit)
                 get_issue(repo, number)
                 create_issue(repo, title, body)
@@ -259,9 +259,15 @@ For every verb the bridge:
    `style/`, and differ from the default branch;
 5. refuses a branch that already exists on the remote at a different commit
    (it will not update or force-push someone else's branch);
-6. pushes with argv only — no shell, no force, hooks disabled, no submodule
-   recursion, `GIT_TERMINAL_PROMPT=0` — then runs `gh pr create` with a bounded
-   title/body.
+6. accepts an optional `base`, the branch the PR targets. It must be a valid
+   branch name, differ from `branch`, and already exist on the recorded remote
+   — the bridge probes it with `git ls-remote --heads` and never pushes it.
+   Without `base`, the target is the default branch. Any existing branch on
+   the remote is allowed (no prefix rule): this is how an agent opens a
+   **stacked** PR against a parent `feat/` branch;
+7. pushes with argv only — no shell, no force, hooks disabled, no submodule
+   recursion, `GIT_TERMINAL_PROMPT=0` — then runs `gh pr create --head
+   <branch> --base <base>` with a bounded title/body.
 
 The issue verbs use the same recorded remote and never run `git`:
 
@@ -276,8 +282,13 @@ The issue verbs use the same recorded remote and never run `git`:
   non-blank line; the body is Markdown, bounded, and sent on stdin.
 
 `open_pr` returns `{"url": "https://github.com/…/pull/N"}`. If an open PR
-already exists for the branch, it returns that URL instead of creating a
-duplicate.
+already exists for the same head and base, it returns that URL instead of
+creating a duplicate.
+
+For a stack, push the parent branch first, then call `open_pr` for the child
+with `base` set to the parent. GitHub retargets the child onto the parent's base
+when the parent branch is deleted after its PR merges; if the parent is
+squashed, the child may still need a rebase before review.
 
 The shim also serves one read-only MCP resource, `skybox://exports`. Its JSON
 lists the same live exports as `skybox list`: project name, agent-side path, and
