@@ -22,7 +22,9 @@ pub struct OpenPrPlan {
     pub remote: GithubSshRemote,
     /// Branch to push; already checked against the prefix and default rules.
     pub branch: String,
-    /// Default branch of the remote repository (`gh pr create --base`).
+    /// Branch the PR targets (`gh pr create --base`): the default branch, or
+    /// an existing branch on the recorded remote for a stacked PR. Never
+    /// pushed.
     pub base: String,
     /// Commit the branch pointed at when the plan was built.
     pub commit: String,

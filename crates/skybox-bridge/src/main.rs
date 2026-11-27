@@ -56,9 +56,9 @@ use skybox_policy::{
     check_git_identity, check_title, choose_default_branch, find_export_mount, find_issue_url,
     is_pull_request_url, normalize_path, parse_config_pairs, parse_github_remote,
     parse_issue_limit, parse_issue_number, parse_issue_state, read_mountinfo,
-    reject_local_url_rewrites, resolve_export, text_value, validate_branch_with_ref_check,
-    CreateIssuePlan, GetIssuePlan, IssueListPlan, Mount, OpenPrPlan, Refusal, MAX_BODY, MAX_BRANCH,
-    MAX_REPO, MAX_TITLE, MAX_URL,
+    reject_local_url_rewrites, resolve_export, text_value, validate_base_with_ref_check,
+    validate_branch_with_ref_check, CreateIssuePlan, GetIssuePlan, IssueListPlan, Mount,
+    OpenPrPlan, Refusal, MAX_BODY, MAX_BRANCH, MAX_REPO, MAX_TITLE, MAX_URL,
 };
 use skybox_proto::{
     error, parse_frame, read_frame, result, tool_failure, tool_success, write_frame,
@@ -737,6 +737,7 @@ fn handle_request_with(
 const AUDIT_ARGUMENTS: &[(&str, usize)] = &[
     ("repo", MAX_REPO),
     ("branch", MAX_BRANCH),
+    ("base", MAX_BRANCH),
     ("title", MAX_TITLE),
     ("state", 16),
 ];
@@ -891,7 +892,7 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
     let Some(arguments) = arguments.as_object() else {
         return Err(Refusal::refused("arguments must be an object").into());
     };
-    reject_unknown(arguments, &["repo", "branch", "title", "body"])?;
+    reject_unknown(arguments, &["repo", "branch", "base", "title", "body"])?;
 
     let repo = repo_argument(arguments)?;
     let branch = text_value(
@@ -899,6 +900,10 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
         "branch",
         MAX_BRANCH,
     )?;
+    let requested_base = match arguments.get("base") {
+        Some(value) => Some(text_value(value, "base", MAX_BRANCH)?),
+        None => None,
+    };
     let title = text_value(
         arguments.get("title").unwrap_or(&Value::Null),
         "title",
@@ -937,7 +942,22 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
         context.source_uid,
     )?;
 
-    let base = default_branch(&top)?;
+    let base = match &requested_base {
+        Some(base) => {
+            let ref_check = match skybox_egress::git(
+                &top,
+                &["check-ref-format", "--branch", base.as_str()],
+                None,
+                CHECK_REF_TIMEOUT,
+            ) {
+                Ok(output) => output.success(),
+                Err(err) => return Err(Refusal::refused(err.to_string()).into()),
+            };
+            validate_base_with_ref_check(base, &branch, ref_check)?;
+            base.clone()
+        }
+        None => default_branch(&top)?,
+    };
     let ref_check = match skybox_egress::git(
         &top,
         &["check-ref-format", "--branch", branch.as_str()],
@@ -1019,6 +1039,33 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
         title,
         body,
     };
+
+    // A base is only a target: it is never pushed. An explicit one must
+    // already exist on the recorded remote, so a typo or a stack whose parent
+    // was not pushed yet fails before the head branch leaves the machine.
+    if requested_base.is_some() {
+        let listing = skybox_egress::ls_remote_branch(&plan, &plan.base)
+            .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
+        if !listing.success() {
+            return Err(Refusal::refused(format!(
+                "could not read the remote: {}",
+                listing.detail()
+            ))
+            .into());
+        }
+        let reference = format!("refs/heads/{}", plan.base);
+        let exists = listing.stdout.lines().any(|line| {
+            line.split_once('\t')
+                .is_some_and(|(_, name)| name.trim() == reference)
+        });
+        if !exists {
+            return Err(Refusal::refused(format!(
+                "base branch does not exist on the remote: {}",
+                plan.base
+            ))
+            .into());
+        }
+    }
 
     let listing = skybox_egress::ls_remote(&plan)
         .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
@@ -1973,7 +2020,15 @@ git)
         *"rev-parse --verify --quiet refs/remotes/origin/main"*) exit 0 ;;
         *"rev-parse --verify --quiet"*) exit 1 ;;
         *"rev-parse --verify refs/heads/"*) printf '%s\n' "$FAKE_BRIDGE_COMMIT" ;;
-        *"ls-remote"*) exit 0 ;;
+        *"ls-remote"*)
+            case "$args" in
+                *"refs/heads/$FAKE_BRIDGE_BASE"*)
+                    if [ -n "$FAKE_BRIDGE_BASE" ]; then
+                        printf '%s\trefs/heads/%s\n' "$FAKE_BRIDGE_COMMIT" "$FAKE_BRIDGE_BASE"
+                    fi
+                    ;;
+            esac
+            exit 0 ;;
         *"push"*) exit 0 ;;
         *) exit 1 ;;
     esac
@@ -2147,6 +2202,123 @@ esac
             target.to_string_lossy().into_owned(),
             "the audit keeps the agent-side path"
         );
+    }
+
+    #[test]
+    fn an_explicit_base_must_exist_on_the_remote() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let bin = base.join("bin");
+        write_fake_tools(&bin);
+
+        let home = base.join("home");
+        let project = home.join("project");
+        let coding = base.join("coding");
+        let target = coding.join("project");
+        fs::create_dir_all(project.join(".git/objects/info")).unwrap();
+        fs::create_dir_all(project.join(".git/refs/heads")).unwrap();
+        fs::write(project.join(".git/config"), "").unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let source = fs::canonicalize(&project).unwrap();
+        let gitdir = source.join(".git");
+
+        let mountinfo = base.join("mountinfo");
+        fs::write(
+            &mountinfo,
+            format!(
+                "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
+                 2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
+                home = home.display(),
+                project = project.display(),
+                target = target.display(),
+            ),
+        )
+        .unwrap();
+
+        let origins_path = base.join("origins");
+        fs::create_dir(&origins_path).unwrap();
+        let origins_fd = open_dir(&origins_path);
+        write_record(
+            &origins_path.join("project"),
+            &json!({"source": source, "remote": FAKE_REMOTE}),
+        );
+
+        let fake = FakePath::install(
+            &bin,
+            vec![
+                ("FAKE_BRIDGE_TOP", source.clone().into_os_string()),
+                ("FAKE_BRIDGE_GITDIR", gitdir.clone().into_os_string()),
+                ("FAKE_BRIDGE_REMOTE", OsString::from(FAKE_REMOTE)),
+                ("FAKE_BRIDGE_COMMIT", OsString::from(FAKE_COMMIT)),
+                ("FAKE_BRIDGE_URL", OsString::from(FAKE_URL)),
+            ],
+        );
+
+        let context = Context {
+            projects_root: coding.clone(),
+            peer_uid: geteuid().as_raw(),
+            source_uid: geteuid().as_raw(),
+            origins_fd,
+            mountinfo,
+        };
+        let audit_path = base.join("audit.log");
+        let mut audit = Audit::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&audit_path)
+                .unwrap(),
+        );
+        let mut log = Vec::new();
+        let request = |id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_pr",
+                    "arguments": {
+                        "repo": target,
+                        "branch": "feat/thing",
+                        "base": "feat/parent",
+                        "title": "A title",
+                        "body": "A body\n",
+                    },
+                },
+            })
+        };
+
+        let response = handle_request(&context, &mut audit, &mut log, &request(12)).unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            "base branch does not exist on the remote: feat/parent"
+        );
+
+        // The parent branch is pushed (here: made visible on the fake remote).
+        env::set_var("FAKE_BRIDGE_BASE", "feat/parent");
+        let response = handle_request(&context, &mut audit, &mut log, &request(13)).unwrap();
+        env::remove_var("FAKE_BRIDGE_BASE");
+        drop(fake);
+
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            format!("{{\"url\":\"{FAKE_URL}\"}}")
+        );
+
+        let audit = fs::read_to_string(&audit_path).unwrap();
+        let records: Vec<Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["ok"], false);
+        assert_eq!(records[0]["base"], "feat/parent");
+        assert_eq!(records[1]["ok"], true);
+        assert_eq!(records[1]["base"], "feat/parent");
+        assert_eq!(records[1]["url"], FAKE_URL);
     }
 
     #[test]

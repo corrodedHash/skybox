@@ -23,7 +23,8 @@ pub mod remote;
 pub mod text;
 
 pub use branch::{
-    branch_name_is_safe, choose_default_branch, validate_branch, validate_branch_with_ref_check,
+    branch_name_is_safe, choose_default_branch, validate_base, validate_base_with_ref_check,
+    validate_branch, validate_branch_with_ref_check,
 };
 pub use export::{
     check_git_identity, find_export_mount, host_export_root, live_export_sources, live_exports,

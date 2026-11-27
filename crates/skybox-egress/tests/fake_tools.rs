@@ -11,8 +11,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use skybox_egress::{
-    auth_status, gh, git, issue_create, issue_list, issue_view, ls_remote, pr_create, pr_list,
-    push, EgressError, GIT_SAFE_OPTS,
+    auth_status, gh, git, issue_create, issue_list, issue_view, ls_remote, ls_remote_branch,
+    pr_create, pr_list, push, EgressError, GIT_SAFE_OPTS,
 };
 use skybox_policy::{
     CreateIssuePlan, GetIssuePlan, GithubSshRemote, IssueListPlan, IssueState, OpenPrPlan,
@@ -314,6 +314,20 @@ fn ls_remote_uses_the_plan_remote() {
 }
 
 #[test]
+fn ls_remote_branch_probes_the_requested_base() {
+    let tools = FakeTools::new();
+    let output = ls_remote_branch(&plan(), "feat/parent").unwrap();
+    assert!(output.success());
+    let argv = tools.argv();
+    tools.assert_program(&argv, "git");
+    assert_eq!(
+        &argv[1..],
+        expected_git_argv(&["ls-remote", "--heads", REMOTE_URL, "refs/heads/feat/parent",])
+            .as_slice()
+    );
+}
+
+#[test]
 fn auth_status_is_pinned_to_github() {
     let tools = FakeTools::new();
     let output = auth_status().unwrap();
@@ -339,6 +353,8 @@ fn pr_list_argv_is_exact() {
             "owner/repo",
             "--head",
             "feat/thing",
+            "--base",
+            "main",
             "--state",
             "open",
             "--limit",
@@ -355,6 +371,7 @@ fn pr_create_puts_the_title_in_argv_and_the_body_only_on_stdin() {
     let mut plan = plan();
     plan.title = "A title with spaces".to_owned();
     plan.body = "First line\nSecond line\n".to_owned();
+    plan.base = "feat/parent".to_owned();
 
     let output = pr_create(&plan).unwrap();
     assert!(output.success());
@@ -371,7 +388,7 @@ fn pr_create_puts_the_title_in_argv_and_the_body_only_on_stdin() {
             "--head",
             "feat/thing",
             "--base",
-            "main",
+            "feat/parent",
             "--title=A title with spaces",
             "--body-file",
             "-",

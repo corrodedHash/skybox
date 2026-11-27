@@ -76,6 +76,46 @@ fn invalid_branch(branch: &str) -> Refusal {
     Refusal::refused(format!("invalid branch name: {branch:?}"))
 }
 
+/// Validate a pull-request base without the `git check-ref-format` step.
+///
+/// Unlike the head branch, an explicit base is never pushed: it only has to
+/// exist on the recorded remote. The default branch is therefore allowed and
+/// the head-branch prefix convention does not apply.
+pub fn validate_base(base: &str, head: &str) -> Result<(), Refusal> {
+    validate_base_checks(base, head, None)
+}
+
+/// Validate a pull-request base, including the bridge's
+/// `git check-ref-format --branch` result.
+pub fn validate_base_with_ref_check(
+    base: &str,
+    head: &str,
+    ref_format_ok: bool,
+) -> Result<(), Refusal> {
+    validate_base_checks(base, head, Some(ref_format_ok))
+}
+
+fn validate_base_checks(
+    base: &str,
+    head: &str,
+    ref_format_ok: Option<bool>,
+) -> Result<(), Refusal> {
+    if base.chars().count() > MAX_BRANCH {
+        return Err(Refusal::refused("base branch is too long"));
+    }
+    if !branch_name_is_safe(base) || ref_format_ok == Some(false) {
+        return Err(Refusal::refused(format!(
+            "invalid base branch name: {base:?}"
+        )));
+    }
+    if base == head {
+        return Err(Refusal::refused(
+            "a pull request cannot target its own branch",
+        ));
+    }
+    Ok(())
+}
+
 /// The default branch from the bridge's git probes.
 ///
 /// `symbolic_ref` is the stdout of
@@ -169,6 +209,36 @@ mod tests {
     fn uses_the_git_ref_check_result() {
         let refusal = validate_branch_with_ref_check("feat/ok", "main", false).unwrap_err();
         assert!(refusal.message.starts_with("invalid branch name:"));
+    }
+
+    #[test]
+    fn a_base_may_be_the_default_or_any_safe_existing_name() {
+        validate_base("main", "feat/child").unwrap();
+        validate_base("develop", "feat/child").unwrap();
+        validate_base("release/2.0", "fix/child").unwrap();
+        validate_base_with_ref_check("feat/parent", "feat/child", true).unwrap();
+    }
+
+    #[test]
+    fn a_base_cannot_be_the_head() {
+        let refusal = validate_base("feat/same", "feat/same").unwrap_err();
+        assert_eq!(
+            refusal.message,
+            "a pull request cannot target its own branch"
+        );
+    }
+
+    #[test]
+    fn a_base_is_a_safe_ref_but_has_no_prefix_rule() {
+        for base in ["-main", "/main", "main/", "ma..in", "main@{x}", "ma in", ""] {
+            assert!(
+                validate_base(base, "feat/child").is_err(),
+                "{base:?} was accepted"
+            );
+        }
+        validate_base("main", "feat/child").unwrap();
+        let refusal = validate_base_with_ref_check("feat/ok", "feat/child", false).unwrap_err();
+        assert!(refusal.message.starts_with("invalid base branch name:"));
     }
 
     #[test]

@@ -381,9 +381,15 @@ pub fn push(plan: &OpenPrPlan) -> Result<Output, EgressError> {
     )
 }
 
-/// Probe the branch on the recorded remote (`git ls-remote --heads`).
+/// Probe the head branch on the recorded remote (`git ls-remote --heads`).
 pub fn ls_remote(plan: &OpenPrPlan) -> Result<Output, EgressError> {
-    let reference = format!("refs/heads/{}", plan.branch);
+    ls_remote_branch(plan, &plan.branch)
+}
+
+/// Probe one branch on the recorded remote, for the head and for an explicit
+/// base.
+pub fn ls_remote_branch(plan: &OpenPrPlan, branch: &str) -> Result<Output, EgressError> {
+    let reference = format!("refs/heads/{branch}");
     git(
         &plan.top,
         &[
@@ -407,7 +413,7 @@ pub fn auth_status() -> Result<Output, EgressError> {
     )
 }
 
-/// Look for an open pull request for the plan's branch.
+/// Look for an open pull request for the plan's branch/base pair.
 pub fn pr_list(plan: &OpenPrPlan) -> Result<Output, EgressError> {
     let slug = plan.slug();
     gh(
@@ -418,6 +424,8 @@ pub fn pr_list(plan: &OpenPrPlan) -> Result<Output, EgressError> {
             slug.as_str(),
             "--head",
             plan.branch.as_str(),
+            "--base",
+            plan.base.as_str(),
             "--state",
             "open",
             "--limit",
@@ -555,6 +563,7 @@ mod tests {
 
         // `repo` is an agent-side path and never leaves the machine.
         assert!(OPEN_PR.outbound.contains(&Field::Branch));
+        assert!(OPEN_PR.outbound.contains(&Field::Base));
         assert!(OPEN_PR.outbound.contains(&Field::Title));
         assert!(OPEN_PR.outbound.contains(&Field::Body));
         assert!(!OPEN_PR.outbound.contains(&Field::Repo));

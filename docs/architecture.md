@@ -214,6 +214,7 @@ variant, and a test fails if a declared variant has no implementation.
 |---|---|---|---|---|
 | `repo` (agent-side path) | agent | request memory; audit log | — (local only) | — |
 | `branch` | agent | request memory; git ref | `git push` refspec, `gh --head` | recorded remote, `github.com` |
+| `base` (optional) | agent | request memory; audit log | `gh pr create --base` | `github.com` |
 | commits | the export | `.git` in the export | `git push` | recorded remote |
 | `title`, `body` | agent | request memory; audit log (`title` only) | `gh pr create` / `gh issue create` | `github.com` |
 | issue `number`, `state`, `limit` | agent | request memory; audit log | `gh issue list/view/create` argv | `github.com` |
