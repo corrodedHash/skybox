@@ -958,3 +958,39 @@ differences make arbitrary existing bases unsafe in practice.
 `crates/skybox-bridge/src/main.rs` (`open_pr`, audit), `README.md`
 "Capabilities", `crates/skybox-egress/tests/fake_tools.rs`, the bridge
 fake-tool tests.
+
+---
+
+## D23 — The chat client is a child, so terminal cwd tracking stays on the host path
+
+**Status:** accepted 2026-12-06, `pkgver 1.11.0` · **Superseded by:** none
+
+**Decision:** `skybox` spawns `opencode` and waits instead of `exec`ing it. The
+`skybox` process stays the terminal's foreground process-group leader; its cwd
+is the human's project directory, while the client `chdir()`s into the export.
+
+**Why:**
+
+- **New-window cwd is the foreground process group.** Alacritty's
+  `SpawnNewInstance` (`Ctrl+Shift+N`) reads `/proc/<pgid>/cwd` for the group
+  leader. After `exec`, that leader *was* OpenCode in the read-only agent-side
+  mount, so a new window opened somewhere the human could not write.
+- **The client's `chdir()` is load-bearing.** OpenCode must operate on the
+  agent-side path; changing what it receives would break the server-side path
+  contract. A parent that keeps the host cwd separates the two facts without
+  touching that contract.
+- **`exec` was only an optimization.** Nothing required the same PID: the bridge
+  already keys off `skybox`'s PID, which does not change when it stays alive,
+  and terminal signals reach the whole foreground group.
+
+**Rejected:** `window.working_directory` in Alacritty (global, and loses "open
+where I am"); emitting OSC 7 from a wrapper (Alacritty uses `/proc`, not the
+terminal's notion of cwd); making the client keep the host cwd (it would send
+paths the agent cannot resolve); patching the client or the terminal.
+
+**Would change if:** terminal clients stop deriving new-window cwd from the
+foreground process group, or OpenCode stops `chdir()`ing into its directory
+argument.
+
+**Evidence:** `crates/skybox-cli/src/main.rs` (`run_opencode`,
+`ignore_terminal_interrupts`), `README.md` "Components".

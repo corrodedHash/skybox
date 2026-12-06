@@ -47,6 +47,9 @@ One line each; the ID is where the reasoning is.
   turn that into a tool or a write path. → D12, D20
 - `skybox` opens the chat and forwards no arguments to OpenCode; `skybox
   opencode …` is the explicit agent-side CLI, run as `opencode-agent`. → D16
+- The chat client is a child, not an `exec`: `skybox` stays the foreground
+  process-group leader so terminal cwd tracking (Alacritty `Ctrl+Shift+N`) stays
+  on the host path while OpenCode chdirs into the export. → D23
 - Remote egress lives only in `skybox-egress`, and only `skybox-bridge` may
   depend on it. `skybox` may run local host commands but must not depend on the
   egress crate; `skybox-mcp` and `skybox-policy` stay free of egress and
