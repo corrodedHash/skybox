@@ -994,3 +994,86 @@ argument.
 
 **Evidence:** `crates/skybox-cli/src/main.rs` (`run_opencode`,
 `ignore_terminal_interrupts`), `README.md` "Components".
+
+---
+
+## D24 — PR updates are scoped by provenance, and `allow-pr` is the human's grant
+
+**Status:** accepted 2026-12-06, `pkgver 1.12.0` · **Superseded by:** none
+
+**Decision:** `open_pr` may fast-forward a branch when the remote head is the
+commit the bridge last pushed, or when the branch is the head of an open PR the
+human explicitly granted with `skybox allow-pr <number> [project]`; every push
+is non-force. A new `edit_pr(repo, number, title?, body?, base?)` edits only a
+PR the bridge opened, or one the human granted. The bridge records pushed
+commits and opened PRs, and `allow-pr` records grants, in the human-owned state
+directory `$XDG_STATE_HOME/skybox` (`0700`, files `0600`). `allow-pr --list` and
+`--remove` list and revoke grants. A grant permits `edit_pr` and non-force
+fast-forward pushes to that PR's head; it never permits a force-push or the
+default branch (read from `git ls-remote --symref <recorded-remote> HEAD`, not
+from the export's writable `origin/HEAD`). A granted branch is deliberately
+**not** recorded as bridge-owned, so revoking the grant removes the push
+authority.
+
+**Why:**
+
+- **Provenance is enforceable; a session is not.** The agent and the MCP shim
+  share the `opencode-agent` uid, the agent can connect to the bridge socket
+  directly, and every bridge accepts any process with that uid. A request field
+  claiming a session or a bot is self-asserted. The bridge *can*, however,
+  remember which branches it pushed and which PRs it created, because it is the
+  only process that can write to the remote. D12 already rejects per-session
+  tokens for exactly this reason.
+- **The old "different commit" rule was both too strict and too weak.** It
+  refused a second push to the bridge's own branch, so an agent could never
+  update its PR; relaxing it to any branch at all would let the agent append to
+  a human's branch. Remembering the pushed commit keeps the useful half
+  (fast-forward the branch the bridge created) and refuses the rest. The grant
+  is the second, explicit half: the human names a PR whose branch the agent may
+  also append to. The push is non-force, so even a stale record or a grant
+  cannot rewrite history.
+- **Metadata edits are a separate capability from pushing.** `gh pr edit` can
+  retitle any PR the human can see; `gh_api(args)` would be unbounded authority
+  (D12). A fixed verb with closed fields, a fixed JSON read, an open-state
+  check, a same-repository check and a recorded-remote lookup makes each
+  outbound field reviewable, the same reasoning as D21/D22.
+- **A durable, revocable grant is the "must be accepted" mechanism.** A
+  per-call approval queue would need a TTY the detached bridge does not have and
+  would turn every edit into a prompt. An explicit `allow-pr` is the human
+  accepting *that PR* once, for both its metadata and non-force appends to its
+  head branch, and it can be revoked. The state is in the human's home, so the
+  agent cannot grant itself anything; `.git` is inside the export and
+  agent-writable, and `coding/.bridges/` is cleared at boot. Revocation works
+  because a granted branch never becomes a bridge-owned push record: the grant
+  is checked on every push.
+- **The state directory must persist, the bridge directory must not.** A
+  provenance record that dies at reboot would make every PR un-updatable until
+  the human recreated a branch. `$XDG_STATE_HOME/skybox` survives; the socket,
+  origin snapshot and audit log stay under `coding/.bridges/<uid>/` and remain
+  per-boot. A failed record write fails safe: the next update sees a stale
+  commit and refuses rather than writing an unproven branch.
+
+**Rejected:** session- or bot-scoped PR permissions (not expressible: shared
+uid, direct socket, no session identity); a repository-wide `gh pr edit` or
+`gh_api(args)` verb (arbitrary authority); per-call human approval through the
+bridge (no TTY, and the grant already expresses acceptance); letting a grant
+force-push or push the default branch (a grant is non-force appends to one
+branch); storing provenance or grants in `.git` (agent-writable) or
+`coding/.bridges/` (cleared at boot); allowing a branch update whenever the
+local commit descends from the remote head (that would let the agent append to
+a human's branch without the human granting it); making a granted branch
+bridge-owned so a revocation leaves a push record behind.
+
+**Would change if:** a per-session OS user/server appears (the
+`containers-vs-os-user.md` direction), GitHub grows per-PR credentials, or a
+human-facing approval channel on the bridge becomes cheap enough to use per
+call. Then the provenance record and the grant could shrink to a narrower
+authority instead of replacing it.
+
+**Evidence:** `crates/skybox-types/src/lib.rs` (`EDIT_PR`), `crates/skybox-state`
+(`push`, `pr`, `allow` records), `crates/skybox-policy/src/pr.rs` and
+`branch.rs` (`validate_granted_branch`), `crates/skybox-egress/src/lib.rs`
+(`pr_view`, `pr_edit`, `pr_list_head`, `ls_remote_branch_at`),
+`crates/skybox-bridge/src/main.rs` (`open_pr` update, `granted_pr`, `edit_pr`),
+`crates/skybox-cli/src/main.rs` (`allow-pr`), `README.md` "Capabilities", the
+fake-tool, grant-flow and state tests.

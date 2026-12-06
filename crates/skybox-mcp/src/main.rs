@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn every_manifest_tool_name_is_forwarded() {
-        for name in ["list_issues", "get_issue", "create_issue"] {
+        for name in ["edit_pr", "list_issues", "get_issue", "create_issue"] {
             let client = FakeClient::ok(json!({
                 "content": [{"type": "text", "text": "ok"}],
                 "isError": false,

@@ -40,9 +40,15 @@ One line each; the ID is where the reasoning is.
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11
 - Capability calls go through `skybox-bridge` only: validated verbs
-  (`open_pr`, `list_issues`, `get_issue`, `create_issue`), argv-only,
-  live-mount allowlist, remote recorded by `skybox`. Never add
-  `gh_api`/`git(args)` or a shell to it. → D12, D21
+  (`open_pr`, `edit_pr`, `list_issues`, `get_issue`, `create_issue`), argv-only,
+  live-mount allowlist, remote recorded by `skybox`. `open_pr` updates only
+  branches whose remote head is the commit the bridge pushed, or the head of a
+  PR the human granted with `skybox allow-pr`; a granted branch is updated
+  non-force and is not recorded as bridge-owned, so revoking the grant revokes
+  the push. `edit_pr` only touches PRs the bridge opened or the human granted.
+  Provenance and grants live in `$XDG_STATE_HOME/skybox` (human-owned, `0700`),
+  never in `.git` or an agent-writable path. Never add `gh_api`/`git(args)` or a
+  shell to it. → D12, D21, D24
 - The MCP surface may expose live exports read-only (`skybox://exports`); never
   turn that into a tool or a write path. → D12, D20
 - `skybox` opens the chat and forwards no arguments to OpenCode; `skybox

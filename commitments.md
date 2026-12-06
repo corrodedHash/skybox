@@ -117,6 +117,28 @@ Anything without a test or a date is a wish, and wishes start as a question in
 - [ ] An open PR for the same head with a different base is not reused: the
       call creates (or finds) the PR for the requested base.
 
+## `1.12.0` — PR updates and explicit grants
+
+- [ ] `open_pr` on `feat/x` creates the branch and PR; a second call after a
+      new local commit fast-forwards the same branch and returns the same PR
+      URL. A branch whose remote head moved after the bridge pushed it is
+      refused, and the push is never forced.
+- [ ] `edit_pr` changes the title/body/base of a PR the bridge opened; it
+      refuses a PR the bridge did not open, a closed/merged PR, and a
+      cross-repository (fork) PR.
+- [ ] `skybox allow-pr <number>` (and `--list` / `--remove`) grants, shows and
+      revokes updates for that PR; after a grant the agent can `edit_pr` it and
+      `open_pr` can fast-forward its head branch, including a branch without an
+      agent prefix. The grant does not allow a force-push or the default
+      branch, and removing it stops the next push. A grant for another
+      repository's PR does not match.
+- [ ] `edit_pr` refuses a `base` that does not exist on the recorded remote or
+      equals the PR's head, without editing anything.
+- [ ] The state directory is `$XDG_STATE_HOME/skybox` (`0700`, files `0600`);
+      `coding/.bridges/` still holds only the sockets, origins and audit log.
+      With no state directory, `open_pr` creates a new branch but refuses to
+      update an existing one, and `edit_pr` is disabled.
+
 ## Untested paths
 
 - [ ] **Mount propagation.** The unit runs in its own mount namespace; a

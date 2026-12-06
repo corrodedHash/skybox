@@ -32,9 +32,11 @@ skybox-mcp (opencode-agent)                 no credential, no policy
   │  AF_UNIX, newline-delimited JSON-RPC, SO_PEERCRED
   ▼
 skybox-bridge (you)                         live-mount allowlist + recorded origin
+                                            + human-owned push/PR records and grants
   │  argv only, no shell
   ├──▶ git push  ── SSH ──▶ GitHub          commits + branch name
   ├──▶ gh pr create ─ HTTPS ▶ GitHub        title + body
+  ├──▶ gh pr edit ─ HTTPS ▶ GitHub          number + title/body/base
   └──▶ gh issue list/view/create ─ HTTPS ▶ GitHub
                                             number, title, body, state
 ```
@@ -66,7 +68,7 @@ thin `socat`:
 
 - `skybox-mcp` answers `initialize`, `ping`, `tools/list`, `resources/list`,
   `resources/read` and `prompts/list` itself. It always advertises the
-  capability manifest (`open_pr`, `list_issues`, `get_issue`, `create_issue`),
+  capability manifest (`open_pr`, `edit_pr`, `list_issues`, `get_issue`, `create_issue`),
   whether or not a bridge is listening. `resources/list` advertises one
   read-only resource, `skybox://exports`; `resources/read` builds its JSON from
   the shim's own mount table (`live_exports`), so an agent can discover the live
@@ -84,7 +86,13 @@ thin `socat`:
   removes a repository from the allowlist immediately, with no registration
   step. The remote is the snapshot `skybox` wrote to
   `.bridges/<uid>/origins/<mount-name>`, because `.git/config` is inside the
-  export and therefore agent-writable.
+  export and therefore agent-writable. The pushed-commit/PR records and the
+  `allow-pr` grants live in `$XDG_STATE_HOME/skybox`, in the human's home; the
+  agent cannot read or write them, and they survive the reboot that clears
+  `coding/`. An existing branch is updatable only when its remote head is the
+  recorded push, or an open PR for that head is in the `allow` records. A
+  granted branch is never turned into a push record: the grant is re-read on
+  every push, so `skybox allow-pr --remove` revokes the authority.
 
 The wire protocol between shim and bridge is the same JSON-RPC envelope as MCP,
 restricted to `ping` and `tools/call`. Keeping it line-delimited means both
@@ -102,11 +110,13 @@ crates/
                     no clock
   skybox-egress/    the only crate that names a remote destination or builds
                     git-push / gh command lines (PR and issue verbs)
+  skybox-state/     human-owned records: pushed commits, opened PRs, explicit
+                    grants; filesystem only, no policy or egress
   skybox-mcp/       bin: agent-side MCP shim (the capability manifest plus
                     read-only `skybox://exports`)
   skybox-bridge/    bin: human-side policy server
-  skybox-cli/       bin `skybox`: export, list and unmount exports, start the
-                    bridge, dispatch `opencode` and `vm`
+  skybox-cli/       bin `skybox`: export, list and unmount exports, grant PRs,
+                    start the bridge, dispatch `opencode` and `vm`
 ```
 
 `vm/` is a separate Cargo project, not a workspace member: bin `skybox-vm`
@@ -122,8 +132,9 @@ Dependency direction (an arrow means "may depend on"):
 types ──▶ proto ──▶ mcp ──▶ policy
   └────────────────────────▶ policy
 policy ──▶ egress
-bridge ──▶ policy, egress
-cli ──▶ policy
+state            (human-owned record files; no policy, egress or process)
+bridge ──▶ policy, egress, state
+cli ──▶ policy, state
 ```
 
 `skybox-mcp` may depend on the pure `skybox-policy` crate for the read-only
@@ -142,6 +153,7 @@ The load-bearing edges:
 | `skybox-types` | no | no | no |
 | `skybox-proto` | no | no | no |
 | `skybox-policy` | no | no | no |
+| `skybox-state` | no | no | no |
 | `skybox-egress` | — | yes, `git`/`gh` only | no (the child does) |
 | `skybox-mcp` | **no** | no | AF_UNIX client only |
 | `skybox-bridge` | yes | yes, via `skybox-egress` | AF_UNIX listener only |
@@ -173,7 +185,8 @@ binaries keep the property visible in `/usr/bin` and in `cargo tree`.
    `tools/list` output, the bridge dispatch, the documentation table and the
    egress tests all derive from it. Adding a verb is one deliberate change.
 5. **Plan, then execute.** The bridge validates and builds an immutable plan
-   per verb (`OpenPrPlan`, `IssueListPlan`, `GetIssuePlan`, `CreateIssuePlan`).
+   per verb (`OpenPrPlan`, `UpdatePrPlan`, `IssueListPlan`, `GetIssuePlan`,
+   `CreateIssuePlan`).
    The egress crate turns the plan into argv and runs it. A plan is data, so it
    can be logged and asserted on in tests.
 6. **No shell.** Every agent-supplied string is an argv element. There is no
@@ -189,7 +202,9 @@ pub enum Egress {
     GithubApi,    // PR/issue metadata to github.com through gh
 }
 
-pub enum Field { Repo, Branch, Title, Body, IssueNumber, IssueState, Limit }
+pub enum Field {
+    Repo, Branch, Base, Title, Body, IssueNumber, IssueState, Limit, PrNumber,
+}
 
 pub struct Capability {
     pub name: &'static str,            // "open_pr", "list_issues", ...
@@ -200,7 +215,7 @@ pub struct Capability {
 }
 
 pub static CAPABILITIES: &[&Capability] =
-    &[OPEN_PR, LIST_ISSUES, GET_ISSUE, CREATE_ISSUE];
+    &[OPEN_PR, EDIT_PR, LIST_ISSUES, GET_ISSUE, CREATE_ISSUE];
 ```
 
 `skybox-mcp` uses `name`/`description`/`schema` to answer `tools/list`; it never
@@ -214,10 +229,13 @@ variant, and a test fails if a declared variant has no implementation.
 |---|---|---|---|---|
 | `repo` (agent-side path) | agent | request memory; audit log | — (local only) | — |
 | `branch` | agent | request memory; git ref | `git push` refspec, `gh --head` | recorded remote, `github.com` |
-| `base` (optional) | agent | request memory; audit log | `gh pr create --base` | `github.com` |
+| `base` (optional) | agent | request memory; audit log; push/PR record | `gh pr create --base`, `gh pr edit --base` | `github.com` |
 | commits | the export | `.git` in the export | `git push` | recorded remote |
-| `title`, `body` | agent | request memory; audit log (`title` only) | `gh pr create` / `gh issue create` | `github.com` |
+| `title`, `body` | agent | request memory; audit log (`title` only) | `gh pr create` / `gh pr edit` / `gh issue create` | `github.com` |
+| PR `number` | agent | request memory; audit log | `gh pr view/edit` argv | `github.com` |
 | issue `number`, `state`, `limit` | agent | request memory; audit log | `gh issue list/view/create` argv | `github.com` |
+| pushed commit, opened PR | bridge | `$XDG_STATE_HOME/skybox/push`, `/pr` | never | local |
+| explicit grant | you (`skybox allow-pr`) | `$XDG_STATE_HOME/skybox/allow` | never | local |
 | SSH key, `gh` token | you | your home / keyring | read by `git`/`gh` children only | never read by our code |
 | audit record | bridge | `.bridges/<uid>/audit.log` | never | local |
 
@@ -231,7 +249,7 @@ These are the checks that keep the table true. They belong in `mise run test`
 or CI:
 
 - `cargo tree -p skybox-mcp --edges normal` must contain no `skybox-egress`,
-  `reqwest`, `hyper`, `rustls`, `openssl`, or `ureq`.
+  `skybox-state`, `reqwest`, `hyper`, `rustls`, `openssl`, or `ureq`.
 - A source check over `skybox-mcp` and `skybox-policy` rejects `Command::new`,
   `TcpStream`, `UdpSocket`, and `std::net`. `skybox-cli` may run local host
   commands, but a check rejects `skybox-egress`, HTTP/TLS crates, and any

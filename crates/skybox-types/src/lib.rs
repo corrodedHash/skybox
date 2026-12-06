@@ -60,6 +60,7 @@ pub enum Field {
     IssueNumber,
     IssueState,
     Limit,
+    PrNumber,
 }
 
 pub struct Capability {
@@ -87,7 +88,9 @@ impl Capability {
 pub static INSTRUCTIONS: &str = concat!(
     "The skybox capability bridge can act on an exported repository with the ",
     "human's own credentials. It is a narrow bridge, not a general GitHub ",
-    "client: `open_pr` pushes a branch and opens a pull request, `list_issues` ",
+    "client: `open_pr` pushes a branch and opens a pull request, `edit_pr` ",
+    "changes the title, body or base of a pull request the bridge opened (or ",
+    "one the human explicitly allowed with `skybox allow-pr`), `list_issues` ",
     "reads issue summaries, `get_issue` reads one issue with its comments, and ",
     "`create_issue` opens an issue. Only paths under a live skybox export are ",
     "accepted. `repo` is the exported checkout, not the remote repository; a ",
@@ -122,6 +125,27 @@ pub static OPEN_PR: &Capability = &Capability {
     outbound: &[Field::Branch, Field::Base, Field::Title, Field::Body],
     schema: open_pr_schema,
     annotations: open_pr_annotations,
+};
+
+pub static EDIT_PR: &Capability = &Capability {
+    name: "edit_pr",
+    description: concat!(
+        "Change the title, body or base branch of an existing pull request. ",
+        "`repo` is the absolute agent-side path of a live skybox export (the ",
+        "exported checkout, not the remote repository); a subdirectory is ",
+        "accepted. `number` is the pull-request number. At least one of ",
+        "`title`, `body` or `base` is required. The pull request must be one ",
+        "the bridge opened, or one the human explicitly allowed with ",
+        "`skybox allow-pr`; the bridge refuses any other PR, so it cannot edit ",
+        "an arbitrary pull request in the repository. `base` must be an ",
+        "existing branch on the recorded remote and differ from the PR's head. ",
+        "This verb changes metadata only, not commits: push new commits with ",
+        "`open_pr`. Returns the pull-request URL."
+    ),
+    egress: &[Egress::GithubApi],
+    outbound: &[Field::PrNumber, Field::Title, Field::Body, Field::Base],
+    schema: edit_pr_schema,
+    annotations: edit_pr_annotations,
 };
 
 pub static LIST_ISSUES: &Capability = &Capability {
@@ -167,7 +191,7 @@ pub static CREATE_ISSUE: &Capability = &Capability {
     annotations: create_issue_annotations,
 };
 
-pub static CAPABILITIES: &[&Capability] = &[OPEN_PR, LIST_ISSUES, GET_ISSUE, CREATE_ISSUE];
+pub static CAPABILITIES: &[&Capability] = &[OPEN_PR, EDIT_PR, LIST_ISSUES, GET_ISSUE, CREATE_ISSUE];
 
 pub fn find(name: &str) -> Option<&'static Capability> {
     CAPABILITIES
@@ -223,6 +247,48 @@ fn open_pr_annotations() -> Value {
         "readOnlyHint": false,
         "destructiveHint": false,
         "idempotentHint": false,
+        "openWorldHint": true,
+    })
+}
+
+fn edit_pr_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "repo": repo_schema(REPO_DESCRIPTION),
+            "number": {
+                "type": "integer",
+                "description": "Pull-request number.",
+                "minimum": 1,
+                "maximum": limits::MAX_ISSUE_NUMBER,
+            },
+            "title": {
+                "type": "string",
+                "description": "New pull-request title (single line).",
+                "maxLength": limits::MAX_TITLE,
+            },
+            "body": {
+                "type": "string",
+                "description": "New pull-request body in Markdown.",
+                "maxLength": limits::MAX_BODY,
+            },
+            "base": {
+                "type": "string",
+                "description": "New base branch. It must already exist on the recorded remote and differ from the PR's head; the bridge never pushes it.",
+                "maxLength": limits::MAX_BRANCH,
+            },
+        },
+        "required": ["repo", "number"],
+        "additionalProperties": false,
+    })
+}
+
+fn edit_pr_annotations() -> Value {
+    json!({
+        "title": "Edit a pull request",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
         "openWorldHint": true,
     })
 }
@@ -378,9 +444,38 @@ mod tests {
         for capability in [LIST_ISSUES, GET_ISSUE] {
             assert_eq!((capability.annotations)()["readOnlyHint"], true);
         }
-        for capability in [OPEN_PR, CREATE_ISSUE] {
+        for capability in [OPEN_PR, CREATE_ISSUE, EDIT_PR] {
             assert_eq!((capability.annotations)()["readOnlyHint"], false);
         }
+    }
+
+    #[test]
+    fn edit_pr_schema_is_closed_and_takes_a_number() {
+        let schema = (EDIT_PR.schema)();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["repo", "number"]));
+        assert_eq!(schema["properties"]["number"]["minimum"], 1);
+        assert_eq!(
+            schema["properties"]["number"]["maximum"],
+            json!(limits::MAX_ISSUE_NUMBER)
+        );
+        for field in ["title", "body", "base"] {
+            assert_eq!(
+                schema["properties"][field]["maxLength"],
+                json!(match field {
+                    "title" => limits::MAX_TITLE,
+                    "body" => limits::MAX_BODY,
+                    _ => limits::MAX_BRANCH,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn edit_pr_is_in_the_manifest() {
+        assert!(find("edit_pr").is_some());
+        assert!(EDIT_PR.description.contains("skybox allow-pr"));
+        assert!(EDIT_PR.description.contains("not commits"));
     }
 
     #[test]

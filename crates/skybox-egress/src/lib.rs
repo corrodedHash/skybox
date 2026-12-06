@@ -22,7 +22,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skybox_policy::{CreateIssuePlan, GetIssuePlan, IssueListPlan, OpenPrPlan};
+use skybox_policy::{
+    CreateIssuePlan, GetIssuePlan, GithubSshRemote, IssueListPlan, OpenPrPlan, UpdatePrPlan,
+};
 
 /// The options from the Python bridge: hooks, filesystem monitor, SSH command,
 /// pager, editor, askpass, credential helper, and the `ext::`/`file`
@@ -92,6 +94,8 @@ pub const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PR_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PR_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const PR_VIEW_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PR_EDIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// `gh issue list` and `gh issue view` are one read each.
 pub const ISSUE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// `gh issue create` posts one issue.
@@ -386,16 +390,38 @@ pub fn ls_remote(plan: &OpenPrPlan) -> Result<Output, EgressError> {
     ls_remote_branch(plan, &plan.branch)
 }
 
+/// Read the remote's default branch (`HEAD` symref). Unlike the local
+/// `refs/remotes/origin/HEAD`, this cannot be changed by editing the export's
+/// `.git`.
+pub fn ls_remote_default(top: &Path, remote: &GithubSshRemote) -> Result<Output, EgressError> {
+    git(
+        top,
+        &["ls-remote", "--symref", remote.url.as_str(), "HEAD"],
+        None,
+        LS_REMOTE_TIMEOUT,
+    )
+}
+
 /// Probe one branch on the recorded remote, for the head and for an explicit
 /// base.
 pub fn ls_remote_branch(plan: &OpenPrPlan, branch: &str) -> Result<Output, EgressError> {
+    ls_remote_branch_at(&plan.top, &plan.remote, branch)
+}
+
+/// Probe one branch on the recorded remote without an `OpenPrPlan`, for
+/// `edit_pr`'s base check.
+pub fn ls_remote_branch_at(
+    top: &Path,
+    remote: &GithubSshRemote,
+    branch: &str,
+) -> Result<Output, EgressError> {
     let reference = format!("refs/heads/{branch}");
     git(
-        &plan.top,
+        top,
         &[
             "ls-remote",
             "--heads",
-            plan.remote.url.as_str(),
+            remote.url.as_str(),
             reference.as_str(),
         ],
         None,
@@ -438,6 +464,31 @@ pub fn pr_list(plan: &OpenPrPlan) -> Result<Output, EgressError> {
     )
 }
 
+/// Open PRs whose head is `branch`, for resolving an explicit grant. Fixed
+/// fields: the bridge only needs the number, target base and whether the head
+/// lives in a fork.
+pub fn pr_list_head(remote: &GithubSshRemote, branch: &str) -> Result<Output, EgressError> {
+    let slug = remote.slug();
+    gh(
+        &[
+            "pr",
+            "list",
+            "--repo",
+            slug.as_str(),
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--limit",
+            "10",
+            "--json",
+            "number,headRefName,baseRefName,isCrossRepository",
+        ],
+        None,
+        PR_LIST_TIMEOUT,
+    )
+}
+
 /// Create the pull request; the body goes on stdin, never in the argv.
 pub fn pr_create(plan: &OpenPrPlan) -> Result<Output, EgressError> {
     let slug = plan.slug();
@@ -459,6 +510,55 @@ pub fn pr_create(plan: &OpenPrPlan) -> Result<Output, EgressError> {
         Some(&plan.body),
         PR_CREATE_TIMEOUT,
     )
+}
+
+/// The `gh pr view` fields `edit_pr` checks before writing.
+const PR_VIEW_FIELDS: &str = "number,url,state,headRefName,baseRefName,isCrossRepository";
+
+/// Read one pull request from the recorded remote.
+pub fn pr_view(remote: &GithubSshRemote, number: u64) -> Result<Output, EgressError> {
+    let slug = remote.slug();
+    let number = number.to_string();
+    gh(
+        &[
+            "pr",
+            "view",
+            "--repo",
+            slug.as_str(),
+            number.as_str(),
+            "--json",
+            PR_VIEW_FIELDS,
+        ],
+        None,
+        PR_VIEW_TIMEOUT,
+    )
+}
+
+/// Edit the plan's pull request; the body goes on stdin, never in the argv.
+pub fn pr_edit(plan: &UpdatePrPlan) -> Result<Output, EgressError> {
+    let slug = plan.remote.slug();
+    let number = plan.number.to_string();
+    let title = plan.title.as_ref().map(|title| format!("--title={title}"));
+    let mut arguments: Vec<String> = vec![
+        "pr".to_owned(),
+        "edit".to_owned(),
+        "--repo".to_owned(),
+        slug,
+        number,
+    ];
+    if let Some(title) = &title {
+        arguments.push(title.clone());
+    }
+    if plan.body.is_some() {
+        arguments.push("--body-file".to_owned());
+        arguments.push("-".to_owned());
+    }
+    if let Some(base) = &plan.base {
+        arguments.push("--base".to_owned());
+        arguments.push(base.clone());
+    }
+    let argv: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    gh(&argv, plan.body.as_deref(), PR_EDIT_TIMEOUT)
 }
 
 /// The `gh issue list` summary fields. Fixed here, never agent-supplied.
@@ -534,7 +634,7 @@ pub fn issue_create(plan: &CreateIssuePlan) -> Result<Output, EgressError> {
 mod tests {
     use super::*;
     use skybox_types::{
-        Egress, Field, CAPABILITIES, CREATE_ISSUE, GET_ISSUE, LIST_ISSUES, OPEN_PR,
+        Egress, Field, CAPABILITIES, CREATE_ISSUE, EDIT_PR, GET_ISSUE, LIST_ISSUES, OPEN_PR,
     };
 
     /// One implementation per manifest egress variant. The exhaustive match
@@ -567,6 +667,16 @@ mod tests {
         assert!(OPEN_PR.outbound.contains(&Field::Title));
         assert!(OPEN_PR.outbound.contains(&Field::Body));
         assert!(!OPEN_PR.outbound.contains(&Field::Repo));
+    }
+
+    #[test]
+    fn edit_pr_uses_only_the_github_api_and_sends_its_own_fields() {
+        assert_eq!(EDIT_PR.egress, &[Egress::GithubApi]);
+        assert!(EDIT_PR.outbound.contains(&Field::PrNumber));
+        assert!(EDIT_PR.outbound.contains(&Field::Title));
+        assert!(EDIT_PR.outbound.contains(&Field::Body));
+        assert!(EDIT_PR.outbound.contains(&Field::Base));
+        assert!(!EDIT_PR.outbound.contains(&Field::Repo));
     }
 
     #[test]

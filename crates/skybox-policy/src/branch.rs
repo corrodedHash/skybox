@@ -76,6 +76,35 @@ fn invalid_branch(branch: &str) -> Refusal {
     Refusal::refused(format!("invalid branch name: {branch:?}"))
 }
 
+/// Validate the head of a PR the human explicitly granted.
+///
+/// The agent-prefix convention exists so branches the *agent* creates are
+/// named for review. A granted PR already has a human-chosen branch and an
+/// open PR, so the prefix no longer applies. The default branch is still
+/// refused: appending to it is a merge, not a PR update.
+pub fn validate_granted_branch(
+    branch: &str,
+    base: &str,
+    default_branch: &str,
+    ref_format_ok: bool,
+) -> Result<(), Refusal> {
+    if branch.chars().count() > MAX_BRANCH {
+        return Err(Refusal::refused("branch is too long"));
+    }
+    if !branch_name_is_safe(branch) || !ref_format_ok {
+        return Err(invalid_branch(branch));
+    }
+    if branch == base {
+        return Err(Refusal::refused(
+            "a pull request cannot target its own branch",
+        ));
+    }
+    if branch == default_branch {
+        return Err(Refusal::refused("refusing to push to the default branch"));
+    }
+    Ok(())
+}
+
 /// Validate a pull-request base without the `git check-ref-format` step.
 ///
 /// Unlike the head branch, an explicit base is never pushed: it only has to
@@ -172,6 +201,29 @@ mod tests {
             .message
             .starts_with("branch must start with one of:"));
         assert!(refusal.message.contains("feat/"));
+    }
+
+    #[test]
+    fn a_granted_branch_needs_no_agent_prefix() {
+        validate_granted_branch("topic/thing", "main", "main", true).unwrap();
+        validate_granted_branch("release-1.2", "main", "main", true).unwrap();
+    }
+
+    #[test]
+    fn a_granted_branch_still_cannot_be_the_default_or_the_base() {
+        assert_eq!(
+            validate_granted_branch("main", "release", "main", true)
+                .unwrap_err()
+                .message,
+            "refusing to push to the default branch"
+        );
+        assert_eq!(
+            validate_granted_branch("topic/thing", "topic/thing", "main", true)
+                .unwrap_err()
+                .message,
+            "a pull request cannot target its own branch"
+        );
+        assert!(validate_granted_branch("topic/thing", "main", "main", false).is_err());
     }
 
     #[test]

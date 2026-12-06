@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 
 use skybox_egress::{
     auth_status, gh, git, issue_create, issue_list, issue_view, ls_remote, ls_remote_branch,
-    pr_create, pr_list, push, EgressError, GIT_SAFE_OPTS,
+    ls_remote_default, pr_create, pr_edit, pr_list, pr_list_head, pr_view, push, EgressError,
+    GIT_SAFE_OPTS,
 };
 use skybox_policy::{
     CreateIssuePlan, GetIssuePlan, GithubSshRemote, IssueListPlan, IssueState, OpenPrPlan,
+    UpdatePrPlan,
 };
 
 /// `PATH` and the fake record path are process-global; tests share one lock.
@@ -185,6 +187,16 @@ fn create_plan() -> CreateIssuePlan {
     }
 }
 
+fn update_plan() -> UpdatePrPlan {
+    UpdatePrPlan {
+        remote: remote(),
+        number: 7,
+        title: Some("A new title".to_owned()),
+        body: Some("A new body\n".to_owned()),
+        base: Some("feat/parent".to_owned()),
+    }
+}
+
 fn expected_git_argv(args: &[&str]) -> Vec<String> {
     let mut expected = vec!["--no-pager".to_owned()];
     expected.extend(GIT_SAFE_OPTS.iter().map(|option| (*option).to_owned()));
@@ -314,6 +326,20 @@ fn ls_remote_uses_the_plan_remote() {
 }
 
 #[test]
+fn ls_remote_default_reads_the_head_symref() {
+    let tools = FakeTools::new();
+    let output = ls_remote_default(Path::new(TOP), &remote()).unwrap();
+    assert!(output.success());
+    let argv = tools.argv();
+    tools.assert_program(&argv, "git");
+    assert_eq!(
+        &argv[1..],
+        expected_git_argv(&["ls-remote", "--symref", REMOTE_URL, "HEAD",]).as_slice()
+    );
+    assert_eq!(tools.stdin(), "");
+}
+
+#[test]
 fn ls_remote_branch_probes_the_requested_base() {
     let tools = FakeTools::new();
     let output = ls_remote_branch(&plan(), "feat/parent").unwrap();
@@ -366,6 +392,33 @@ fn pr_list_argv_is_exact() {
 }
 
 #[test]
+fn pr_list_head_argv_is_exact() {
+    let tools = FakeTools::new();
+    let output = pr_list_head(&remote(), "topic/thing").unwrap();
+    assert!(output.success());
+    let argv = tools.argv();
+    tools.assert_program(&argv, "gh");
+    assert_eq!(
+        &argv[1..],
+        &[
+            "pr",
+            "list",
+            "--repo",
+            "owner/repo",
+            "--head",
+            "topic/thing",
+            "--state",
+            "open",
+            "--limit",
+            "10",
+            "--json",
+            "number,headRefName,baseRefName,isCrossRepository",
+        ]
+    );
+    assert_eq!(tools.stdin(), "");
+}
+
+#[test]
 fn pr_create_puts_the_title_in_argv_and_the_body_only_on_stdin() {
     let tools = FakeTools::new();
     let mut plan = plan();
@@ -397,6 +450,101 @@ fn pr_create_puts_the_title_in_argv_and_the_body_only_on_stdin() {
     assert!(!argv.iter().any(|argument| argument == &plan.body));
     assert_eq!(tools.stdin(), plan.body);
     assert!(!tools.stdin().contains(&plan.title));
+}
+
+#[test]
+fn pr_view_argv_is_exact() {
+    let tools = FakeTools::new();
+    let output = pr_view(&remote(), 42).unwrap();
+    assert!(output.success());
+    let argv = tools.argv();
+    tools.assert_program(&argv, "gh");
+    assert_eq!(
+        &argv[1..],
+        &[
+            "pr",
+            "view",
+            "--repo",
+            "owner/repo",
+            "42",
+            "--json",
+            "number,url,state,headRefName,baseRefName,isCrossRepository",
+        ]
+    );
+    assert_eq!(tools.stdin(), "");
+}
+
+#[test]
+fn pr_edit_puts_the_title_in_argv_and_the_body_only_on_stdin() {
+    let tools = FakeTools::new();
+    let plan = update_plan();
+    let output = pr_edit(&plan).unwrap();
+    assert!(output.success());
+
+    let argv = tools.argv();
+    tools.assert_program(&argv, "gh");
+    assert_eq!(
+        &argv[1..],
+        &[
+            "pr",
+            "edit",
+            "--repo",
+            "owner/repo",
+            "7",
+            "--title=A new title",
+            "--body-file",
+            "-",
+            "--base",
+            "feat/parent",
+        ]
+    );
+    assert!(!argv
+        .iter()
+        .any(|argument| argument == plan.body.as_ref().unwrap()));
+    assert_eq!(tools.stdin(), "A new body\n");
+}
+
+#[test]
+fn pr_edit_without_a_body_writes_no_stdin() {
+    let tools = FakeTools::new();
+    let mut plan = update_plan();
+    plan.body = None;
+    plan.base = None;
+    pr_edit(&plan).unwrap();
+    let argv = tools.argv();
+    tools.assert_program(&argv, "gh");
+    assert_eq!(
+        &argv[1..],
+        &[
+            "pr",
+            "edit",
+            "--repo",
+            "owner/repo",
+            "7",
+            "--title=A new title",
+        ]
+    );
+    assert_eq!(tools.stdin(), "");
+}
+
+#[test]
+fn pr_edit_keeps_shell_metacharacters_in_one_argv_element() {
+    let tools = FakeTools::new();
+    let marker = "skybox-egress-pr-edit-marker";
+    let mut plan = update_plan();
+    let title = format!("t $(touch {marker}) `touch {marker}`");
+    plan.title = Some(title.clone());
+    pr_edit(&plan).unwrap();
+    let argv = tools.argv();
+    assert!(
+        argv.iter()
+            .any(|argument| argument == &format!("--title={title}")),
+        "{argv:?}"
+    );
+    assert!(
+        !Path::new(marker).exists(),
+        "a shell evaluated an agent-supplied string"
+    );
 }
 
 #[test]

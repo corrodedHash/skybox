@@ -55,6 +55,9 @@ fn run() -> Result<(), i32> {
     if is_unmount_command(&args) {
         return unmount_command(&args[1..]);
     }
+    if is_allow_pr_command(&args) {
+        return allow_pr_command(&args[1..]);
+    }
     if is_vm_command(&args) {
         return vm_command(&args[1..]);
     }
@@ -126,7 +129,19 @@ fn run() -> Result<(), i32> {
                     "skybox: could not snapshot the repository remote — capabilities disabled"
                 );
             }
-            start_bridge(&bridges, &sidecar.projects_root, agent_uid, agent_gid);
+            let state_dir = skybox_state::default_dir();
+            if state_dir.is_none() {
+                eprintln!(
+                    "skybox: no XDG_STATE_HOME or HOME — branch updates and edit_pr disabled"
+                );
+            }
+            start_bridge(
+                &bridges,
+                &sidecar.projects_root,
+                agent_uid,
+                agent_gid,
+                state_dir.as_deref(),
+            );
         } else {
             eprintln!(
                 "skybox: could not prepare {} — capabilities disabled",
@@ -170,6 +185,11 @@ fn print_usage() {
          \x20\x20skybox [--bridge]         mount the current directory and open the chat\n\
          \x20\x20skybox list               list the open exports under the coding root\n\
          \x20\x20skybox unmount [project]  close the current directory's export or a named one\n\
+         \x20\x20skybox allow-pr <number> [project]\n\
+         \x20\x20                          let the agent update a PR the bridge did not open\n\
+         \x20\x20skybox allow-pr --list    list the explicit pull-request grants\n\
+         \x20\x20skybox allow-pr --remove <number> [project]\n\
+         \x20\x20                          revoke a grant\n\
          \x20\x20skybox --version          print the package version\n\
          \x20\x20skybox opencode <...>     run the agent's OpenCode CLI as {}\n\
          \x20\x20skybox vm <...>           manage the disposable test VM\n\
@@ -284,6 +304,10 @@ fn is_unmount_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("unmount")
 }
 
+fn is_allow_pr_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("allow-pr")
+}
+
 fn wants_help(arg: &OsStr) -> bool {
     matches!(arg.to_str(), Some("--help") | Some("-h"))
 }
@@ -389,6 +413,256 @@ fn unmount_command(args: &[OsString]) -> Result<(), i32> {
         },
     };
     unmount_target(&target)
+}
+
+/// The live export containing the current directory, or the target a plain
+/// `skybox` in this directory would use.
+fn current_target(projects_root: &Path, mounts: &impl MountProbe) -> Option<PathBuf> {
+    let src = fs::canonicalize(".").ok()?;
+    match mountpoint_ancestor(projects_root, &src, mounts) {
+        Some(target) => Some(target),
+        None => {
+            let choice = resolve_target(projects_root, &src, mounts);
+            if choice.mounted {
+                Some(choice.target)
+            } else {
+                mounted_target_from(projects_root, &src, mounts).or(Some(choice.target))
+            }
+        }
+    }
+}
+
+fn valid_export_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+fn read_recorded_origin(bridges: &Path, name: &str) -> Option<String> {
+    let path = bridges.join("origins").join(name);
+    if !fs::symlink_metadata(&path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("remote")?.as_str().map(str::to_owned)
+}
+
+/// Resolve a `skybox allow-pr` project to its recorded repository.
+fn resolve_grant_target(
+    projects_root: &Path,
+    project: Option<&OsStr>,
+) -> Result<(String, String, String), String> {
+    let mounts = SystemMounts;
+    let target = match project {
+        Some(project) => resolve_unmount_target(projects_root, project, &mounts),
+        None => current_target(projects_root, &mounts),
+    };
+    let Some(target) = target else {
+        return Err(match project {
+            Some(project) => format!(
+                "no open project matches `{}` — `skybox list` shows the open ones",
+                project.to_string_lossy()
+            ),
+            None => "no open project in this directory — run `skybox --bridge` first".to_owned(),
+        });
+    };
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !valid_export_name(&name) {
+        return Err("could not read the export name".to_owned());
+    }
+    let remote = read_recorded_origin(&bridges_dir(projects_root), &name).ok_or_else(|| {
+        format!("no recorded remote for `{name}` — run `skybox --bridge` in the project first")
+    })?;
+    let remote = skybox_policy::parse_github_remote(&remote).map_err(|err| err.to_string())?;
+    Ok((remote.owner, remote.repo, name))
+}
+
+fn allow_pr_command(args: &[OsString]) -> Result<(), i32> {
+    let mut list = false;
+    let mut remove = false;
+    let mut number: Option<u64> = None;
+    let mut project: Option<OsString> = None;
+
+    for arg in args {
+        match arg.to_str() {
+            Some("--help") | Some("-h") => {
+                print_usage();
+                return Ok(());
+            }
+            Some("--list") => list = true,
+            Some("--remove") => remove = true,
+            Some(text) if text.starts_with('-') => {
+                eprintln!("skybox: unrecognized argument for `skybox allow-pr`: {text}");
+                return Err(2);
+            }
+            _ => {
+                if number.is_none() && !list {
+                    match arg.to_str().and_then(|value| value.parse::<u64>().ok()) {
+                        Some(value) if value > 0 => number = Some(value),
+                        _ => {
+                            eprintln!("skybox: `skybox allow-pr` expects a pull-request number");
+                            return Err(2);
+                        }
+                    }
+                } else if project.is_none() {
+                    project = Some(arg.clone());
+                } else {
+                    eprintln!("skybox: `skybox allow-pr` takes at most one project");
+                    return Err(2);
+                }
+            }
+        }
+    }
+
+    if list && remove {
+        eprintln!("skybox: `skybox allow-pr` takes --list or --remove, not both");
+        return Err(2);
+    }
+    if remove && number.is_none() {
+        eprintln!("skybox: `skybox allow-pr --remove` needs a pull-request number");
+        return Err(2);
+    }
+    if !list && !remove && number.is_none() {
+        eprintln!("skybox: `skybox allow-pr` needs a pull-request number");
+        return Err(2);
+    }
+
+    let (sidecar, _agent_gid) = load_sidecar()?;
+    let state_dir = match skybox_state::default_dir() {
+        Some(path) => path,
+        None => {
+            eprintln!("skybox: no XDG_STATE_HOME or HOME — cannot store the grant");
+            return Err(1);
+        }
+    };
+    let state = match skybox_state::State::open_or_create(&state_dir) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!(
+                "skybox: could not open the state directory {}: {error}",
+                state_dir.display()
+            );
+            return Err(1);
+        }
+    };
+
+    if list {
+        let filter = match project.as_deref() {
+            Some(project) => match resolve_grant_target(&sidecar.projects_root, Some(project)) {
+                Ok((owner, repo, _name)) => Some((owner, repo)),
+                Err(message) => {
+                    eprintln!("skybox: {message}");
+                    return Err(1);
+                }
+            },
+            None => None,
+        };
+        let records = match state.list_allow(
+            filter
+                .as_ref()
+                .map(|(owner, repo)| (owner.as_str(), repo.as_str())),
+        ) {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("skybox: could not read the grants: {error}");
+                return Err(1);
+            }
+        };
+        if records.is_empty() {
+            println!("skybox: no explicitly allowed pull requests");
+        }
+        for record in records {
+            println!("{}/{}#{}", record.owner, record.repo, record.number);
+        }
+        return Ok(());
+    }
+
+    let number = number.expect("checked above");
+
+    if remove {
+        // An explicit project is authoritative. Without one, use the current
+        // export; if the grant outlived the export, fall back to the one grant
+        // with this number so the human can still revoke it.
+        let resolved = match project.as_deref() {
+            Some(project) => match resolve_grant_target(&sidecar.projects_root, Some(project)) {
+                Ok(resolved) => Some(resolved),
+                Err(message) => {
+                    eprintln!("skybox: {message}");
+                    return Err(1);
+                }
+            },
+            None => resolve_grant_target(&sidecar.projects_root, None).ok(),
+        };
+        if let Some((owner, repo, _name)) = resolved {
+            match state.remove_allow(&owner, &repo, number) {
+                Ok(true) => println!("removed {owner}/{repo}#{number}"),
+                Ok(false) => println!("no explicit grant for {owner}/{repo}#{number}"),
+                Err(error) => {
+                    eprintln!("skybox: could not remove the grant: {error}");
+                    return Err(1);
+                }
+            }
+            return Ok(());
+        }
+
+        let records = match state.list_allow(None) {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("skybox: could not read the grants: {error}");
+                return Err(1);
+            }
+        };
+        let matches: Vec<_> = records
+            .into_iter()
+            .filter(|record| record.number == number)
+            .collect();
+        match matches.as_slice() {
+            [] => println!("no explicit grant for #{number}"),
+            [record] => match state.remove_allow(&record.owner, &record.repo, number) {
+                Ok(_) => println!("removed {}/{}#{}", record.owner, record.repo, number),
+                Err(error) => {
+                    eprintln!("skybox: could not remove the grant: {error}");
+                    return Err(1);
+                }
+            },
+            _ => {
+                println!("grant #{number} exists in several repositories:");
+                for record in matches {
+                    println!("  {}/{}", record.owner, record.repo);
+                }
+                println!("name the project: skybox allow-pr --remove {number} <project>");
+            }
+        }
+        return Ok(());
+    }
+
+    let (owner, repo, name) = match resolve_grant_target(&sidecar.projects_root, project.as_deref())
+    {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            eprintln!("skybox: {message}");
+            return Err(1);
+        }
+    };
+
+    let record = skybox_state::AllowRecord {
+        owner: owner.clone(),
+        repo: repo.clone(),
+        number,
+    };
+    if let Err(error) = state.write_allow(&record) {
+        eprintln!("skybox: could not store the grant: {error}");
+        return Err(1);
+    }
+    println!(
+        "allowed {owner}/{repo}#{number} for `open_pr` + `edit_pr` (non-force; export `{name}`)"
+    );
+    Ok(())
 }
 
 fn read_mounts() -> Result<Vec<skybox_policy::Mount>, i32> {
@@ -1097,7 +1371,13 @@ fn git_remote(src: &Path) -> Option<String> {
     }
 }
 
-fn start_bridge(bridges: &Path, projects_root: &Path, agent_uid: u32, agent_gid: u32) {
+fn start_bridge(
+    bridges: &Path,
+    projects_root: &Path,
+    agent_uid: u32,
+    agent_gid: u32,
+    state_dir: Option<&Path>,
+) {
     let bridge = std::env::var_os("SKYBOX_BRIDGE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_BRIDGE));
@@ -1139,7 +1419,11 @@ fn start_bridge(bridges: &Path, projects_root: &Path, agent_uid: u32, agent_gid:
         .arg("--allow-gid")
         .arg(agent_gid.to_string())
         .arg("--projects-root")
-        .arg(projects_root)
+        .arg(projects_root);
+    if let Some(state_dir) = state_dir {
+        command.arg("--state-dir").arg(state_dir);
+    }
+    command
         .arg("--parent-pid")
         .arg(pid.to_string())
         .current_dir("/")
@@ -1434,6 +1718,30 @@ mod tests {
             OsString::from("list"),
         ]));
         assert!(!is_unmount_command(&[OsString::from("unmounting")]));
+    }
+
+    #[test]
+    fn allow_pr_is_a_subcommand_not_a_flag() {
+        assert!(is_allow_pr_command(&[OsString::from("allow-pr")]));
+        assert!(is_allow_pr_command(&[
+            OsString::from("allow-pr"),
+            OsString::from("7"),
+        ]));
+        assert!(!is_allow_pr_command(&[
+            OsString::from("--bridge"),
+            OsString::from("allow-pr"),
+        ]));
+        assert!(!is_allow_pr_command(&[OsString::from("allow-prs")]));
+    }
+
+    #[test]
+    fn grant_export_names_stay_one_path_component() {
+        assert!(valid_export_name("rust"));
+        assert!(valid_export_name("rust-0123abcd"));
+        assert!(!valid_export_name(""));
+        assert!(!valid_export_name("."));
+        assert!(!valid_export_name(".."));
+        assert!(!valid_export_name("a/b"));
     }
 
     #[test]
