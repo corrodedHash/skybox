@@ -96,7 +96,7 @@ An earlier design used a root-run `bindfs` FUSE mount; the current one uses
 | Service | `opencode-agent.service` | Runs `opencode serve` on `127.0.0.1:4096` as `User=opencode-agent`, hardened (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `SystemCallFilter`, …). W^X (`MemoryDenyWriteExecute`) is intentionally **off** — see D2. |
 | Sidecar | `/run/opencode-agent/server.json` | `{"url","password","projects_root"}`, rewritten by `write-sidecar` on every start (tmpfs runtime state). Owner `opencode-agent:agent-workspace`, mode `0640`. |
 | Password | `/etc/opencode-agent/password` | `OPENCODE_SERVER_PASSWORD=…` read by systemd as root (`root:root 0600`); the agent never needs to read it. |
-| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, lists and unmounts exports, health-checks the server, optionally starts the capability bridge (`--bridge`), and execs `opencode --server … <agent-side-path>`. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
+| Client | `/usr/bin/skybox` | Reads the sidecar, exports the cwd with an idmapped mount, lists and unmounts exports, health-checks the server, optionally starts the capability bridge (`--bridge`), and runs `opencode --server … <agent-side-path>` as a child. It forwards no OpenCode flags; `skybox opencode …` is the explicit agent-side CLI. |
 | VM driver | `/usr/bin/skybox-vm` | x86_64 only. Human-run libvirt lifecycle for one or more disposable test guests; `skybox vm up`/`down`/`list` dispatches to it before the sidecar is read. The agent cannot boot it (no `/dev/kvm`, no sudo). |
 | Capability bridge | `/usr/bin/skybox-bridge` | Runs as **you**; one per `skybox --bridge` session, listening on `coding/.bridges/<uid>/bridge-<pid>.sock`, and executes the narrow `open_pr`, `list_issues`, `get_issue` and `create_issue` verbs after checking a live export and the remote recorded at export time. |
 | MCP shim | `/usr/bin/skybox-mcp` | Runs as `opencode-agent` inside the server's sandbox; advertises the capability manifest and forwards calls to the bridge, and serves the read-only `skybox://exports` resource from the mount table. Contains no credential and no policy. |
@@ -125,6 +125,13 @@ trustworthy record of what you exported (D13). Its writable scratch space is
 
 The agent-side path is what `skybox` passes to `opencode` — the server resolves
 files relative to that path, so your own `~` path is never handed to the agent.
+
+`skybox` does not `exec` the chat client. It stays alive as the terminal's
+foreground process-group leader, with its own cwd left at your directory, while
+`opencode` (a child) `chdir()`s into the export. Terminal clients that open a
+new window in the foreground process's cwd — Alacritty's `SpawnNewInstance`
+(`Ctrl+Shift+N`) reads `/proc/<pgid>/cwd` — therefore open at your original
+workdir instead of the read-only agent-side path (D23).
 
 `skybox`, `skybox-mcp` and `skybox-bridge` are Rust binaries from one workspace.
 `skybox-vm` is a separate Cargo project that the package installs on x86_64:

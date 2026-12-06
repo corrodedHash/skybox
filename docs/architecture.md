@@ -46,7 +46,7 @@ skybox (you)
   ├── sudo mount/umount          export / unmount the cwd or a named export
   ├── /proc/self/mountinfo       list the live exports (`skybox list`)
   ├── HTTP 127.0.0.1:4096        health check only
-  ├── exec opencode              chat client; injects --server + agent-side path
+  ├── spawn opencode             chat client (child); injects --server + agent-side path
   ├── sudo -u opencode-agent     only with `skybox opencode` (agent-side CLI)
   ├── exec skybox-bridge         only with --bridge
   └── exec skybox-vm             only with `skybox vm` (human-run guest lifecycle)

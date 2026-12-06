@@ -135,7 +135,7 @@ fn run() -> Result<(), i32> {
         }
     }
 
-    exec_opencode(&sidecar.url, &choice.target, &sidecar.password)
+    run_opencode(&sidecar.url, &choice.target, &sidecar.password)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1204,22 +1204,68 @@ fn health_check(url: &str, password: &str) -> Result<(), i32> {
     }
 }
 
-fn exec_opencode(url: &str, target: &Path, password: &str) -> Result<(), i32> {
+/// Run the human TUI as a child and stay alive as the terminal's foreground
+/// process-group leader.
+///
+/// OpenCode `chdir()`s into the agent-side mount. Terminal clients such as
+/// Alacritty open a new window in the cwd of the foreground process group's
+/// leader (`/proc/<pgid>/cwd`), so `exec` would make Ctrl+Shift+N open the
+/// read-only export. Keeping this process alive — its cwd is the human's
+/// directory, because it never changes directory — leaves the terminal tracking
+/// the original workdir while the TUI still operates on the mount.
+fn run_opencode(url: &str, target: &Path, password: &str) -> Result<(), i32> {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
 
-    let error = Command::new("opencode")
+    let mut child = match Command::new("opencode")
         .arg("--server")
         .arg(url)
         .arg(target)
         .env("OPENCODE_SERVER_PASSWORD", password)
-        .exec();
-    eprintln!("skybox: could not run opencode: {error}");
-    Err(if error.kind() == ErrorKind::NotFound {
-        127
-    } else {
-        1
-    })
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("skybox: could not run opencode: {error}");
+            return Err(if error.kind() == ErrorKind::NotFound {
+                127
+            } else {
+                1
+            });
+        }
+    };
+
+    // Install the handlers only after the spawn, so the child inherited the
+    // default dispositions. The TUI keeps the terminal in raw mode, where a
+    // Ctrl+C is input rather than a signal; this covers the cooked-mode edges
+    // so an interrupt cannot reap the parent and orphan the TUI.
+    ignore_terminal_interrupts();
+
+    match child.wait() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(exit_code(status)),
+        Err(error) => {
+            eprintln!("skybox: could not wait for opencode: {error}");
+            Err(1)
+        }
+    }
+}
+
+fn ignore_terminal_interrupts() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    // `flag::register` is the safe wrapper: it installs a handler that only
+    // stores into the flag. The flag itself is never read; installing the
+    // handler is what keeps the signal from terminating this process.
+    let _ = signal_hook::flag::register(
+        signal_hook::consts::SIGINT,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let _ = signal_hook::flag::register(
+        signal_hook::consts::SIGQUIT,
+        Arc::new(AtomicBool::new(false)),
+    );
 }
 
 // ---------------------------------------------------------------------------
