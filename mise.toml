@@ -1,13 +1,16 @@
 # mise tools and tasks — https://mise.jdx.dev/
 #
-# Purely a convenience: `scripts/release` is standalone and `vm/` is a normal
-# Cargo project. Installed users run `skybox vm ...`; these tasks are the
-# source-tree entry points:
+# Purely a convenience: `scripts/release` is standalone, `vm/` is a normal
+# Cargo project, and the container integration tests use a fake Podman script.
+# Installed users run `skybox vm ...`; these tasks are the source-tree entry
+# points:
 #
 #   mise tasks                       # list what is here
 #   mise run release                 # refresh the sums, pkgrel + 1
-#   mise run release --pkgver 1.6.0  # a real version change (resets pkgrel)
+#   mise run release --pkgver 2.0.0  # a real version change (resets pkgrel)
 #   mise run test                    # Rust workspace tests
+#   mise run test-vm                 # vm/ crate tests
+#   mise run test-container          # fake-Podman container session tests
 #   mise run check-egress            # D14 dependency boundary
 #   mise run vm:build                # build vm/target/release/vm
 #   mise run vm:up                   # boot the disposable test guest
@@ -29,6 +32,14 @@ run = "./scripts/release"
 [tasks.test]
 description = "Run the Rust workspace tests"
 run = "cargo test --workspace"
+
+[tasks.test-vm]
+description = "Run the separate vm/ crate tests"
+run = "cargo test --manifest-path vm/Cargo.toml"
+
+[tasks.test-container]
+description = "Run the fake-Podman container session integration tests"
+run = "cargo test -p skybox-cli --test container_sessions"
 
 [tasks.check-egress]
 description = "Assert D14: only skybox-bridge links skybox-egress"

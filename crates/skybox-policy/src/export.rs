@@ -1,16 +1,13 @@
-//! Export resolution: the live-mount allowlist, lexical containment, and the
-//! realpath checks that make the mount table mean what it says.
+//! Session export policy: containment in the host-recorded allowlist of
+//! project paths, realpath checks that reject symlink escapes, and the git
+//! identity checks for the exported project.
 //!
-//! This module only reads the filesystem (`realpath`, `stat`,
+//! This module only reads the filesystem (`canonicalize`, `read_to_string`,
 //! `symlink_metadata`); it never spawns a process.
 
-use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::mountinfo::Mount;
 use crate::Refusal;
 
 /// Lexically normalize a path: collapse `.` and `..`, repeated separators and
@@ -63,232 +60,26 @@ pub fn repos_under(path: &Path, root: &Path) -> bool {
     path != root && path_is_under(&path, &root)
 }
 
-/// Lexical `relpath` for already-normalized absolute paths.
-fn relative_path(path: &Path, start: &Path) -> PathBuf {
-    let path = normalize_path(path);
-    let start = normalize_path(start);
-    let path_components: Vec<Component<'_>> = path.components().collect();
-    let start_components: Vec<Component<'_>> = start.components().collect();
-    let common = path_components
-        .iter()
-        .zip(&start_components)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut relative = PathBuf::new();
-    for _ in common..start_components.len() {
-        relative.push("..");
-    }
-    for component in &path_components[common..] {
-        relative.push(component.as_os_str());
-    }
-    if relative.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        relative
-    }
-}
-
-/// `os.path.realpath`: resolve symlinks, and keep the lexical tail of a path
-/// that does not exist yet (a symlink cannot exist in that tail either).
-fn realpath(path: &Path) -> io::Result<PathBuf> {
-    match fs::canonicalize(path) {
-        Ok(real) => Ok(real),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let normalized = normalize_path(path);
-            let mut ancestor = normalized.clone();
-            let mut tail: Vec<OsString> = Vec::new();
-            loop {
-                if fs::symlink_metadata(&ancestor).is_ok() {
-                    let mut real = fs::canonicalize(&ancestor)?;
-                    for part in tail.iter().rev() {
-                        real.push(part);
-                    }
-                    return Ok(normalize_path(&real));
-                }
-                match ancestor.file_name() {
-                    Some(name) => {
-                        tail.push(name.to_os_string());
-                        if !ancestor.pop() {
-                            return Err(err);
-                        }
-                    }
-                    None => return Err(err),
-                }
-            }
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Rebuild the host path of a bind mount's source from mountinfo.
-///
-/// A bind mount keeps the source inode and device, but mountinfo records the
-/// *filesystem* source (`/dev/...`) and the path relative to that filesystem's
-/// root. Combine it with a host mount of the same device whose root is a
-/// prefix of the bind's root.
-///
-/// This is the display-side resolution: with `owner = None` it does not check
-/// who owns the source. [`source_for_mount`] passes the bridge user's uid,
-/// which is what makes an export "ours".
-fn source_candidate(
-    mount: &Mount,
-    mounts: &[Mount],
-    projects_root: &Path,
-    owner: Option<u32>,
-) -> Option<PathBuf> {
-    let projects_root = normalize_path(projects_root);
-    let mut candidates: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
-    for host in mounts {
-        if host.dev != mount.dev {
-            continue;
-        }
-        if path_is_under(&host.mountpoint, &projects_root) {
-            continue;
-        }
-        if !path_is_under(&mount.root, &host.root) {
-            continue;
-        }
-        let relative = relative_path(&mount.root, &host.root);
-        let candidate = if relative == Path::new(".") {
-            host.mountpoint.clone()
-        } else {
-            normalize_path(&host.mountpoint.join(&relative))
-        };
-        if path_is_under(&candidate, &projects_root) {
-            continue;
-        }
-        let Ok(real) = fs::canonicalize(&candidate) else {
-            continue;
-        };
-        let Ok(metadata) = fs::metadata(&real) else {
-            continue;
-        };
-        let Ok(host_real) = fs::canonicalize(&host.mountpoint) else {
-            continue;
-        };
-        if !metadata.is_dir() || owner.is_some_and(|uid| metadata.uid() != uid) {
-            continue;
-        }
-        if !path_is_under(&real, &host_real) {
-            continue;
-        }
-        candidates.push((
-            host.root.to_string_lossy().chars().count(),
-            host.mountpoint.clone(),
-            real,
-        ));
-    }
-    // Longest root match wins; ties are equivalent (same inode via two
-    // mounts). `reverse=True` in Python: the larger tuple sorts first.
-    candidates.sort_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
-    candidates
-        .into_iter()
-        .next()
-        .map(|(_root_len, _mountpoint, real)| real)
-}
-
-/// Rebuild the host path of a bind mount's source and require it to be a
-/// directory owned by `uid`, which is what makes it our export.
-pub fn source_for_mount(
-    mount: &Mount,
-    mounts: &[Mount],
-    projects_root: &Path,
-    uid: u32,
-) -> Option<PathBuf> {
-    source_candidate(mount, mounts, projects_root, Some(uid))
-}
-
-/// One live export under the coding root, as `skybox list` shows it.
+/// One resolved export: the canonical project root and the canonical path
+/// inside it requested as `repo`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Export {
-    /// The agent-side mountpoint (`coding/<name>`).
-    pub mountpoint: PathBuf,
-    /// The host directory it exports, when the mount table lets us rebuild it.
-    pub source: Option<PathBuf>,
+pub struct ResolvedExport {
+    pub root: PathBuf,
+    pub path: PathBuf,
 }
 
-/// Every live idmapped export under `projects_root`, sorted by mountpoint.
-///
-/// Entries whose source cannot be resolved are kept: they are still open, and
-/// the human needs to see (and be able to close) them. Ownership is not a
-/// filter here; that check belongs to [`live_export_sources`], which decides
-/// what a capability may write to.
-pub fn live_exports(mounts: &[Mount], projects_root: &Path) -> Vec<Export> {
-    let projects_root = normalize_path(projects_root);
-    let mut exports: Vec<Export> = mounts
+/// The deepest allowed root that contains `repo` lexically.
+fn matching_allowed_root<'a>(repo: &Path, allowed: &'a [PathBuf]) -> Option<&'a Path> {
+    allowed
         .iter()
-        .filter(|mount| mount.idmapped())
-        .filter(|mount| normalize_path(&mount.mountpoint) != projects_root)
-        .filter(|mount| path_is_under(&mount.mountpoint, &projects_root))
-        .map(|mount| Export {
-            mountpoint: mount.mountpoint.clone(),
-            source: source_candidate(mount, mounts, &projects_root, None),
-        })
-        .collect();
-    exports.sort_by(|left, right| left.mountpoint.cmp(&right.mountpoint));
-    // Mount propagation can expose the same export with several mount IDs;
-    // one line per project is what the human asked for.
-    exports.dedup_by(|later, earlier| later.mountpoint == earlier.mountpoint);
-    exports
-}
-
-/// Host-side sources of every live idmapped export under `projects_root`.
-pub fn live_export_sources(mounts: &[Mount], projects_root: &Path, uid: u32) -> Vec<PathBuf> {
-    let projects_root = normalize_path(projects_root);
-    let mut sources = Vec::new();
-    for mount in mounts {
-        if !mount.idmapped() {
-            continue;
-        }
-        if normalize_path(&mount.mountpoint) == projects_root {
-            continue;
-        }
-        if !path_is_under(&mount.mountpoint, &projects_root) {
-            continue;
-        }
-        if let Some(source) = source_for_mount(mount, mounts, &projects_root, uid) {
-            sources.push(source);
-        }
-    }
-    sources
-}
-
-/// The exported checkout that owns a worktree under `coding/worktrees/`, if the
-/// worktree's `.git` file points into a live export.
-fn worktree_main_checkout(repo: &Path, projects_root: &Path, mounts: &[Mount]) -> Option<PathBuf> {
-    let worktrees = normalize_path(&projects_root.join("worktrees"));
-    let repo = normalize_path(repo);
-    if repo == worktrees || !path_is_under(&repo, &worktrees) {
-        return None;
-    }
-
-    let mut current = repo.as_path();
-    while path_is_under(current, &worktrees) && normalize_path(current) != worktrees {
-        if let Ok(contents) = fs::read_to_string(current.join(".git")) {
-            if let Some(gitdir) = worktree_gitdir(&contents, current) {
-                return mounts
-                    .iter()
-                    .filter(|mount| {
-                        mount.idmapped()
-                            && normalize_path(&mount.mountpoint) != normalize_path(projects_root)
-                            && path_is_under(&mount.mountpoint, projects_root)
-                            && path_is_under(&gitdir, &mount.mountpoint)
-                    })
-                    .max_by_key(|mount| mount.mountpoint.to_string_lossy().chars().count())
-                    .map(|mount| mount.mountpoint.clone());
-            }
-        }
-        match current.parent() {
-            Some(parent) => current = parent,
-            None => break,
-        }
-    }
-    None
+        .filter(|root| root.is_absolute() && path_is_under(repo, root))
+        .max_by_key(|root| normalize_path(root).components().count())
+        .map(PathBuf::as_path)
 }
 
 /// Parse a linked worktree's `.git` file (`gitdir: <path>`). The path may be
 /// relative to the worktree.
-fn worktree_gitdir(contents: &str, worktree: &Path) -> Option<PathBuf> {
+fn parse_worktree_gitdir(contents: &str, worktree: &Path) -> Option<PathBuf> {
     let value = contents
         .lines()
         .find_map(|line| line.strip_prefix("gitdir:"))?
@@ -305,119 +96,204 @@ fn worktree_gitdir(contents: &str, worktree: &Path) -> Option<PathBuf> {
     Some(normalize_path(&path))
 }
 
-/// An actionable suffix for a path under `coding/worktrees/`, which is the
-/// agent's scratch space, never an export (D13).
-fn worktree_hint(repo: &Path, projects_root: &Path, mounts: &[Mount]) -> Option<String> {
-    let worktrees = normalize_path(&projects_root.join("worktrees"));
-    let repo = normalize_path(repo);
-    if repo == worktrees || !path_is_under(&repo, &worktrees) {
-        return None;
-    }
-    let main = worktree_main_checkout(&repo, projects_root, mounts);
-    Some(match main {
-        Some(main) => format!(
-            "this is a git worktree, not an export; pass the exported main checkout {} \
-             as `repo` and the worktree's branch name as `branch`",
-            main.display()
-        ),
-        None => "this is a git worktree, not an export; pass the exported main checkout \
-                 as `repo` and the worktree's branch name as `branch`"
-            .to_owned(),
-    })
-}
-
-/// The deepest live idmapped mount that contains `repo`.
-pub fn find_export_mount<'a>(
-    repo: &Path,
-    projects_root: &Path,
-    mounts: &'a [Mount],
-) -> Result<&'a Mount, Refusal> {
-    let repo = normalize_path(repo);
-    let projects_root = normalize_path(projects_root);
-    let not_exported = || {
-        let mut message = format!("not a live skybox export: {}", repo.display());
-        if let Some(hint) = worktree_hint(&repo, &projects_root, mounts) {
-            message.push_str(" — ");
-            message.push_str(&hint);
+/// Resolve a worktree git directory's `commondir` file, falling back to the
+/// git directory itself when there is no readable `commondir`.
+fn common_gitdir_path(gitdir: &Path) -> PathBuf {
+    match fs::read_to_string(gitdir.join("commondir")) {
+        Ok(contents) => {
+            let value = contents.trim();
+            if value.is_empty() {
+                return gitdir.to_path_buf();
+            }
+            let path = Path::new(value);
+            let common = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                gitdir.join(path)
+            };
+            normalize_path(&common)
         }
-        Refusal::not_exported(message)
-    };
-    if !repos_under(&repo, &projects_root) {
-        return Err(not_exported());
+        Err(_) => gitdir.to_path_buf(),
     }
-    mounts
-        .iter()
-        .filter(|mount| {
-            mount.idmapped()
-                && normalize_path(&mount.mountpoint) != projects_root
-                && path_is_under(&mount.mountpoint, &projects_root)
-                && path_is_under(&repo, &mount.mountpoint)
-        })
-        .max_by_key(|mount| mount.mountpoint.to_string_lossy().chars().count())
-        .ok_or_else(not_exported)
 }
 
-/// Return `(source_root, source_path)` for an agent-side repository path.
-///
-/// The agent-side path is resolved lexically against the mountpoint, then the
-/// host-side result is realpath'd and required to stay under the export root.
-/// This rejects a symlink inside the export that points at an unexported host
-/// path.
-pub fn resolve_export(
-    repo: &Path,
-    projects_root: &Path,
-    mounts: &[Mount],
-    uid: u32,
-) -> Result<(PathBuf, PathBuf), Refusal> {
-    let repo = normalize_path(repo);
-    let mount = find_export_mount(&repo, projects_root, mounts)?;
-    let source_root = source_for_mount(mount, mounts, projects_root, uid).ok_or_else(|| {
-        Refusal::not_exported(format!(
-            "export is not owned by the bridge user: {}",
-            mount.mountpoint.display()
-        ))
-    })?;
-    let source_root = realpath(&source_root).map_err(|err| {
-        Refusal::not_exported(format!("could not resolve the export source: {err}"))
-    })?;
-    let relative = relative_path(&repo, &mount.mountpoint);
-    let source = if relative == Path::new(".") {
-        source_root.clone()
+/// If `gitdir` belongs to a worktree of one of the allowed project roots,
+/// return that allowed root (normalized as recorded).
+fn worktree_allowed_root(gitdir: &Path, allowed: &[PathBuf]) -> Option<PathBuf> {
+    let gitdir_norm = normalize_path(gitdir);
+    let common_norm = common_gitdir_path(&gitdir_norm);
+    let gitdir_real = fs::canonicalize(&gitdir_norm).ok();
+    let common_real = gitdir_real.as_ref().map(|real| {
+        let common = common_gitdir_path(real);
+        fs::canonicalize(&common).unwrap_or(common)
+    });
+
+    for root in allowed {
+        if !root.is_absolute() {
+            continue;
+        }
+        let root_norm = normalize_path(root);
+        let root_real = fs::canonicalize(root).ok();
+
+        let mut candidates: Vec<&Path> = vec![&root_norm];
+        if let Some(real) = &root_real {
+            if real != &root_norm {
+                candidates.push(real);
+            }
+        }
+
+        for candidate_root in candidates {
+            let worktrees = candidate_root.join(".git").join("worktrees");
+            let git_common = candidate_root.join(".git");
+
+            let lexical_match = (gitdir_norm != worktrees
+                && path_is_under(&gitdir_norm, &worktrees))
+                || path_is_under(&common_norm, &git_common);
+            let real_match = gitdir_real.as_ref().is_some_and(|real| {
+                (real != &worktrees && path_is_under(real, &worktrees))
+                    || common_real
+                        .as_ref()
+                        .is_some_and(|common| path_is_under(common, &git_common))
+            });
+            if lexical_match || real_match {
+                return Some(root_norm);
+            }
+        }
+    }
+    None
+}
+
+/// An actionable suffix when an outside path is a worktree of an allowed
+/// project, or a generic worktree hint when the path only looks like one.
+fn worktree_hint(path: &Path, allowed: &[PathBuf]) -> Option<String> {
+    let path = normalize_path(path);
+    let mut saw_git_file = false;
+    for ancestor in path.ancestors() {
+        let Ok(contents) = fs::read_to_string(ancestor.join(".git")) else {
+            continue;
+        };
+        let Some(gitdir) = parse_worktree_gitdir(&contents, ancestor) else {
+            continue;
+        };
+        saw_git_file = true;
+        if let Some(root) = worktree_allowed_root(&gitdir, allowed) {
+            return Some(format!(
+                "this is a git worktree, not an exported project; pass the exported project {} \
+                 as `repo` and the worktree's branch name as `branch`",
+                root.display()
+            ));
+        }
+    }
+    let in_worktrees_dir = path
+        .components()
+        .any(|component| component.as_os_str() == std::ffi::OsStr::new("worktrees"));
+    if saw_git_file || in_worktrees_dir {
+        Some(
+            "this is a git worktree, not an exported project; pass the exported project \
+             as `repo` and the worktree's branch name as `branch`"
+                .to_owned(),
+        )
     } else {
-        realpath(&source_root.join(&relative)).map_err(|err| {
-            Refusal::not_exported(format!("could not resolve the requested path: {err}"))
-        })?
-    };
-    if !path_is_under(&source, &source_root) {
+        None
+    }
+}
+
+fn not_exported_message(
+    repo: &Path,
+    hint_path: &Path,
+    allowed: &[PathBuf],
+    detail: Option<String>,
+) -> String {
+    let mut message = format!("not an exported skybox project: {}", repo.display());
+    if let Some(detail) = detail {
+        message.push_str(" (");
+        message.push_str(&detail);
+        message.push(')');
+    }
+    if let Some(hint) = worktree_hint(hint_path, allowed) {
+        message.push_str(" — ");
+        message.push_str(&hint);
+    }
+    message
+}
+
+/// Resolve an agent-side repository path against the session's exported
+/// project allowlist.
+///
+/// `allowed` holds the canonical exported project paths recorded by the host
+/// launcher. The requested path must be absolute, normalize to a component-wise
+/// descendant (or equal) of an allowed root, and still resolve there after
+/// following symlinks. Returns the canonical realpaths of the matching project
+/// root and the requested path.
+pub fn resolve_export(repo: &Path, allowed: &[PathBuf]) -> Result<ResolvedExport, Refusal> {
+    if !repo.is_absolute() {
         return Err(Refusal::not_exported(format!(
-            "path escapes the export: {}",
+            "not an exported skybox project: {}",
             repo.display()
         )));
     }
-    Ok((source_root, source))
+
+    let repo_norm = normalize_path(repo);
+    let Some(root) = matching_allowed_root(&repo_norm, allowed) else {
+        return Err(Refusal::not_exported(not_exported_message(
+            repo, &repo_norm, allowed, None,
+        )));
+    };
+
+    let root_real = fs::canonicalize(root).map_err(|err| {
+        Refusal::not_exported(not_exported_message(
+            repo,
+            &repo_norm,
+            allowed,
+            Some(format!(
+                "could not resolve the exported project root {}: {err}",
+                root.display()
+            )),
+        ))
+    })?;
+    let path = fs::canonicalize(&repo_norm).map_err(|err| {
+        Refusal::not_exported(not_exported_message(
+            repo,
+            &repo_norm,
+            allowed,
+            Some(format!("could not resolve path: {err}")),
+        ))
+    })?;
+    if !path_is_under(&path, &root_real) {
+        return Err(Refusal::not_exported(not_exported_message(
+            repo,
+            &path,
+            allowed,
+            Some(format!(
+                "path escapes the exported project {}",
+                root_real.display()
+            )),
+        )));
+    }
+    Ok(ResolvedExport {
+        root: root_real,
+        path,
+    })
 }
 
-/// Map an agent-side path under a live mount to its host export root.
-///
-/// Linked worktrees created inside the coding root record the agent-side path
-/// of their common git dir. The bridge can still use that if the path is a
-/// subdirectory of a live export: resolve it through the mount table instead
-/// of trusting it as a host path.
-pub fn host_export_root(
-    path: &Path,
-    projects_root: &Path,
-    mounts: &[Mount],
-    uid: u32,
-) -> Option<PathBuf> {
-    if !path_is_under(path, projects_root) {
-        return None;
+/// Canonical realpaths of the absolute allowed roots.
+fn canonical_allowed_roots(allowed: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in allowed {
+        if !root.is_absolute() {
+            continue;
+        }
+        if let Ok(real) = fs::canonicalize(root) {
+            if !roots.contains(&real) {
+                roots.push(real);
+            }
+        }
     }
-    let (root, _source) = resolve_export(path, projects_root, mounts, uid).ok()?;
-    Some(root)
+    roots
 }
 
 /// Check that a repository toplevel and its git directory are inside the
-/// export.
+/// session's exported project(s).
 ///
 /// `top`, `common` and `gitdir` are the raw outputs of `git rev-parse`
 /// (`--show-toplevel`, `--git-common-dir`, `--git-dir`), which the bridge
@@ -426,38 +302,34 @@ pub fn check_git_identity(
     top: &Path,
     common: &Path,
     gitdir: &Path,
-    source_root: &Path,
-    projects_root: &Path,
-    mounts: &[Mount],
-    uid: u32,
+    allowed: &[PathBuf],
 ) -> Result<PathBuf, Refusal> {
-    let top = realpath(top)
+    let top = fs::canonicalize(top)
         .map_err(|err| Refusal::refused(format!("could not resolve the repository root: {err}")))?;
-    let source_root = realpath(source_root)
-        .map_err(|err| Refusal::refused(format!("could not resolve the export root: {err}")))?;
-    if !path_is_under(&top, &source_root) {
-        return Err(Refusal::refused("repository root is outside the export"));
-    }
-
-    let common = realpath(common).map_err(|err| {
+    let common = fs::canonicalize(common).map_err(|err| {
         Refusal::refused(format!("could not resolve the git common directory: {err}"))
     })?;
-    let gitdir = realpath(gitdir)
+    let gitdir = fs::canonicalize(gitdir)
         .map_err(|err| Refusal::refused(format!("could not resolve the git directory: {err}")))?;
+
+    let allowed_roots = canonical_allowed_roots(allowed);
+    if !allowed_roots.iter().any(|root| path_is_under(&top, root)) {
+        return Err(Refusal::refused(
+            "repository root is outside the exported project",
+        ));
+    }
+    if !allowed_roots
+        .iter()
+        .any(|root| path_is_under(&common, root))
+    {
+        return Err(Refusal::refused(
+            "git directory is not under an exported project \
+             (for a linked worktree, export its main checkout too)",
+        ));
+    }
     if !path_is_under(&gitdir, &common) {
         return Err(Refusal::refused(
             "git directory is not under its common directory",
-        ));
-    }
-
-    let mut allowed = vec![source_root];
-    allowed.extend(live_export_sources(mounts, projects_root, uid));
-    let common_root = host_export_root(&common, projects_root, mounts, uid);
-    let check_path = common_root.clone().unwrap_or_else(|| common.clone());
-    if !allowed.iter().any(|root| path_is_under(&check_path, root)) {
-        return Err(Refusal::refused(
-            "git directory is not under an exported repository \
-             (for a linked worktree, export its main checkout too)",
         ));
     }
     crate::git::reject_git_storage(&common, &gitdir)?;
@@ -467,30 +339,40 @@ pub fn check_git_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mountinfo::parse_mountinfo;
+    use crate::RefusalKind;
     use std::os::unix::fs::symlink;
 
-    fn uid_of(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().uid()
+    fn canonical(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap()
     }
 
-    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Vec<Mount>) {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path();
-        let home = base.join("home");
-        let coding = base.join("coding");
-        let project = home.join("project");
-        let target = coding.join("project");
-        fs::create_dir_all(project.join("sub")).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        let mounts = parse_mountinfo(&format!(
-            "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
-             2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
-            home = home.display(),
-            project = project.display(),
-            target = target.display(),
-        ));
-        (temp, coding, project, target, mounts)
+    fn make_project(parent: &Path, name: &str) -> PathBuf {
+        let project = parent.join(name);
+        fs::create_dir_all(&project).unwrap();
+        project
+    }
+
+    fn make_git_dir(project: &Path) -> PathBuf {
+        let git = project.join(".git");
+        fs::create_dir_all(git.join("objects/info")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("config"), "").unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        git
+    }
+
+    fn make_worktree(base: &Path, project_root: &Path, name: &str) -> PathBuf {
+        let worktree = base.join("sessions/session-id/worktrees").join(name);
+        fs::create_dir_all(worktree.join("src/deep")).unwrap();
+        let gitdir = project_root.join(".git/worktrees").join(name);
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        worktree
     }
 
     #[test]
@@ -512,252 +394,428 @@ mod tests {
     }
 
     #[test]
-    fn resolves_target_and_subdirectory() {
-        let (_temp, coding, project, target, mounts) = fixture();
-        let uid = uid_of(&project);
-        let project = fs::canonicalize(&project).unwrap();
+    fn accepts_project_root_and_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        fs::create_dir_all(project.join("sub")).unwrap();
+        let allowed = vec![canonical(&project)];
 
-        let (root, source) = resolve_export(&target, &coding, &mounts, uid).unwrap();
-        assert_eq!(root, project);
-        assert_eq!(source, project);
+        let resolved = resolve_export(&project, &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&project));
+        assert_eq!(resolved.path, canonical(&project));
 
-        let (root, source) = resolve_export(&target.join("sub"), &coding, &mounts, uid).unwrap();
-        assert_eq!(root, project);
-        assert_eq!(source, project.join("sub"));
+        let resolved = resolve_export(&project.join("sub"), &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&project));
+        assert_eq!(resolved.path, canonical(&project.join("sub")));
+
+        let resolved = resolve_export(&project.join("sub").join(".."), &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&project));
+        assert_eq!(resolved.path, canonical(&project));
     }
 
     #[test]
-    fn rejects_a_path_outside_an_export() {
-        let (_temp, coding, _project, _target, mounts) = fixture();
-        let refusal =
-            resolve_export(&coding.join("other"), &coding, &mounts, uid_of(&coding)).unwrap_err();
-        assert_eq!(refusal.kind, crate::RefusalKind::NotExported);
-        assert!(refusal.message.starts_with("not a live skybox export:"));
+    fn multiple_allowed_projects_pick_the_right_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let one = make_project(temp.path(), "one");
+        let two = make_project(temp.path(), "two");
+        fs::create_dir_all(two.join("sub")).unwrap();
+        let allowed = vec![canonical(&one), canonical(&two)];
+
+        let resolved = resolve_export(&two.join("sub"), &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&two));
+        assert_eq!(resolved.path, canonical(&two.join("sub")));
+
+        let resolved = resolve_export(&one, &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&one));
+        assert_eq!(resolved.path, canonical(&one));
+    }
+
+    #[test]
+    fn deepest_allowed_project_wins_for_nested_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = make_project(temp.path(), "parent");
+        let child = make_project(&parent, "child");
+        fs::create_dir_all(child.join("sub")).unwrap();
+        let allowed = vec![canonical(&parent), canonical(&child)];
+
+        let resolved = resolve_export(&child.join("sub"), &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&child));
+        assert_eq!(resolved.path, canonical(&child.join("sub")));
+
+        let resolved = resolve_export(&parent, &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&parent));
+    }
+
+    #[test]
+    fn rejects_outside_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let outside = make_project(temp.path(), "outside");
+        let allowed = vec![canonical(&project)];
+
+        let refusal = resolve_export(&outside, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal.message.starts_with(&format!(
+            "not an exported skybox project: {}",
+            outside.display()
+        )));
         assert!(!refusal.message.contains("git worktree"));
     }
 
     #[test]
-    fn a_worktree_refusal_names_the_exported_main_checkout() {
-        let (_temp, coding, _project, target, mounts) = fixture();
-        let worktree = coding.join("worktrees/feature");
-        fs::create_dir_all(worktree.join("sub")).unwrap();
-        fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}/.git/worktrees/feature\n", target.display()),
-        )
-        .unwrap();
+    fn rejects_sibling_prefix_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "foo");
+        let sibling = make_project(temp.path(), "foobar");
+        let allowed = vec![canonical(&project)];
 
-        let refusal = resolve_export(&worktree, &coding, &mounts, uid_of(&coding)).unwrap_err();
-        assert_eq!(refusal.kind, crate::RefusalKind::NotExported);
-        assert!(refusal.message.contains("git worktree, not an export"));
-        assert!(refusal.message.contains(&target.display().to_string()));
-        assert!(refusal.message.contains("worktree's branch name"));
-    }
-
-    #[test]
-    fn a_worktree_subdirectory_gets_the_same_hint() {
-        let (_temp, coding, _project, target, mounts) = fixture();
-        let worktree = coding.join("worktrees/feature");
-        fs::create_dir_all(worktree.join("src/deep")).unwrap();
-        fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}/.git/worktrees/feature\n", target.display()),
-        )
-        .unwrap();
-
-        let refusal = resolve_export(
-            &worktree.join("src/deep"),
-            &coding,
-            &mounts,
-            uid_of(&coding),
-        )
-        .unwrap_err();
-        assert!(refusal.message.contains("git worktree, not an export"));
-        assert!(refusal.message.contains(&target.display().to_string()));
-    }
-
-    #[test]
-    fn a_worktree_without_a_readable_git_file_still_gets_the_generic_hint() {
-        let (_temp, coding, _project, _target, mounts) = fixture();
-        let worktree = coding.join("worktrees/lost");
-        fs::create_dir_all(&worktree).unwrap();
-
-        let refusal = resolve_export(&worktree, &coding, &mounts, uid_of(&coding)).unwrap_err();
-        assert!(refusal.message.contains("git worktree, not an export"));
-        assert!(refusal.message.contains("exported main checkout"));
-    }
-
-    #[test]
-    fn rejects_the_coding_root_itself() {
-        let (_temp, coding, _project, _target, mounts) = fixture();
-        let refusal = resolve_export(&coding, &coding, &mounts, uid_of(&coding)).unwrap_err();
-        assert_eq!(refusal.kind, crate::RefusalKind::NotExported);
-    }
-
-    #[test]
-    fn rejects_a_foreign_owner() {
-        let (_temp, coding, project, target, mounts) = fixture();
-        let foreign = uid_of(&project).wrapping_add(1);
-        let refusal = resolve_export(&target, &coding, &mounts, foreign).unwrap_err();
-        assert_eq!(refusal.kind, crate::RefusalKind::NotExported);
+        let refusal = resolve_export(&sibling, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
         assert!(refusal
             .message
-            .starts_with("export is not owned by the bridge user:"));
+            .starts_with("not an exported skybox project:"));
     }
 
     #[test]
-    fn rejects_a_symlink_escaping_the_export() {
-        let (temp, coding, project, target, mounts) = fixture();
-        let secret = temp.path().join("secret");
-        fs::create_dir(&secret).unwrap();
+    fn rejects_relative_and_empty_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let allowed = vec![canonical(&project)];
+
+        for path in [Path::new(""), Path::new("relative/project"), Path::new(".")] {
+            let refusal = resolve_export(path, &allowed).unwrap_err();
+            assert_eq!(refusal.kind, RefusalKind::NotExported);
+            assert_eq!(
+                refusal.message,
+                format!("not an exported skybox project: {}", path.display())
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_missing_path_and_a_missing_allowed_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let allowed = vec![canonical(&project)];
+
+        let missing = project.join("missing");
+        let refusal = resolve_export(&missing, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal.message.starts_with(&format!(
+            "not an exported skybox project: {}",
+            missing.display()
+        )));
+
+        let missing_root = temp.path().join("missing-root");
+        let refusal = resolve_export(&missing_root.join("repo"), &[missing_root]).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal
+            .message
+            .starts_with("not an exported skybox project:"));
+    }
+
+    #[test]
+    fn rejects_traversal_escaping_the_allowed_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let outside = make_project(temp.path(), "outside");
+        let allowed = vec![canonical(&project)];
+
+        let traversal = project.join("..").join("outside");
+        assert_eq!(canonical(&traversal), canonical(&outside));
+        let refusal = resolve_export(&traversal, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal.message.starts_with(&format!(
+            "not an exported skybox project: {}",
+            traversal.display()
+        )));
+    }
+
+    #[test]
+    fn rejects_a_symlink_escaping_the_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let secret = make_project(temp.path(), "secret");
         symlink(&secret, project.join("escape")).unwrap();
-        let refusal =
-            resolve_export(&target.join("escape"), &coding, &mounts, uid_of(&project)).unwrap_err();
-        assert_eq!(refusal.kind, crate::RefusalKind::NotExported);
-        assert!(refusal.message.starts_with("path escapes the export:"));
+        let allowed = vec![canonical(&project)];
+
+        let refusal = resolve_export(&project.join("escape"), &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal
+            .message
+            .starts_with("not an exported skybox project:"));
+        assert!(refusal.message.contains("escapes the exported project"));
     }
 
     #[test]
-    fn find_export_mount_picks_the_deepest_mount() {
-        let (temp, coding, project, target, mounts) = fixture();
-        let nested = project.join("nested");
-        fs::create_dir(&nested).unwrap();
-        let nested_target = target.join("nested");
-        fs::create_dir(&nested_target).unwrap();
-        let mut mounts = mounts;
-        mounts.push(
-            parse_mountinfo(&format!(
-                "3 1 0:1 {nested} {nested_target} rw,idmapped - btrfs /dev/x rw\n",
-                nested = nested.display(),
-                nested_target = nested_target.display(),
-            ))
-            .remove(0),
-        );
-        let found = find_export_mount(&nested_target, &coding, &mounts).unwrap();
-        assert_eq!(found.mountpoint, nested_target);
+    fn accepts_a_symlink_inside_the_project_with_canonical_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        fs::create_dir_all(project.join("real/deep")).unwrap();
+        symlink(project.join("real"), project.join("alias")).unwrap();
+        let allowed = vec![canonical(&project)];
+
+        let resolved = resolve_export(&project.join("alias/deep"), &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&project));
+        assert_eq!(resolved.path, canonical(&project.join("real/deep")));
+    }
+
+    #[test]
+    fn symlinked_allowed_root_returns_canonical_root_and_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        fs::create_dir_all(project.join("sub")).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&project, &alias).unwrap();
+        let allowed = vec![alias.clone()];
+
+        let resolved = resolve_export(&alias.join("sub"), &allowed).unwrap();
+        assert_eq!(resolved.root, canonical(&project));
+        assert_eq!(resolved.path, canonical(&project.join("sub")));
+    }
+
+    #[test]
+    fn worktree_refusal_names_the_exported_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let root = canonical(&project);
+        let worktree = make_worktree(temp.path(), &root, "feature");
+        let allowed = vec![root.clone()];
+
+        let refusal = resolve_export(&worktree, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
         assert_eq!(
-            find_export_mount(&target, &coding, &mounts)
-                .unwrap()
-                .mountpoint,
-            target
-        );
-        let _ = temp;
-    }
-
-    #[test]
-    fn live_sources_lists_only_our_exports() {
-        let (_temp, coding, project, _target, mounts) = fixture();
-        let sources = live_export_sources(&mounts, &coding, uid_of(&project));
-        assert_eq!(sources, vec![fs::canonicalize(&project).unwrap()]);
-        assert!(live_export_sources(&mounts, &coding, uid_of(&project) + 1).is_empty());
-    }
-
-    #[test]
-    fn live_exports_lists_targets_and_their_sources() {
-        let (_temp, coding, project, target, mounts) = fixture();
-        let exports = live_exports(&mounts, &coding);
-        assert_eq!(
-            exports,
-            vec![Export {
-                mountpoint: target,
-                source: Some(fs::canonicalize(&project).unwrap()),
-            }]
+            refusal.message,
+            format!(
+                "not an exported skybox project: {} — this is a git worktree, not an \
+                 exported project; pass the exported project {} as `repo` and the \
+                 worktree's branch name as `branch`",
+                worktree.display(),
+                root.display()
+            )
         );
     }
 
     #[test]
-    fn live_exports_skips_the_root_and_plain_mounts() {
-        let (temp, coding, _project, target, mounts) = fixture();
-        let plain = coding.join("plain");
-        fs::create_dir(&plain).unwrap();
-        let mut mounts = mounts;
-        mounts.push(
-            parse_mountinfo(&format!(
-                "3 1 0:1 {plain} {plain} rw - btrfs /dev/x rw\n",
-                plain = plain.display(),
-            ))
-            .remove(0),
-        );
-        let exports = live_exports(&mounts, &coding);
-        assert_eq!(exports.len(), 1);
-        assert_eq!(exports[0].mountpoint, target);
-        let _ = temp;
+    fn worktree_subdirectory_gets_the_same_hint() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let root = canonical(&project);
+        let worktree = make_worktree(temp.path(), &root, "feature");
+        let subdirectory = worktree.join("src/deep");
+        let allowed = vec![root.clone()];
+
+        let refusal = resolve_export(&subdirectory, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal.message.starts_with(&format!(
+            "not an exported skybox project: {}",
+            subdirectory.display()
+        )));
+        assert!(refusal
+            .message
+            .contains("this is a git worktree, not an exported project"));
+        assert!(refusal.message.contains(&format!(
+            "pass the exported project {} as `repo` and the worktree's branch name as `branch`",
+            root.display()
+        )));
     }
 
     #[test]
-    fn live_exports_deduplicates_propagated_mounts() {
-        let (_temp, coding, _project, _target, mounts) = fixture();
-        let project = coding.join("project");
-        let mut mounts = mounts;
-        mounts.push(
-            parse_mountinfo(&format!(
-                "3 2 0:1 {project} {project} rw,idmapped - btrfs /dev/x rw\n",
-                project = project.display(),
-            ))
-            .remove(0),
-        );
-        assert_eq!(live_exports(&mounts, &coding).len(), 1);
+    fn worktree_with_commondir_under_allowed_git_gets_the_hint() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let root = canonical(&project);
+        let worktree = temp.path().join("custom/worktree");
+        fs::create_dir_all(&worktree).unwrap();
+        let gitdir = temp.path().join("custom-gitdir");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(
+            gitdir.join("commondir"),
+            format!("{}\n", root.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let allowed = vec![root.clone()];
+
+        let refusal = resolve_export(&worktree, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal.message.contains(&format!(
+            "pass the exported project {} as `repo`",
+            root.display()
+        )));
+    }
+
+    #[test]
+    fn relative_worktree_gitdir_is_resolved_from_the_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let root = canonical(&project);
+        let worktree = make_worktree(temp.path(), &root, "feature");
+        let absolute_gitdir = root.join(".git/worktrees/feature");
+        let relative = pathdiff(&worktree, &absolute_gitdir);
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", relative.display()),
+        )
+        .unwrap();
+        let allowed = vec![root.clone()];
+
+        let refusal = resolve_export(&worktree.join("src"), &allowed).unwrap_err();
+        assert!(refusal.message.contains(&format!(
+            "pass the exported project {} as `repo`",
+            root.display()
+        )));
+    }
+
+    fn pathdiff(from: &Path, to: &Path) -> PathBuf {
+        let from: Vec<_> = from.components().collect();
+        let to: Vec<_> = to.components().collect();
+        let common = from
+            .iter()
+            .zip(&to)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in common..from.len() {
+            relative.push("..");
+        }
+        for component in &to[common..] {
+            relative.push(component.as_os_str());
+        }
+        relative
+    }
+
+    #[test]
+    fn directory_named_worktrees_without_git_still_refuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let allowed = vec![canonical(&project)];
+        let lost = temp.path().join("sessions/id/worktrees/lost/src");
+        fs::create_dir_all(&lost).unwrap();
+
+        let refusal = resolve_export(&lost, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::NotExported);
+        assert!(refusal.message.starts_with(&format!(
+            "not an exported skybox project: {}",
+            lost.display()
+        )));
+        assert!(refusal.message.contains("git worktree"));
     }
 
     #[test]
     fn accepts_a_normal_git_identity() {
-        let (_temp, coding, project, _target, mounts) = fixture();
-        let git = project.join(".git");
-        fs::create_dir_all(git.join("objects/info")).unwrap();
-        fs::create_dir_all(git.join("refs/heads")).unwrap();
-        fs::write(git.join("config"), "").unwrap();
-        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let top = check_git_identity(
-            &project,
-            &git,
-            &git,
-            &project,
-            &coding,
-            &mounts,
-            uid_of(&project),
-        )
-        .unwrap();
-        assert_eq!(top, fs::canonicalize(&project).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let git = make_git_dir(&project);
+        let allowed = vec![canonical(&project)];
+
+        let top = check_git_identity(&project, &git, &git, &allowed).unwrap();
+        assert_eq!(top, canonical(&project));
     }
 
     #[test]
-    fn rejects_a_gitdir_outside_the_export() {
-        let (temp, coding, project, _target, mounts) = fixture();
-        let outside = temp.path().join("outside-git");
-        fs::create_dir_all(outside.join("objects")).unwrap();
-        fs::create_dir_all(outside.join("refs")).unwrap();
-        fs::write(outside.join("config"), "").unwrap();
-        fs::write(outside.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let refusal = check_git_identity(
-            &project,
-            &outside,
-            &outside,
-            &project,
-            &coding,
-            &mounts,
-            uid_of(&project),
-        )
-        .unwrap_err();
+    fn multiple_allowed_projects_accept_git_identity_in_any_of_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let one = make_project(temp.path(), "one");
+        let two = make_project(temp.path(), "two");
+        let git = make_git_dir(&two);
+        let allowed = vec![canonical(&one), canonical(&two)];
+
+        let top = check_git_identity(&two, &git, &git, &allowed).unwrap();
+        assert_eq!(top, canonical(&two));
+    }
+
+    #[test]
+    fn rejects_gitdir_outside_common() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let git = make_git_dir(&project);
+        let outside = make_project(temp.path(), "outside");
+        let allowed = vec![canonical(&project)];
+
+        let refusal = check_git_identity(&project, &git, &outside, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Refused);
+        assert_eq!(
+            refusal.message,
+            "git directory is not under its common directory"
+        );
+    }
+
+    #[test]
+    fn rejects_toplevel_outside_the_exported_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let git = make_git_dir(&project);
+        let outside = make_project(temp.path(), "outside");
+        let allowed = vec![canonical(&project)];
+
+        let refusal = check_git_identity(&outside, &git, &git, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Refused);
+        assert_eq!(
+            refusal.message,
+            "repository root is outside the exported project"
+        );
+    }
+
+    #[test]
+    fn rejects_common_outside_the_exported_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let outside = make_project(temp.path(), "outside");
+        let allowed = vec![canonical(&project)];
+
+        let refusal = check_git_identity(&project, &outside, &outside, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Refused);
+        assert_eq!(
+            refusal.message,
+            "git directory is not under an exported project \
+             (for a linked worktree, export its main checkout too)"
+        );
+    }
+
+    #[test]
+    fn maps_missing_git_inputs_to_refusals() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let git = make_git_dir(&project);
+        let missing = temp.path().join("missing");
+        let allowed = vec![canonical(&project)];
+
+        let refusal = check_git_identity(&missing, &git, &git, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Refused);
         assert!(refusal
             .message
-            .starts_with("git directory is not under an exported repository"));
+            .starts_with("could not resolve the repository root:"));
+
+        let refusal = check_git_identity(&project, &missing, &git, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Refused);
+        assert!(refusal
+            .message
+            .starts_with("could not resolve the git common directory:"));
+
+        let refusal = check_git_identity(&project, &git, &missing, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Refused);
+        assert!(refusal
+            .message
+            .starts_with("could not resolve the git directory:"));
     }
 
     #[test]
-    fn rejects_a_toplevel_outside_the_export() {
-        let (temp, coding, project, _target, mounts) = fixture();
-        let outside = temp.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        let refusal = check_git_identity(
-            &outside,
-            &outside,
-            &outside,
-            &project,
-            &coding,
-            &mounts,
-            uid_of(&project),
-        )
-        .unwrap_err();
-        assert_eq!(refusal.message, "repository root is outside the export");
+    fn propagates_git_storage_refusals() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = make_project(temp.path(), "project");
+        let git = make_git_dir(&project);
+        let secret = make_project(temp.path(), "secret");
+        fs::remove_dir_all(git.join("objects")).unwrap();
+        symlink(&secret, git.join("objects")).unwrap();
+        let allowed = vec![canonical(&project)];
+
+        let refusal = check_git_identity(&project, &git, &git, &allowed).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Refused);
+        assert_eq!(refusal.message, "refusing a symlinked git objects");
     }
 }

@@ -1,8 +1,9 @@
-//! Pure policy decisions for the capability bridge.
+//! Pure policy decisions for the capability bridge and session export
+//! allowlist.
 //!
 //! No process spawning, no sockets, no clock and no environment here: the
-//! bridge reads the mount table, asks git for state, and passes both in. That
-//! keeps every refusal unit-testable without a sandbox.
+//! bridge reads the host-only session record and asks git for state, and
+//! passes both in. That keeps every refusal unit-testable without a sandbox.
 //!
 //! It replaces the earlier Python bridge; the messages are kept where a test or
 //! a model may match on them.
@@ -17,7 +18,6 @@ pub mod branch;
 pub mod export;
 pub mod git;
 pub mod issue;
-pub mod mountinfo;
 pub mod plan;
 pub mod remote;
 pub mod text;
@@ -27,8 +27,7 @@ pub use branch::{
     validate_branch, validate_branch_with_ref_check,
 };
 pub use export::{
-    check_git_identity, find_export_mount, host_export_root, live_export_sources, live_exports,
-    normalize_path, path_is_under, repos_under, resolve_export, source_for_mount, Export,
+    check_git_identity, normalize_path, path_is_under, repos_under, resolve_export, ResolvedExport,
 };
 pub use git::{
     parse_config_pairs, reject_git_storage, reject_local_url_rewrites, unexpected_url_rewrites,
@@ -38,7 +37,6 @@ pub use issue::{
     parse_issue_limit, parse_issue_number, parse_issue_state, CreateIssuePlan, GetIssuePlan,
     IssueListPlan, IssueState,
 };
-pub use mountinfo::{parse_mountinfo, read_mountinfo, Mount};
 pub use plan::OpenPrPlan;
 pub use remote::{parse_github_remote, GithubSshRemote};
 pub use text::{
@@ -50,15 +48,11 @@ pub use skybox_types::limits::{
     DEFAULT_ISSUE_LIMIT, MAX_BODY, MAX_BRANCH, MAX_ISSUE_LIMIT, MAX_REPO, MAX_TITLE, MAX_URL,
 };
 
-/// The coding root shared with the sandbox (D13).
-pub const DEFAULT_PROJECTS_ROOT: &str = "/var/lib/opencode-agent/coding";
-
 /// Why a request was refused.
 ///
-/// `NotExported` is the routing case: the shim understands
-/// `{"skybox":"not-exported"}` and tries the next bridge, because another
-/// session may own the requested repository. Everything else is a plain
-/// refusal shown to the agent.
+/// `NotExported` is the not-exported refusal: the requested path is not the
+/// session's exported project (or a subdirectory of it). Everything else is a
+/// plain refusal shown to the agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalKind {
     NotExported,
@@ -87,7 +81,7 @@ impl Refusal {
         }
     }
 
-    /// True when the shim should try another bridge.
+    /// True when the refusal is the not-exported case.
     pub fn is_not_exported(&self) -> bool {
         self.kind == RefusalKind::NotExported
     }
@@ -100,3 +94,36 @@ impl std::fmt::Display for Refusal {
 }
 
 impl Error for Refusal {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn reexports_the_session_allowlist_api() {
+        let _: fn(&Path) -> PathBuf = normalize_path;
+        let _: fn(&Path, &Path) -> bool = path_is_under;
+        let _: fn(&Path, &[PathBuf]) -> Result<ResolvedExport, Refusal> = resolve_export;
+        let _: fn(&Path, &Path, &Path, &[PathBuf]) -> Result<PathBuf, Refusal> = check_git_identity;
+        let export = ResolvedExport {
+            root: PathBuf::from("/project"),
+            path: PathBuf::from("/project/sub"),
+        };
+        assert_eq!(export.root, PathBuf::from("/project"));
+        assert_eq!(export.path, PathBuf::from("/project/sub"));
+    }
+
+    #[test]
+    fn refusal_constructors_and_display() {
+        let not_exported = Refusal::not_exported("not an exported skybox project: /x");
+        assert!(not_exported.is_not_exported());
+        assert_eq!(
+            not_exported.to_string(),
+            "not an exported skybox project: /x"
+        );
+        let refused = Refusal::refused("nope");
+        assert!(!refused.is_not_exported());
+        assert_eq!(refused.kind, RefusalKind::Refused);
+    }
+}

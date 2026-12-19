@@ -1,0 +1,526 @@
+//! Rootless Podman preflight checks.
+//!
+//! Every check has an actionable repair hint. `check` is driven through a
+//! small probe trait so the failure modes can be unit-tested without root
+//! files, setuid binaries or a working rootless Podman.
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::podman::{find_in_path, is_executable};
+
+pub const DEFAULT_PODMAN: &str = "podman";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperStatus {
+    pub path: PathBuf,
+    pub privileged: bool,
+    pub mechanism: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsernsStatus {
+    Enabled,
+    Disabled(String),
+    Unknown,
+}
+
+pub trait PreflightProbe {
+    fn podman_binary(&self) -> Option<PathBuf>;
+    fn podman_rootless(&self, podman: &Path) -> Result<bool, String>;
+    fn user_name(&self) -> String;
+    fn uid(&self) -> u32;
+    fn subuid(&self) -> Result<String, String>;
+    fn subgid(&self) -> Result<String, String>;
+    fn helper(&self, name: &str) -> Result<Option<HelperStatus>, String>;
+    fn unprivileged_userns(&self) -> UsernsStatus;
+}
+
+pub struct SystemProbe;
+
+impl PreflightProbe for SystemProbe {
+    fn podman_binary(&self) -> Option<PathBuf> {
+        resolve_podman_binary()
+    }
+
+    fn podman_rootless(&self, podman: &Path) -> Result<bool, String> {
+        podman_rootless(podman)
+    }
+
+    fn user_name(&self) -> String {
+        if let Ok(user) = env::var("USER") {
+            if !user.is_empty() {
+                return user;
+            }
+        }
+        current_user_name().unwrap_or_else(|| rustix::process::geteuid().as_raw().to_string())
+    }
+
+    fn uid(&self) -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    fn subuid(&self) -> Result<String, String> {
+        let path = env::var_os("SKYBOX_SUBUID_PATH")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/subuid"));
+        fs::read_to_string(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))
+    }
+
+    fn subgid(&self) -> Result<String, String> {
+        let path = env::var_os("SKYBOX_SUBGID_PATH")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/subgid"));
+        fs::read_to_string(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))
+    }
+
+    fn helper(&self, name: &str) -> Result<Option<HelperStatus>, String> {
+        let executable = find_in_path(name).or_else(|| {
+            let candidate = PathBuf::from("/usr/bin").join(name);
+            is_executable(&candidate).then_some(candidate)
+        });
+        let Some(executable) = executable else {
+            // A non-executable file is still a useful diagnostic.
+            for directory in ["/usr/bin", "/bin", "/usr/local/bin"] {
+                let candidate = Path::new(directory).join(name);
+                if fs::symlink_metadata(&candidate).is_ok() {
+                    return Err(format!("{} is not executable", candidate.display()));
+                }
+            }
+            return Ok(None);
+        };
+        let metadata = fs::metadata(&executable)
+            .map_err(|error| format!("could not stat {}: {error}", executable.display()))?;
+        if metadata.mode() & 0o111 == 0 {
+            return Err(format!("{} is not executable", executable.display()));
+        }
+        let setuid_root = metadata.uid() == 0 && metadata.mode() & 0o4000 != 0;
+        if setuid_root {
+            return Ok(Some(HelperStatus {
+                path: executable,
+                privileged: true,
+                mechanism: "setuid-root".to_owned(),
+            }));
+        }
+        let cap = if name == "newgidmap" {
+            "cap_setgid"
+        } else {
+            "cap_setuid"
+        };
+        let has_cap = find_in_path("getcap")
+            .or_else(|| {
+                ["/usr/bin/getcap", "/usr/sbin/getcap"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|path| is_executable(path))
+            })
+            .map(|getcap| {
+                Command::new(getcap)
+                    .arg(&executable)
+                    .stdin(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| String::from_utf8_lossy(&output.stdout).contains(cap))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        Ok(Some(HelperStatus {
+            path: executable,
+            privileged: has_cap,
+            mechanism: if has_cap {
+                format!("file capability {cap}")
+            } else {
+                "no setuid bit or file capability".to_owned()
+            },
+        }))
+    }
+
+    fn unprivileged_userns(&self) -> UsernsStatus {
+        system_userns_status()
+    }
+}
+
+/// Resolve the Podman executable; `SKYBOX_PODMAN` is a test/developer
+/// override, otherwise the first `podman` on `PATH`.
+pub fn resolve_podman_binary() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("SKYBOX_PODMAN").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.components().count() > 1 || path.is_absolute() {
+            return is_executable(&path).then_some(path);
+        }
+        if let Some(text) = path.to_str() {
+            return find_in_path(text);
+        }
+    }
+    find_in_path(DEFAULT_PODMAN)
+}
+
+pub fn podman_rootless(podman: &Path) -> Result<bool, String> {
+    let output = Command::new(podman)
+        .args(["info", "--format", "{{.Host.Security.Rootless}}"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", podman.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("podman info exited non-zero");
+        return Err(detail.to_owned());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match stdout.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "unexpected podman rootless value `{other}` (expected true or false)"
+        )),
+    }
+}
+
+fn current_user_name() -> Option<String> {
+    let uid = rustix::process::geteuid().as_raw().to_string();
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _password = fields.next()?;
+        let user_id = fields.next()?;
+        (user_id == uid).then(|| name.to_owned())
+    })
+}
+
+fn system_userns_status() -> UsernsStatus {
+    let clone_path = env::var_os("SKYBOX_UNPRIVILEGED_USERNS_CLONE_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/proc/sys/kernel/unprivileged_userns_clone"));
+    if let Ok(text) = fs::read_to_string(&clone_path) {
+        return match text.trim() {
+            "0" => UsernsStatus::Disabled(format!("{} is 0", clone_path.display())),
+            _ => UsernsStatus::Enabled,
+        };
+    }
+    let max_path = Path::new("/proc/sys/user/max_user_namespaces");
+    if let Ok(text) = fs::read_to_string(max_path) {
+        return match text.trim().parse::<u64>() {
+            Ok(0) => UsernsStatus::Disabled(format!("{} is 0", max_path.display())),
+            Ok(_) => UsernsStatus::Enabled,
+            Err(_) => UsernsStatus::Unknown,
+        };
+    }
+    UsernsStatus::Unknown
+}
+
+fn range_present(text: &str, user: &str, uid: u32) -> bool {
+    let uid_text = uid.to_string();
+    text.lines().any(|line| {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else {
+            return false;
+        };
+        let Some(start) = fields.next() else {
+            return false;
+        };
+        let Some(count) = fields.next() else {
+            return false;
+        };
+        if name != user && name != uid_text {
+            return false;
+        }
+        matches!(
+            (start.trim().parse::<u64>(), count.trim().parse::<u64>()),
+            (Ok(_), Ok(count)) if count > 0
+        )
+    })
+}
+
+/// Validate every precondition and return all failures at once so the user can
+/// fix them in one go.
+pub fn check(probe: &impl PreflightProbe) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    let user = probe.user_name();
+    let uid = probe.uid();
+
+    let podman = probe.podman_binary();
+    match &podman {
+        Some(podman) => match probe.podman_rootless(podman) {
+            Ok(true) => {}
+            Ok(false) => errors.push(
+                "podman is running rootful (Rootless=false); run `skybox` as your normal user \
+                 with rootless Podman, not as root"
+                    .to_owned(),
+            ),
+            Err(error) => errors.push(format!(
+                "podman rootless check failed: {error}; check the rootless setup and run \
+                 `podman system migrate`"
+            )),
+        },
+        None => errors.push(
+            "podman is not installed or not on PATH; install it with: sudo pacman -S podman"
+                .to_owned(),
+        ),
+    }
+
+    match probe.subuid() {
+        Ok(text) if range_present(&text, &user, uid) => {}
+        Ok(_) => errors.push(format!(
+            "no subordinate UID range for `{user}` in /etc/subuid; add one with: \
+             sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 {user} \
+             (choose a free range), then run: podman system migrate"
+        )),
+        Err(error) => errors.push(format!(
+            "could not verify subordinate UID ranges: {error}; ensure /etc/subuid contains a \
+             range for `{user}` (for example with usermod --add-subuids ...)"
+        )),
+    }
+
+    match probe.subgid() {
+        Ok(text) if range_present(&text, &user, uid) => {}
+        Ok(_) => errors.push(format!(
+            "no subordinate GID range for `{user}` in /etc/subgid; add one with: \
+             sudo usermod --add-subgids 165536-231071 {user} (choose a free range), then run: \
+             podman system migrate"
+        )),
+        Err(error) => errors.push(format!(
+            "could not verify subordinate GID ranges: {error}; ensure /etc/subgid contains a \
+             range for `{user}` (for example with usermod --add-subgids ...)"
+        )),
+    }
+
+    for (name, capability) in [("newuidmap", "cap_setuid"), ("newgidmap", "cap_setgid")] {
+        match probe.helper(name) {
+            Ok(Some(status)) if status.privileged => {}
+            Ok(Some(status)) => errors.push(format!(
+                "`{name}` at {} is not privileged ({}); it needs setuid-root or the \
+                 {capability} file capability (install the shadow package and refresh its \
+                 permissions)",
+                status.path.display(),
+                status.mechanism
+            )),
+            Ok(None) => errors.push(format!(
+                "`{name}` is not installed or not executable; install the shadow package \
+                 (sudo pacman -S shadow)"
+            )),
+            Err(error) => errors.push(format!("`{name}` check failed: {error}")),
+        }
+    }
+
+    match probe.unprivileged_userns() {
+        UsernsStatus::Disabled(detail) => errors.push(format!(
+            "unprivileged user namespaces are disabled ({detail}); enable them, for example: \
+             sudo sysctl kernel.unprivileged_userns_clone=1"
+        )),
+        UsernsStatus::Unknown => errors.push(
+            "could not verify unprivileged user namespace support (missing \
+             /proc/sys/kernel/unprivileged_userns_clone and /proc/sys/user/max_user_namespaces)"
+                .to_owned(),
+        ),
+        UsernsStatus::Enabled => {}
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn preflight() -> Result<(), String> {
+    match check(&SystemProbe) {
+        Ok(()) => Ok(()),
+        Err(errors) => Err(format!(
+            "Podman preflight failed:\n{}",
+            errors
+                .iter()
+                .map(|error| format!("  - {error}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct FakeProbe {
+        podman: Option<PathBuf>,
+        rootless: Result<bool, String>,
+        user: String,
+        uid: u32,
+        subuid: Result<String, String>,
+        subgid: Result<String, String>,
+        newuidmap: Result<Option<HelperStatus>, String>,
+        newgidmap: Result<Option<HelperStatus>, String>,
+        userns: UsernsStatus,
+    }
+
+    impl FakeProbe {
+        fn passing() -> Self {
+            let helper = |name: &str| HelperStatus {
+                path: PathBuf::from(format!("/usr/bin/{name}")),
+                privileged: true,
+                mechanism: "setuid-root".to_owned(),
+            };
+            Self {
+                podman: Some(PathBuf::from("/usr/bin/podman")),
+                rootless: Ok(true),
+                user: "alice".to_owned(),
+                uid: 1000,
+                subuid: Ok("alice:100000:65536\n".to_owned()),
+                subgid: Ok("alice:100000:65536\n".to_owned()),
+                newuidmap: Ok(Some(helper("newuidmap"))),
+                newgidmap: Ok(Some(helper("newgidmap"))),
+                userns: UsernsStatus::Enabled,
+            }
+        }
+    }
+
+    impl PreflightProbe for FakeProbe {
+        fn podman_binary(&self) -> Option<PathBuf> {
+            self.podman.clone()
+        }
+        fn podman_rootless(&self, _podman: &Path) -> Result<bool, String> {
+            self.rootless.clone()
+        }
+        fn user_name(&self) -> String {
+            self.user.clone()
+        }
+        fn uid(&self) -> u32 {
+            self.uid
+        }
+        fn subuid(&self) -> Result<String, String> {
+            self.subuid.clone()
+        }
+        fn subgid(&self) -> Result<String, String> {
+            self.subgid.clone()
+        }
+        fn helper(&self, name: &str) -> Result<Option<HelperStatus>, String> {
+            if name == "newuidmap" {
+                self.newuidmap.clone()
+            } else {
+                self.newgidmap.clone()
+            }
+        }
+        fn unprivileged_userns(&self) -> UsernsStatus {
+            self.userns.clone()
+        }
+    }
+
+    #[test]
+    fn passing_environment_has_no_errors() {
+        assert_eq!(check(&FakeProbe::passing()), Ok(()));
+    }
+
+    #[test]
+    fn missing_subuid_fails_with_repair_hint() {
+        let mut probe = FakeProbe::passing();
+        probe.subuid = Ok("bob:100000:65536\n".to_owned());
+        let errors = check(&probe).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("no subordinate UID range for `alice`"));
+        assert!(errors[0].contains("usermod --add-subuids"));
+        assert!(errors[0].contains("podman system migrate"));
+    }
+
+    #[test]
+    fn missing_subgid_and_zero_count_fail() {
+        let mut probe = FakeProbe::passing();
+        probe.subuid = Ok("alice:100000:0\n".to_owned());
+        probe.subgid = Err("permission denied".to_owned());
+        let errors = check(&probe).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|error| error.contains("subordinate UID")));
+        assert!(errors.iter().any(|error| error.contains("subordinate GID")));
+    }
+
+    #[test]
+    fn rootful_podman_and_missing_podman_fail() {
+        let mut probe = FakeProbe::passing();
+        probe.rootless = Ok(false);
+        let errors = check(&probe).unwrap_err();
+        assert!(errors[0].contains("rootful"), "{errors:?}");
+
+        probe.rootless = Err("cannot clone: Operation not permitted".to_owned());
+        let errors = check(&probe).unwrap_err();
+        assert!(errors[0].contains("cannot clone"), "{errors:?}");
+        assert!(errors[0].contains("podman system migrate"));
+
+        probe.podman = None;
+        let errors = check(&probe).unwrap_err();
+        assert!(errors[0].contains("podman is not installed"), "{errors:?}");
+        assert!(errors[0].contains("pacman -S podman"));
+    }
+
+    #[test]
+    fn missing_or_unprivileged_helpers_fail() {
+        let mut probe = FakeProbe::passing();
+        probe.newuidmap = Ok(None);
+        probe.newgidmap = Ok(Some(HelperStatus {
+            path: PathBuf::from("/usr/bin/newgidmap"),
+            privileged: false,
+            mechanism: "no setuid bit or file capability".to_owned(),
+        }));
+        let errors = check(&probe).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("newuidmap"));
+        assert!(errors[0].contains("shadow"));
+        assert!(errors[1].contains("newgidmap"));
+        assert!(errors[1].contains("cap_setgid"));
+    }
+
+    #[test]
+    fn disabled_userns_fails() {
+        let mut probe = FakeProbe::passing();
+        probe.userns = UsernsStatus::Disabled("unprivileged_userns_clone is 0".to_owned());
+        let errors = check(&probe).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("unprivileged user namespaces"));
+        assert!(errors[0].contains("sysctl"));
+
+        probe.userns = UsernsStatus::Unknown;
+        let errors = check(&probe).unwrap_err();
+        assert!(errors[0].contains("could not verify"));
+    }
+
+    #[test]
+    fn subuid_accepts_numeric_uid_and_ignores_other_users() {
+        assert!(range_present("alice:100000:65536\n", "alice", 1000));
+        assert!(range_present("1000:100000:65536\n", "alice", 1000));
+        assert!(!range_present("alice:100000:0\n", "alice", 1000));
+        assert!(!range_present("bob:100000:65536\n", "alice", 1000));
+        assert!(!range_present("alice:bad:65536\n", "alice", 1000));
+        assert!(!range_present("", "alice", 1000));
+    }
+
+    #[test]
+    fn fake_podman_info_script_is_parsed() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("podman");
+        fs::write(&script, "#!/bin/sh\nprintf 'true\\n'\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(podman_rootless(&script), Ok(true));
+
+        fs::write(&script, "#!/bin/sh\necho 'nope' >&2\nexit 1\n").unwrap();
+        let error = podman_rootless(&script).unwrap_err();
+        assert!(error.contains("nope"), "{error}");
+
+        fs::write(&script, "#!/bin/sh\nprintf 'false\\n'\n").unwrap();
+        assert_eq!(podman_rootless(&script), Ok(false));
+    }
+}

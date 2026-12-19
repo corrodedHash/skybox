@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# check-egress — assert the D14 dependency boundary.
+# check-egress — assert the D14 dependency boundary for containerized skybox.
 #
-# Only skybox-bridge may depend on skybox-egress. The agent-side shim, the
-# policy crate and the CLI must never link an HTTP/TLS stack, and the shim and
-# policy must never spawn a process or open a network socket. See
-# docs/architecture.md.
+# Only the human-owned skybox-bridge may depend on skybox-egress. The agent-side
+# shim (skybox-mcp), the pure policy crate, the CLI, and the shared type/proto
+# crates must never link skybox-egress or an HTTP/TLS stack. The shim and policy
+# must never spawn a process, open a network socket, or depend on the retired
+# mountinfo table. skybox-cli may spawn local host commands (`podman`, `git`,
+# `getcap`, ...) but holds no remote authority. See openspec/changes/
+# containerized-skybox/design.md and AGENTS.md (D14).
 set -euo pipefail
 cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
 
@@ -22,10 +25,21 @@ for pkg in skybox-types skybox-proto skybox-policy skybox-mcp skybox-cli; do
     fi
 done
 
-# 2. Agent-side and policy code does no process or network I/O.
-if grep -RInE 'Command::new|TcpStream|UdpSocket|std::net' \
+# The agent-side shim must not pull in the policy crate or the egress boundary.
+mcp_tree=$(cargo tree -p skybox-mcp --edges normal 2>/dev/null || true)
+if grep -Eq 'skybox-policy|skybox-egress' <<<"$mcp_tree"; then
+    flag "skybox-mcp links skybox-policy or skybox-egress"
+fi
+
+# 2. Agent-side and policy code does no process or network I/O and does not
+#    read a mount table (the old mountinfo export resolution is retired).
+if grep -RInE 'Command::new|process::Command|TcpStream|TcpListener|UdpSocket|std::net' \
         crates/skybox-mcp crates/skybox-policy --include='*.rs'; then
     flag "agent-side or policy code contains process/network I/O"
+fi
+if grep -RInE 'mountinfo|/proc/self/mount' \
+        crates/skybox-mcp crates/skybox-policy --include='*.rs'; then
+    flag "agent-side or policy code references a mount table"
 fi
 
 # 3. Only the bridge depends on the egress crate, and it actually does.

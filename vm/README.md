@@ -188,9 +188,15 @@ stops.
 | `~/.local/state/opencode-vm/keys/<id>/` | you, `0600` | your copy of the per-run key |
 | `~/.local/state/opencode-vm/vms/<id>.json` | you, `0600` | per-run registry: id, port, alias, phase |
 | `~/.local/state/opencode-vm/lock` | you, `0600` | serializes `up`/`down` state changes |
-| `~/.ssh/opencode-vm/<id>/` (agent home) | `opencode-agent`, `0700` | that guest's key, `known_hosts`, `status` |
-| `~/.ssh/opencode-vm/status` (agent home) | `opencode-agent`, `0644` | one line per ready guest |
-| `127.0.0.1:4097…4197` | — | guest ssh range (4096 is the live `opencode-agent` service); `--port` or `VM_SSH_PORT`/`VM_SSH_PORT_MAX` changes it |
+| `<VM_AGENT_HOME>/.ssh/opencode-vm/<id>/` | `VM_AGENT_USER`, `0700` | that guest's key, `known_hosts`, `status` (defaults to the legacy `opencode-agent` home) |
+| `<VM_AGENT_HOME>/.ssh/opencode-vm/status` | `VM_AGENT_USER`, `0644` | one line per ready guest |
+| `127.0.0.1:4097…4197` | — | guest ssh range (4096 is not used by skybox); `--port` or `VM_SSH_PORT`/`VM_SSH_PORT_MAX` changes it |
+
+The VM subsystem is unchanged by the containerized session model: it still
+provisions its SSH files for `VM_AGENT_USER` / `VM_AGENT_HOME` (defaulting to
+the legacy `opencode-agent` account and home). Bridging containers to guests
+is deferred; on a fresh containerized install, set `VM_AGENT_USER` (and
+`VM_AGENT_HOME` if needed) or keep that legacy account if you use `skybox vm`.
 
 ## Limits (deliberate MVP cuts)
 

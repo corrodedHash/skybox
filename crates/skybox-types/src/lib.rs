@@ -85,38 +85,43 @@ impl Capability {
 
 /// The `initialize` instructions: one description of the whole bridge.
 pub static INSTRUCTIONS: &str = concat!(
-    "The skybox capability bridge can act on an exported repository with the ",
+    "The skybox capability bridge can act on an exported project with the ",
     "human's own credentials. It is a narrow bridge, not a general GitHub ",
     "client: `open_pr` pushes a branch and opens a pull request, `list_issues` ",
     "reads issue summaries, `get_issue` reads one issue with its comments, and ",
-    "`create_issue` opens an issue. Only paths under a live skybox export are ",
-    "accepted. `repo` is the exported checkout, not the remote repository; a ",
-    "worktree under `coding/worktrees/` is not an export, so pass the exported ",
-    "main checkout and the worktree's branch. Issues are read from and created ",
-    "in the remote recorded when `skybox` exported the project."
+    "`create_issue` opens an issue. Only paths under the session's exported ",
+    "project are accepted. `repo` is the absolute path of the exported ",
+    "project as visible in the container (path-identical to the host path), ",
+    "not the remote repository; a subdirectory of the project is accepted. ",
+    "Session worktrees live in the session's `worktrees/` directory (outside ",
+    "the exported project), are not exports, and must not be passed as `repo`; ",
+    "pass the exported project as `repo` and the worktree's branch as ",
+    "`branch`. Issues are read from and created in the remote recorded when ",
+    "`skybox` launched the session."
 );
 
 pub static OPEN_PR: &Capability = &Capability {
     name: "open_pr",
     description: concat!(
-        "Push a local branch from an exported repository and open a GitHub pull ",
-        "request. `repo` is the absolute agent-side path of a live skybox export ",
-        "(the exported checkout, not the remote repository); a subdirectory of ",
-        "the export is accepted. Worktrees under `coding/worktrees/` are not ",
-        "exports: if you developed in a worktree, pass the exported main ",
-        "checkout as `repo` and the worktree's branch name as `branch`; the ",
-        "branch is visible through the shared git directory. Preconditions: the ",
-        "export is live (run `skybox` in the project); the branch exists as a ",
-        "local ref in the exported checkout (it does not need to be checked out ",
-        "there); `origin` is the remote recorded when the export was created; ",
-        "the branch starts with feat/, fix/, docs/, chore/, refactor/, test/, ",
-        "perf/, build/, ci/ or style/; it is not the default branch; and it does ",
-        "not already exist on the remote at a different commit. `base` is ",
-        "optional: it must be an existing branch on the recorded remote and ",
-        "defaults to the default branch; pass the parent branch to open a ",
-        "stacked pull request. The base is never pushed. The bridge pushes ",
-        "with the human's SSH credentials and creates the pull request with ",
-        "their `gh` login. Returns the pull-request URL."
+        "Push a local branch from an exported project and open a GitHub pull ",
+        "request. `repo` is the absolute path of the session's exported project ",
+        "(the checkout itself, not the remote repository); a subdirectory of the ",
+        "project is accepted. Session worktrees in the session's `worktrees/` ",
+        "directory (outside the exported project) are not exports: if you ",
+        "developed in a worktree, pass the exported project as ",
+        "`repo` and the worktree's branch name as `branch`; the branch is ",
+        "visible through the shared git directory. Preconditions: the project is ",
+        "the session's exported project (run `skybox` in the project); the ",
+        "branch exists as a local ref in the exported project (it does not need ",
+        "to be checked out there); `origin` is the remote recorded when the ",
+        "session launched; the branch starts with feat/, fix/, docs/, chore/, ",
+        "refactor/, test/, perf/, build/, ci/ or style/; it is not the default ",
+        "branch; and it does not already exist on the remote at a different ",
+        "commit. `base` is optional: it must be an existing branch on the ",
+        "recorded remote and defaults to the default branch; pass the parent ",
+        "branch to open a stacked pull request. The base is never pushed. The ",
+        "bridge pushes with the human's SSH credentials and creates the pull ",
+        "request with their `gh` login. Returns the pull-request URL."
     ),
     egress: &[Egress::GitPushSsh, Egress::GithubApi],
     outbound: &[Field::Branch, Field::Base, Field::Title, Field::Body],
@@ -127,8 +132,9 @@ pub static OPEN_PR: &Capability = &Capability {
 pub static LIST_ISSUES: &Capability = &Capability {
     name: "list_issues",
     description: concat!(
-        "List issues in the exported repository. `repo` is the agent-side path of ",
-        "the live export, not the host path. ",
+        "List issues in the exported project. `repo` is the absolute path of ",
+        "the session's exported project (a subdirectory is accepted), not the ",
+        "remote repository. ",
         "`state` is open (default), closed or all; `limit` is 1-100 (default ",
         "30). Returns `{\"issues\": [...]}` with number, title, state, url, ",
         "author, labels and createdAt. Use `get_issue` to read an issue's body ",
@@ -143,9 +149,10 @@ pub static LIST_ISSUES: &Capability = &Capability {
 pub static GET_ISSUE: &Capability = &Capability {
     name: "get_issue",
     description: concat!(
-        "Read one issue from the exported repository, including its body and ",
-        "comments. `repo` is the agent-side path of the live export, not the host ",
-        "path; `number` is the issue number. Returns the issue object as JSON."
+        "Read one issue from the exported project, including its body and ",
+        "comments. `repo` is the absolute path of the session's exported ",
+        "project (a subdirectory is accepted), not the remote repository; ",
+        "`number` is the issue number. Returns the issue object as JSON."
     ),
     egress: &[Egress::GithubApi],
     outbound: &[Field::IssueNumber],
@@ -156,8 +163,9 @@ pub static GET_ISSUE: &Capability = &Capability {
 pub static CREATE_ISSUE: &Capability = &Capability {
     name: "create_issue",
     description: concat!(
-        "Open an issue in the exported repository with the human's `gh` login. ",
-        "`repo` is the agent-side path of the live export, not the host path. ",
+        "Open an issue in the exported project with the human's `gh` login. ",
+        "`repo` is the absolute path of the session's exported project (a ",
+        "subdirectory is accepted), not the remote repository. ",
         "`title` must be one non-blank line; `body` is Markdown. Returns the ",
         "issue URL."
     ),
@@ -166,6 +174,79 @@ pub static CREATE_ISSUE: &Capability = &Capability {
     schema: create_issue_schema,
     annotations: create_issue_annotations,
 };
+
+/// Shared names and the pure format of the launcher-provided session data.
+///
+/// The launcher passes the export descriptor to `skybox-mcp` through
+/// [`EXPORTS_ENV`] and configures the bridge socket through
+/// [`BRIDGE_SOCKET_ENV`]; inside the container the socket is fixed at
+/// [`BRIDGE_SOCKET_PATH`].
+pub mod session {
+    use serde_json::{json, Value};
+
+    /// Container path of the session-scoped capability bridge socket.
+    pub const BRIDGE_SOCKET_PATH: &str = "/run/skybox/bridge.sock";
+    /// Environment override for the session bridge socket path.
+    pub const BRIDGE_SOCKET_ENV: &str = "SKYBOX_BRIDGE_SOCKET";
+    /// Environment variable carrying the session export descriptor.
+    pub const EXPORTS_ENV: &str = "SKYBOX_EXPORTS";
+    /// Record schema version written by `skybox` and read by `skybox-bridge`.
+    pub const RECORD_VERSION: u64 = 1;
+
+    /// One exported project as listed in `skybox://exports`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ExportEntry {
+        pub name: String,
+        pub path: String,
+        pub source: String,
+    }
+
+    /// The JSON object passed to sessions through [`EXPORTS_ENV`].
+    pub fn exports_descriptor(entries: &[ExportEntry]) -> Value {
+        let exports: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name": entry.name,
+                    "path": entry.path,
+                    "source": entry.source,
+                })
+            })
+            .collect();
+        json!({"exports": exports})
+    }
+
+    /// Parse the launcher-provided export descriptor strictly.
+    pub fn parse_exports_descriptor(text: &str) -> Result<Vec<ExportEntry>, String> {
+        let value: Value =
+            serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
+        let Some(object) = value.as_object() else {
+            return Err("expected a JSON object".to_owned());
+        };
+        let Some(exports) = object.get("exports").and_then(Value::as_array) else {
+            return Err("missing array field `exports`".to_owned());
+        };
+        let mut entries = Vec::with_capacity(exports.len());
+        for (index, export) in exports.iter().enumerate() {
+            let Some(export) = export.as_object() else {
+                return Err(format!("export {index} is not an object"));
+            };
+            let field = |name: &str| -> Result<String, String> {
+                export
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("export {index} is missing string field `{name}`"))
+            };
+            entries.push(ExportEntry {
+                name: field("name")?,
+                path: field("path")?,
+                source: field("source")?,
+            });
+        }
+        Ok(entries)
+    }
+}
 
 pub static CAPABILITIES: &[&Capability] = &[OPEN_PR, LIST_ISSUES, GET_ISSUE, CREATE_ISSUE];
 
@@ -176,7 +257,7 @@ pub fn find(name: &str) -> Option<&'static Capability> {
         .find(|capability| capability.name == name)
 }
 
-const REPO_DESCRIPTION: &str = "Absolute agent-side path of the live export (the exported checkout, not the remote repository). A subdirectory of the export is accepted. Worktrees under coding/worktrees/ are not exports; pass the exported main checkout as `repo` and the worktree's branch name as `branch`.";
+const REPO_DESCRIPTION: &str = "Absolute path of the session's exported project as visible in the container (path-identical to the host path; the checkout itself, not the remote repository). A subdirectory of the project is accepted. Session worktrees in the session's `worktrees/` directory (outside the exported project) are not exports; pass the exported project as `repo` and the worktree's branch name as `branch`.";
 
 fn repo_schema(description: &str) -> Value {
     json!({
@@ -393,13 +474,13 @@ mod tests {
     #[test]
     fn open_pr_description_explains_exports_and_worktrees() {
         let description = OPEN_PR.description;
-        assert!(description.contains("live skybox export"));
+        assert!(description.contains("exported project"));
         assert!(description.contains("not the remote repository"));
-        assert!(description.contains("coding/worktrees/"));
-        assert!(description.contains("exported main checkout"));
+        assert!(description.contains("worktrees/"));
+        assert!(description.contains("pass the exported project"));
         assert!(description.contains("does not need to be checked out"));
         assert!(description.contains("feat/"));
-        assert!(description.contains("recorded when the export was created"));
+        assert!(description.contains("session launched"));
         assert!(description.contains("stacked"));
         assert!(description.contains("never pushed"));
     }
@@ -408,8 +489,27 @@ mod tests {
     fn the_repo_parameter_is_an_export_path() {
         let repo = &(OPEN_PR.schema)()["properties"]["repo"]["description"];
         let repo = repo.as_str().unwrap();
-        assert!(repo.contains("live export"));
+        assert!(repo.contains("exported project"));
         assert!(repo.contains("not the remote repository"));
-        assert!(repo.contains("coding/worktrees/"));
+        assert!(repo.contains("worktrees/"));
+    }
+
+    #[test]
+    fn exports_descriptor_round_trips_and_validates() {
+        let entries = vec![session::ExportEntry {
+            name: "project".to_owned(),
+            path: "/work/project".to_owned(),
+            source: "/work/project".to_owned(),
+        }];
+        let descriptor = session::exports_descriptor(&entries).to_string();
+        assert_eq!(session::parse_exports_descriptor(&descriptor), Ok(entries));
+
+        assert!(session::parse_exports_descriptor("[]").is_err());
+        assert!(session::parse_exports_descriptor(r#"{"exports":{}}"#).is_err());
+        assert!(session::parse_exports_descriptor(r#"{"exports":[{"name":"x"}]}"#).is_err());
+        assert_eq!(
+            session::parse_exports_descriptor(r#"{"exports":[]}"#),
+            Ok(Vec::new())
+        );
     }
 }
