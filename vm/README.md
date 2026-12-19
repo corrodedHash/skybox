@@ -138,7 +138,7 @@ fine: the domain restarts the same overlay.
 --release` produces `vm/target/release/vm`. The package installs it as
 `/usr/bin/skybox-vm`, and `crates/skybox-cli/src/main.rs` dispatches `skybox vm`
 to it. The earlier `rust-script` bins are gone (D9 → D10 → D15 in
-`docs/decisions.md`).
+`openspec/changes/archive/0000-baseline/decisions.md`).
 
 | Path | What |
 |---|---|
@@ -219,4 +219,5 @@ stops.
   `skybox vm down` still works; with more, it names the IDs instead of guessing.
 
 The longer design (relay, LLM shim, caches, a permanent unit) is in
-`docs/ideas/vm-boundary.md` on the `docs/vm-prior-art` branch.
+`docs/ideas/vm-boundary.md` on the `docs/vm-prior-art` branch (pre-migration
+history).

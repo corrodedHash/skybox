@@ -1,20 +1,42 @@
 # Agent notes
 
 How to work in this repo, and the rules that must not be broken by accident.
-The *why* is in `docs/decisions.md`; *what ships* is in `README.md`; work in
-flight is in `commitments.md`; open questions are in `docs/ideas/`.
+The behavior contract is `openspec/specs/`; the user manual is `README.md`;
+open changes and unimplemented specs are `openspec/changes/`; historical
+rationale (`Dn` records) is in
+`openspec/changes/archive/0000-baseline/decisions.md`. New design decisions and
+rejected alternatives go in the change's `design.md`.
+
+## OpenSpec workflow
+
+- Before changing behavior, read `openspec/specs/skybox/spec.md` and the
+  relevant invariants below.
+- Behavior changes go through an OpenSpec change under `openspec/changes/`:
+  `proposal.md`, delta `specs/`, `design.md`, and `tasks.md`. The workflow
+  skills live in `.agents/skills/`.
+- Validate with `npx --yes @fission-ai/openspec@latest validate --all --strict`
+  (or `openspec` when installed). Archive a change only after its tasks are
+  ticked.
+- Externally observable behavior belongs in the specs. Structural and security
+  invariants stay in code, tests, and this file.
 
 ## Before changing the sandbox
 
-Read `docs/decisions.md` before touching `crates/skybox-cli`, the unit,
-`write-sidecar`, the tmpfiles rule, or the `.install` hook. D1–D3 are
-load-bearing, and each exists because the obvious change broke something real —
-twice in a way that looked like a bug somewhere else (file creation failing with
-`EOVERFLOW`, V8 aborting on a WASM page).
+Read `openspec/changes/archive/0000-baseline/decisions.md` before touching
+`crates/skybox-cli`, the unit, `write-sidecar`, the tmpfiles rule, or the
+`.install` hook. D1–D3 are load-bearing, and each exists because the obvious
+change broke something real — twice in a way that looked like a bug somewhere
+else (file creation failing with `EOVERFLOW`, V8 aborting on a WASM page).
+
+`openspec/changes/containerized-skybox/` is an open, unimplemented change that
+would supersede D1/D3; the shipped code and the invariants below still follow
+the pre-container design until that change is applied.
 
 ## Invariants
 
-One line each; the ID is where the reasoning is.
+One line each; the ID is where the reasoning is (historical `Dn` IDs refer to
+`openspec/changes/archive/0000-baseline/decisions.md` unless the active change's
+design says otherwise).
 
 - The boundary is the OS user plus the export, **not** the systemd hardening.
   Don't replace it with a namespace or a container without superseding D1.
@@ -70,29 +92,29 @@ the Arch-only package revision. The rule is Arch's:
   `source=()`; edits to `write-sidecar`, the unit or the tmpfiles still
   invalidate `sha256sums`, and any change to shipped code needs a revision —
   never re-cut an existing `pkgrel` silently.
-- **Docs change nothing.** `README.md`, `AGENTS.md`, `commitments.md` and
-  `docs/` are not in `source=()`, so a commit touching only them needs no
-  revision at all.
+- **Docs change nothing.** `README.md`, `AGENTS.md`, `openspec/` and `.agents/`
+  are not in `source=()`, so a commit touching only them needs no revision at
+  all.
 
 Committing and tagging stay manual; the commit message is the release note.
 
 ## Where things go
 
-Each file has one direction of change. Adding a second kind of content to one of
-them is what makes docs rot.
+Each path has one job. Adding a second kind of content is what makes docs rot.
 
-| File | Job | Changes by |
+| Path | Job | Changes by |
 |---|---|---|
 | `README.md` | user manual: what it does, how to use it, what it guarantees | rewriting |
-| `AGENTS.md` | how to work here: conventions, invariants (this file) | adding one-line rules |
-| `commitments.md` | work in flight, each with an exit condition | deleting lines |
-| `docs/decisions.md` | `Dn` records: choice, why, what would change it | appending |
-| `docs/architecture.md` | component map: trust zones, crate graph, egress rules | rewriting |
-| `docs/ideas/` | open questions | deleting files |
+| `AGENTS.md` | how to work here: conventions, invariants | adding one-line rules |
+| `openspec/config.yaml` | planning context and artifact rules | editing |
+| `openspec/specs/` | current behavior contract (requirements and scenarios) | syncing/archiving changes |
+| `openspec/changes/<id>/` | proposal, delta specs, design, and tasks for work in flight | editing, then archiving |
+| `openspec/changes/archive/` | completed changes and the baseline decision/architecture history | archiving |
 
-An idea does not graduate *in place*: it becomes a decision (yes **or** no), or
-a commitment, and the idea file is deleted — git history is the archive. Rules
-are in `docs/ideas/README.md`.
+Open questions are open changes under `openspec/changes/` (for example
+`github-pr-access`) until decided. A decided change archives and its design
+keeps the rejected alternatives; git history is the archive for superseded
+scratch notes.
 
 ## Shell
 

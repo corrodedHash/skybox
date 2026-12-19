@@ -1,8 +1,16 @@
-# Architecture
+# Design: OS-user skybox baseline (archived 2026-12-19)
+
+**Status:** Historical baseline recorded when the repo migrated to OpenSpec.
+Paths under `docs/` and `commitments.md` in this file refer to pre-migration
+locations preserved in git history. Historical decisions and rejected
+alternatives are in [decisions.md](decisions.md); the 2026-12-05 sandbox
+assessment is in [assessment.md](assessment.md).
+
+## Context
 
 What runs as whom, what data each process can see, and where a byte can leave
 the machine. This is the component map for the Rust workspace; the *why* is in
-`docs/decisions.md` (D1, D12–D14), and the user-facing contract is in
+`decisions.md` (D1, D12–D14), and the user-facing contract is in
 `README.md`.
 
 The short version: the runtime split is the security boundary, and the Cargo

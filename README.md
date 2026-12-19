@@ -140,7 +140,7 @@ dependencies. The runtime split is the security boundary; the Cargo dependency
 graph is the audit trail. `skybox-egress` is the only crate that names a remote
 destination or builds a `git push`/`gh` command line, and only `skybox-bridge`
 may link it. The full component map, egress table and enforcement checks are in
-[`docs/architecture.md`](docs/architecture.md).
+[`openspec/changes/archive/0000-baseline/design.md`](openspec/changes/archive/0000-baseline/design.md).
 
 ---
 
@@ -368,7 +368,7 @@ without a restart.
   `opencode-agent` (`SO_PEERCRED`), but not which agent or session: the agent
   gets the union of every running bridge and the exports they own.
   Per-agent scoping needs a separate OS user/server, the direction in
-  `docs/ideas/containers-vs-os-user.md`.
+  `openspec/changes/containerized-skybox/`.
 - **Branch content is not scoped.** The bridge controls the branch name, not
   the commits: the agent controls those. Branch protection, required reviews,
   CI and secret scoping on the remote are the remaining controls. A pushed
@@ -413,7 +413,7 @@ The package creates the `agent-workspace` group and the `opencode-agent` system
 account (a package owns its service account — cf. `postgres`, `mysql`), generates
 `/etc/opencode-agent/password`, and enables/starts the service. The agent user
 must be configured once with a deny-by-default `permissions` policy and provider
-credentials (see `commitments.md`); `skybox opencode auth login` edits the agent's
+credentials (see `openspec/changes/`); `skybox opencode auth login` edits the agent's
 own credentials. If you want the agent to open pull requests, also add the
 `skybox` MCP entry from "Capabilities" and run `gh auth login` as yourself — both
 are manual by design.
@@ -588,7 +588,7 @@ sessions are signed out.
   boundary (the OS user + mount is), the agent already runs code from the
   export, and it hard-breaks Node/WASM (V8 aborts; `--jitless` removes
   WebAssembly), `hk`, and `gdb`. Rationale and evidence: D2 in
-  `docs/decisions.md`.
+  `openspec/changes/archive/0000-baseline/decisions.md`.
 - **Non-recursive bind:** nested mounts under the exported directory are not
   exposed (same as bindfs), which is good for containment.
 - **Capabilities cross the boundary only through the bridge.** The agent never
@@ -662,10 +662,14 @@ with `sudo rm -rf /var/lib/opencode-vm` and
 
 ## Where the design lives
 
-| File | Contents |
+| Path | Contents |
 |---|---|
-| `docs/decisions.md` | append-only `Dn` records: the choice, why, and what would change it |
-| `docs/architecture.md` | component map: trust zones, crate graph, egress rules |
-| `commitments.md` | work in flight, each with an exit condition |
-| `docs/ideas/` | open questions, deleted once decided |
+| `openspec/config.yaml` | planning context and artifact rules |
+| `openspec/specs/` | current behavior contract (requirements and scenarios) |
+| `openspec/changes/` | open changes (unimplemented specs) and archived history |
+| `openspec/changes/archive/0000-baseline/` | historical `Dn` decision records, architecture map, and security assessment |
 | `AGENTS.md` | conventions and invariants for anyone (or anything) changing this repo |
+
+`Dn` citations in this manual refer to the historical decision records in
+`openspec/changes/archive/0000-baseline/decisions.md`; new design decisions and
+rejected alternatives are recorded in each change's `design.md`.
