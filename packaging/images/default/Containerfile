@@ -20,7 +20,11 @@ RUN groupadd --gid 1000 agent \
     && useradd --uid 1000 --gid agent --create-home --home-dir /home/agent \
         --shell /bin/bash agent \
     && install -d -m 0700 -o agent -g agent \
+        /home/agent/.config \
         /home/agent/.config/opencode \
+        /home/agent/.local \
+        /home/agent/.local/share \
+        /home/agent/.local/state \
         /home/agent/.local/share/opencode \
     && install -m 0600 -o agent -g agent /dev/null \
         /home/agent/.local/share/opencode/auth.json \

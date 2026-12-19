@@ -1115,6 +1115,19 @@ fn builtin_containerfile_uses_single_target_install_commands() {
             }
         }
     }
+    for directory in [
+        "/home/agent/.config",
+        "/home/agent/.local",
+        "/home/agent/.local/share",
+        "/home/agent/.local/state",
+        "/home/agent/.config/opencode",
+        "/home/agent/.local/share/opencode",
+    ] {
+        assert!(
+            text.contains(directory),
+            "Containerfile must create and own {directory} for one-off opencode containers"
+        );
+    }
     assert!(text.contains("COPY skybox-mcp /usr/local/bin/skybox-mcp"));
     assert!(text.contains("USER agent"));
     assert!(text.contains("CMD [\"sleep\", \"infinity\"]"));
