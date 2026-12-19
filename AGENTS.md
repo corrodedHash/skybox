@@ -14,9 +14,9 @@ rejected alternatives go in the change's `design.md`.
 - Behavior changes go through an OpenSpec change under `openspec/changes/`:
   `proposal.md`, delta `specs/`, `design.md`, and `tasks.md`. The workflow
   skills live in `.agents/skills/`.
-- Validate with `npx --yes @fission-ai/openspec@latest validate --all --strict`
-  (or `openspec` when installed). Archive a change only after its tasks are
-  ticked.
+- OpenSpec is pinned in `mise.toml`. Validate with
+  `mise exec -- openspec validate --all --strict` (or `openspec` directly when
+  mise is active). Archive a change only after its tasks are ticked.
 - Externally observable behavior belongs in the specs. Structural and security
   invariants stay in code, tests, and this file.
 

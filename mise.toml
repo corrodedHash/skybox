@@ -1,4 +1,4 @@
-# mise tasks — https://mise.jdx.dev/tasks/
+# mise tools and tasks — https://mise.jdx.dev/
 #
 # Purely a convenience: `scripts/release` is standalone and `vm/` is a normal
 # Cargo project. Installed users run `skybox vm ...`; these tasks are the
@@ -16,6 +16,11 @@
 #
 # mise runs a task in the directory holding this file and appends everything
 # after the task name to `run`, so arguments reach the program unchanged.
+
+[tools]
+# Pin the OpenSpec CLI for this repo's specs and skills; needs node/npm.
+# Run it with `mise exec -- openspec ...` or `openspec ...` when mise is active.
+"npm:@fission-ai/openspec" = "2.4.1"
 
 [tasks.release]
 description = "Bump the Cargo workspace version/pkgrel and refresh packaging/PKGBUILD"
