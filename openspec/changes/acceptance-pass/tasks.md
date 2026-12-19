@@ -3,8 +3,8 @@
 ## 1. `1.2.0-3` — install and acceptance pass
 
 - [ ] 1.1 Build `pkgrel 3` (`makepkg -f` in `packaging/`) and install the tarball on a fresh box, then verify the unit is active and `ls -l /run/opencode-agent/server.json` shows `opencode-agent agent-workspace` `0640`
-- [ ] 1.2 Verify `id -nG opencode-agent "$USER"` lists `agent-workspace` for both
-- [ ] 1.3 Verify `ls -ld /var/lib/opencode-agent{,/home,/coding}` gives `root agent-workspace` `0750`, `opencode-agent opencode-agent` `0700`, `root agent-workspace` `0750`; and `coding/worktrees` is `opencode-agent agent-workspace` `0750`
+- [x] 1.2 Verify `id -nG opencode-agent "$USER"` lists `agent-workspace` for both
+- [x] 1.3 Verify `ls -ld /var/lib/opencode-agent{,/home,/coding}` gives `root agent-workspace` `0750`, `opencode-agent opencode-agent` `0700`, `root agent-workspace` `0750`; and `coding/worktrees` is `opencode-agent agent-workspace` `0750`
 - [ ] 1.4 In a project, verify `skybox` gives one sudo prompt, mounts at `coding/<basename>`, idmaps both directions (an agent-side file shows the agent's uid:gid; a file created there is stored as you); a second `skybox` prints "already mounted"; a second terminal joins the same server
 - [ ] 1.5 Verify basename collision: two projects named `rust` put the second at `coding/rust-<sha256[:8]>`, and `skybox unmount` in each directory removes the right mount (D5); a project named `worktrees` or `.bridges` is hashed for the same reason
 - [ ] 1.6 Verify `pacman -U` over an old-layout install migrates `home` → `home/` before the service starts, and a re-run is a no-op
@@ -16,14 +16,14 @@
 - [ ] 2.1 In an exported repo verify plain `skybox` creates no bridge and no `.bridges/` entry; `skybox --bridge` creates `coding/.bridges/<uid>/bridge-<pid>.sock` (`0660`, you:`agent-workspace`) and `origins/` (`0700`); `bridge.log` has no startup error
 - [ ] 2.2 With the `skybox` MCP entry configured, verify `open_pr` on a `feat/` branch pushes it and returns a PR URL; a second call returns the same PR
 - [ ] 2.3 Verify `open_pr` refuses a path that is not a live export, a prefixed branch that does not exist locally, the default branch, an existing remote branch at a different commit, a repository-local `url.*` rewrite, and a URL that is not a GitHub SSH remote
-- [ ] 2.4 Without a bridge (no `skybox --bridge` session), verify the shim still lists `open_pr` and answers "no skybox bridge" instead of failing the MCP server
+- [x] 2.4 Without a bridge (no `skybox --bridge` session), verify the shim still lists `open_pr` and answers "no skybox bridge" instead of failing the MCP server
 - [ ] 2.5 Verify `skybox unmount` removes the repository from the allowlist immediately; `open_pr` then refuses it even though the bridge keeps running
 
 ## 3. `1.3.0` — `skybox vm`
 
 - [ ] 3.1 Verify `pacman -U` installs `/usr/bin/skybox-vm` on x86_64 and `skybox vm --help` works with `opencode-agent.service` stopped
 - [ ] 3.2 Verify `skybox vm up --dry-run` prints the stage list; `skybox vm up` boots, `ssh vm` works, and `skybox vm down` removes the domain and run dir
-- [ ] 3.3 Verify `sudo -u opencode-agent skybox vm up` still fails at preflight because the sandbox has no `/dev/kvm` and no sudo
+- [x] 3.3 Verify `sudo -u opencode-agent skybox vm up` still fails at preflight because the sandbox has no `/dev/kvm` and no sudo
 - [ ] 3.4 Verify `pacman -R` leaves `/var/lib/opencode-vm` intact; the README cleanup instructions remove it deliberately
 
 ## 4. `1.4.0` — explicit `skybox opencode`
@@ -43,7 +43,7 @@
 
 - [ ] 6.1 Verify `skybox list` shows a mounted project's coding-root name and host source; an unmounted project is absent, and running it with no exports says so
 - [ ] 6.2 Verify `skybox unmount <name>`, `skybox unmount <agent-side path>` and `skybox unmount <host path>` all remove the same mount, including the hashed target on a collision; `skybox unmount` in the project directory still removes the cwd's export
-- [ ] 6.3 Verify a bare `skybox --unmount` is rejected with the `skybox unmount [project]` hint instead of doing anything
+- [x] 6.3 Verify a bare `skybox --unmount` is rejected with the `skybox unmount [project]` hint instead of doing anything
 
 ## 7. `1.9.0` — issue tools
 
@@ -59,7 +59,7 @@
 
 ## 9. Untested paths
 
-- [ ] 9.1 **Mount propagation.** Confirm on a fresh install that a host-side `skybox` mount appears in the unit's mount namespace; if it does not, that is a design bug, not a mapping bug
+- [x] 9.1 **Mount propagation.** Confirm on a fresh install that a host-side `skybox` mount appears in the unit's mount namespace; if it does not, that is a design bug, not a mapping bug
 - [ ] 9.2 **`skybox` edge cases.** Verify leftover empty mountpoint dirs are reused rather than treated as collisions, and `skybox unmount` from inside a directory that was mounted under a hashed target
 
 ## 10. Setup that is manual by design
