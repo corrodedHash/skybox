@@ -1,0 +1,38 @@
+# Built-in default skybox image: Arch Linux with OpenCode and skybox-mcp.
+# The base image is fully qualified because Arch Linux registries have no
+# default search registries.
+FROM docker.io/library/archlinux:base
+
+RUN pacman -Syu --noconfirm --needed \
+        ca-certificates \
+        git \
+        openssh \
+        github-cli \
+        opencode \
+        ripgrep \
+        shadow \
+    && rm -rf /var/cache/pacman/pkg/*
+
+# Non-root agent user mapped to the invoking host user by
+# `--userns=keep-id:uid=1000,gid=1000`. The shared config/auth mount targets
+# must exist in the image for standalone `skybox opencode` one-off containers.
+RUN groupadd --gid 1000 agent \
+    && useradd --uid 1000 --gid agent --create-home --home-dir /home/agent \
+        --shell /bin/bash agent \
+    && install -d -m 0700 -o agent -g agent \
+        /home/agent/.config/opencode \
+        /home/agent/.local/share/opencode \
+    && install -m 0600 -o agent -g agent /dev/null \
+        /home/agent/.local/share/opencode/auth.json \
+    && install -m 0600 -o agent -g agent /dev/null \
+        /home/agent/.config/opencode/AGENTS.md
+
+# `skybox-mcp` is the credential-free shim that talks to the host-owned bridge
+# over the session socket; credentials never enter the image.
+COPY skybox-mcp /usr/local/bin/skybox-mcp
+RUN chmod 0755 /usr/local/bin/skybox-mcp
+
+USER agent
+ENV HOME=/home/agent
+WORKDIR /home/agent
+CMD ["sleep", "infinity"]

@@ -4,21 +4,40 @@ skillsScope: project
 # Project context (optional)
 # Add only constraints that should guide OpenSpec artifacts and workflows.
 context: |
-  opencode-skybox is an Arch Linux package and Rust workspace (crates/skybox-* plus
-  the separate vm/ Cargo project). Today it runs OpenCode as a dedicated
-  opencode-agent OS user and exports one project directory into an idmapped bind
-  mount. The current boundary is the OS user plus the export; systemd hardening is
-  defense-in-depth only (D1). Read AGENTS.md and the specs before planning changes.
+  opencode-skybox is an Arch Linux package and Rust workspace (crates/skybox-*
+  plus the separate vm/ Cargo project). It runs OpenCode and its MCP children in
+  one persistent rootless Podman container per canonical project directory with
+  --userns=keep-id:uid=1000,gid=1000; the boundary is rootless Podman namespaces
+  + explicit bind mounts + the human-owned bridge (D1 superseded; keep-id
+  fail-open is accepted). Project and session data are mounted path-identically
+  at their canonical absolute host paths; session data lives under
+  $XDG_DATA_HOME/skybox/sessions/<session-id>/{home,worktrees}, the shared agent
+  layer under $XDG_DATA_HOME/skybox/agent/ (config/opencode writable,
+  opencode/auth.json writable, config/opencode/AGENTS.md read-only),
+  host-only state under $XDG_STATE_HOME/skybox/sessions/<session-id>/ (record,
+  origins, audit, bridge logs/pid; never mounted), and the bridge runtime
+  socket under $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/bridge.sock
+  (mounted read-only at /run/skybox, socket only). Read AGENTS.md and the specs
+  before planning changes.
 
-  Hard invariants: capability calls go through skybox-bridge only, with fixed
-  validated verbs, argv-only execution, the live-export allowlist, and the remote
-  recorded by skybox. Never add gh_api/git(args) or a shell to the bridge (D12,
-  D21). Remote egress lives only in skybox-egress, and only skybox-bridge may
-  depend on it; skybox-mcp and skybox-policy stay free of egress and Command (D14).
-  The product version lives in root Cargo.toml's [workspace.package].version;
-  packaging/PKGBUILD derives pkgver and owns only pkgrel (D17). Shell commands in
-  docs must be valid nushell: no backslash line continuations, no &&/||; use
-  $env.NAME for environment variables.
+  Hard invariants: images come from $XDG_CONFIG_HOME/skybox/config.json with
+  session override > longest component-wise project prefix > default; built-in
+  default image ships OpenCode + skybox-mcp; no host toolchain mounts, no baked
+  credentials, no runtime system package installs. Capability calls go through
+  skybox-bridge only, with fixed validated verbs, argv-only execution, the
+  host-only recorded export allowlist re-read every call, the host-recorded
+  remote.origin.url snapshot checked every call, and socket-only exposure; the
+  same-uid SO_PEERCRED limitation under keep-id is accepted. Never add
+  gh_api/git(args) or a shell to the bridge (D12, D21, D22). Remote egress lives
+  only in skybox-egress, and only skybox-bridge may depend on it; skybox-cli,
+  skybox-mcp and skybox-policy stay free of egress, and skybox-mcp and
+  skybox-policy stay free of Command/network I/O (D14). The product version
+  lives in root Cargo.toml's [workspace.package].version; packaging/PKGBUILD
+  derives pkgver and owns only pkgrel (D17). Shell commands in docs must be
+  valid nushell: no backslash line continuations, no &&/||; use $env.NAME for
+  environment variables and ```nu fences for examples. Do not reintroduce the
+  retired OS-user/coding-root/account/service/sidecar/tmpfiles model; legacy
+  /var/lib/opencode-agent data is preserved with manual migration/cleanup only.
 
   Documentation: README.md is the user manual; AGENTS.md records conventions and
   invariants; openspec/specs is the behavior contract; each change records its

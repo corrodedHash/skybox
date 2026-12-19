@@ -542,3 +542,327 @@ alongside containers (confusing dual model; rejected).
 - **Future explicit bridge opt-in storage** (per-session flag vs per-launch
   `--bridge`) and future reporting of session state size; both are deferred
   and do not affect v1's opt-in/session behavior.
+
+## Implementation decisions (settled)
+
+This section records the concrete choices made while implementing the change so
+future work can compare the code with the design. It adds detail; it does not
+remove or weaken the decisions above.
+
+### Session identity, XDG paths, and record schema
+
+- **Session ID:** `<sanitized-basename>-<first 12 hex chars of sha256(canonical
+  realpath bytes)>`. Sanitization keeps ASCII `A-Z a-z 0-9 - _ .`, replaces
+  every other byte with `_`, prepends `_` when the first byte is not ASCII
+  alphanumeric, maps missing/`.`/`..` basenames to `project`, truncates to 64
+  bytes, and strips trailing `.` after truncation. The container name is
+  `skybox-<session-id>`. Export `name` is the project basename (falling back to
+  `root` for `/`).
+- **XDG resolution:** `XDG_DATA_HOME` defaults to `$HOME/.local/share`,
+  `XDG_STATE_HOME` to `$HOME/.local/state`, `XDG_CONFIG_HOME` to `$HOME/.config`.
+  Runtime root is `$XDG_RUNTIME_DIR` when non-empty, else `/run/user/<euid>`
+  when that directory exists, else `<temp_dir>/skybox-runtime-<euid>`.
+  `HOME` is required.
+- **Directory layout:**
+  - Data: `<data-home>/skybox/sessions/<id>/{home,worktrees}`; session
+    `home/.config/opencode`, `home/.local/share/opencode/auth.json` mount-target
+    placeholders are created too.
+  - Shared agent: `<data-home>/skybox/agent/{config/opencode,opencode/auth.json}`.
+  - Host-only state: `<state-home>/skybox/sessions/<id>/` with `record.json`,
+    `origins/<export-name>`, `audit.log`, `bridge.log`, `bridge.pid`.
+  - Runtime: `<runtime-home>/skybox/sessions/<id>/bridge.sock`.
+  - User config: `<config-home>/skybox/config.json`.
+- **Privacy/robustness:** private dirs are `0700`, record/auth/AGENTS/origin/pid/
+  log/socket files are `0600`; `ensure_private_dir`/`ensure_private_file` reject
+  symlinks and foreign-owned leaves; `record.json` is written atomically via
+  `record.json.tmp` + rename; listing skips directories without a record but
+  refuses corrupt records or a `session_id`/directory mismatch.
+- **Record JSON (version 1):**
+  `{"version":1,"session_id":string,"projects":[absolute strings, non-empty],"exports":[{"name":string,"path":absolute string,"source":absolute string}, ... non-empty],"image_override":null|non-empty string,"container_name":non-empty string,"bridge":null|{"socket":string,"pid_file":string}}`.
+  The launcher reads the existing record before launch (missing means new;
+  corrupt or symlinked records, or a record whose session ID disagrees with the
+  directory, are refused), validates any stored override, and preserves an
+  existing bridge field on relaunch; `skybox unmount` clears `bridge` after
+  stopping the bridge.
+- **Target resolution:** `skybox unmount`/`skybox session delete` resolve no
+  argument from the current directory or a subdirectory (deepest matching
+  project wins), exact session ID, absolute/relative project path (exact or
+  subdirectory), and unambiguous basename/export name. Unknown or ambiguous
+  targets refuse non-zero before touching Podman or state. Removal of state
+  directories uses leaf-safe deletion that unlinks a symlink without following
+  it.
+
+### Shared agent layer
+
+- `AgentLayer::initialize` creates the shared dirs/files if missing, never
+  overwrites existing files, and rejects symlinked target files:
+  `config/opencode/opencode.json` defaults to
+  `{"mcp":{"servers":{"skybox":{"type":"local","command":["/usr/local/bin/skybox-mcp"]}}}}`,
+  `opencode/auth.json` defaults to `{}`, and `config/opencode/AGENTS.md` starts
+  with a short global-instructions placeholder.
+- Mounts: shared `config/opencode/` → `<session-home>/.config/opencode` (`rw`),
+  shared `opencode/auth.json` → `<session-home>/.local/share/opencode/auth.json`
+  (`rw`), shared `config/opencode/AGENTS.md` →
+  `<session-home>/.config/opencode/AGENTS.md` (`ro`). Session histories,
+  caches, and user-local installs stay under `<session-home>`; project
+  `AGENTS.md` stays in the project tree.
+- `skybox opencode <args>` initializes the same shared layer. If the current
+  directory belongs to a known session whose matching container is running, it
+  execute-replaces itself with `podman exec --interactive [--tty] --workdir
+  <current-canonical-path> <container> opencode <args>`. Otherwise it executes
+  `podman run --rm --interactive [--tty]` with `opencode <args>`
+  (`opencode --help` when no args): a known project
+  (canonical cwd equal to or under the deepest recorded project) gets session
+  home, project/session path-identical mounts, runtime dir read-only, and the
+  exports descriptor; otherwise only the shared config/auth/global-`AGENTS.md`
+  mounts are used with `HOME=/home/agent`, `PWD=/home/agent`, and an empty
+  exports descriptor. No host `opencode` or `sudo` is used, and no session
+  record is created or modified.
+
+### Container runtime, argv, and labels
+
+- Persistent creation: `podman run --detach --name skybox-<id> --label
+  skybox.managed=true --label skybox.session=<id> --label skybox.image=<name>
+  --label skybox.image_ref=<effective-image-reference> --label
+  skybox.config=<mount/env fingerprint> --label skybox.project=<canonical-project>
+  --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 --pull=never
+  --cap-drop=all --security-opt=no-new-privileges --pids-limit=2048 --tmpfs
+  /tmp:rw,nosuid,nodev,size=1g --workdir <project> --env ... --volume ...
+  <image-ref> sleep infinity`.
+- Environment: `HOME=<session-dir>/home`, `PWD=<project>`,
+  `XDG_CONFIG_HOME=<home>/.config`, `XDG_DATA_HOME=<home>/.local/share`,
+  `XDG_STATE_HOME=<home>/.local/state`, `XDG_CACHE_HOME=<home>/.cache`,
+  `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`, and `SKYBOX_EXPORTS=<JSON
+  descriptor>`.
+- Volumes: project path-identical `rw`, session data path-identical `rw`,
+  shared config/auth/AGENTS as above, runtime dir → `/run/skybox:ro`. There is
+  no host home, SSH, credential, `/usr`, toolchain, or state-directory mount,
+  no `--uidmap`/`:idmap`, and no rootful mode. Tests assert both required flags
+  and forbidden mounts.
+- Lifecycle: `ensure_container` inspects the named container first via
+  `podman container exists` (distinguishing missing from Podman errors), then
+  compares its labels (including the `skybox.image_ref` and `skybox.config`
+  fingerprint of every mount/env path and exports descriptor); matching +
+  running is reused (second terminal), matching + stopped is started, missing
+  or label-mismatched is `rm --force` then recreated. The container command is
+  `podman exec -it <name> opencode`, spawned as a child while `skybox` keeps
+  its host cwd and ignores terminal interrupts; no host server, sidecar, health
+  check, or port publish exists.
+- Project-path guard: before session/state creation or mounting, `skybox`
+  rejects canonical project paths that are `/`, `$HOME`, protected system
+  directories/subtrees (`/usr`, `/etc`, `/bin`, `/sbin`, `/lib*`, `/boot`,
+  `/dev`, `/proc`, `/sys`, `/run`, `/root`, `/var/lib`, `/home`, `/tmp`, `/opt`
+  ancestors/equal), ancestors of the home/XDG roots, or anything inside the
+  skybox data/state/config/runtime trees. A known-session `skybox opencode`
+  applies the same guard to the recorded project; standalone `skybox opencode`
+  from any directory mounts no project.
+- One-off containers use the same flags/labels/security options/mount layout but
+  are `--rm --interactive [--tty]`, have no `--name`, and run `opencode ...`.
+  `skybox list` prints `PROJECT  SESSION  IMAGE  STATE` where state comes from
+  `podman inspect` (`running`/`stopped`, `stopped` if Podman is absent);
+  `skybox --version` prints `skybox <CARGO_PKG_VERSION>` (2.0.0 in this
+  release).
+
+### Configuration and images
+
+- Config parsing accepts only top-level `default_image`, `projects`, `images`;
+  image names start with a lowercase ASCII letter/digit and use lowercase
+  letters/digits/`_`/`.`/`-` up to 128 chars; `default` is reserved; prebuilt
+  references are non-empty trimmed strings with no leading `-` or
+  whitespace/control chars; Containerfile/context and project prefixes must be
+  absolute without `..`, with the Containerfile a readable regular file and the
+  context an existing directory. Project prefix match is component-wise longest
+  (`/src` does not match `/src-other`); an optional `"name": "reference"`
+  shorthand is accepted for prebuilt images. Validation and image planning
+  happen before any directory, record, or container change.
+- Built-in `default` plan uses
+  `<images-dir>/default/{Containerfile,skybox-mcp}` where `images-dir` is
+  `/usr/share/skybox/images`, overridable by `SKYBOX_IMAGES_DIR` (development
+  sets it explicitly; no checkout path is compiled in); both files must exist.
+  Local containerfile/built-in tags are `localhost/skybox/<name>:<version>`
+  (`localhost/skybox/default:2.0.0` here); prebuilt references are pulled if
+  absent. Lazy preparation is `podman image exists` → `podman build --tag
+  --file <cfile> <context>` or `podman pull <ref>`; a failure prints a
+  diagnostic, exits non-zero, and leaves project/session state untouched.
+  Built-in image contents are Arch + OpenCode + `skybox-mcp` + git/OpenSSH/gh/
+  ripgrep with no baked credentials; mount-target placeholders for
+  `$HOME/.config/opencode` (including `AGENTS.md`) and
+  `$HOME/.local/share/opencode/auth.json` are created in the image.
+- Overrides: `--image <name>` is validated before preflight/state, stored as
+  `record.image_override`, and reused on later launches (sticky in v1; to return
+  to project selection, set `image_override` to `null` or delete/recreate the
+  session). Effective-image or label changes recreate the container preserving
+  session state; `skybox list` reports the effective image (override else
+  project prefix else default).
+
+### Preflight and test seams
+
+- Preflight checks all conditions and reports every error together before any
+  image build, container creation, or state creation: Podman present; `podman
+  info --format {{.Host.Security.Rootless}}` must print `true`; `/etc/subuid`
+  and `/etc/subgid` need a range matching the username or numeric uid with count
+  > 0; `newuidmap`/`newgidmap` must exist, be executable, and be privileged via
+  root-owned setuid bit or `getcap` containing `cap_setuid`/`cap_setgid`;
+  unprivileged user namespaces check `/proc/sys/kernel/unprivileged_userns_clone`
+  (or `/proc/sys/user/max_user_namespaces` if absent) and reject 0/unknown.
+  Remediation hints name `sudo usermod --add-subuids/--add-subgids …` +
+  `podman system migrate`, `shadow`, `libcap`/`getcap`, and the `sysctl`
+  unprivileged-userns setting.
+- Developer/test seams (not user configuration): `SKYBOX_PODMAN` (Podman binary
+  path/name; defaults to `podman` on `PATH`), `SKYBOX_IMAGES_DIR` (built-in
+  image context), `SKYBOX_BRIDGE` (bridge binary, default
+  `/usr/bin/skybox-bridge`), `SKYBOX_SUBUID_PATH`, `SKYBOX_SUBGID_PATH`,
+  `SKYBOX_UNPRIVILEGED_USERNS_CLONE_PATH`, and `SKYBOX_VM` (VM binary, default
+  `/usr/bin/skybox-vm`). The CLI integration suite uses a fake `podman` script
+  plus temporary XDG dirs and these fixtures so kernel user namespaces are not
+  required for automated tests.
+
+### Bridge process, snapshots, and MCP wire details
+
+- **Launch args:** `skybox-bridge --socket <abs-path-named-bridge.sock>
+  --state-dir <abs-state-dir> [--parent-pid <pid>]`. The launcher passes only
+  `--socket` and `--state-dir`, starting it with `setsid --fork`, cwd `/`,
+  stdin `/dev/null`, and stdout/stderr appended to `<state-dir>/bridge.log`
+  (`0600`). It writes `<state-dir>/bridge.pid` (`0600`) and reuses a recorded
+  live PID that matches the state-dir argv plus an existing socket; a live PID
+  without its socket is terminated and restarted. Failure to start is printed
+  as `capabilities disabled` and does not abort the chat launch.
+- **Persistence/lifecycle:** the bridge is session-scoped and does not watch the
+  invoking `skybox` client (no `--parent-pid` from the launcher), so a second
+  terminal reuses it and it remains until `skybox unmount` or `skybox session
+  delete` (or record/socket removal) or a signal. This intentionally replaces
+  the old per-client watcher; the `--parent-pid` option remains for a manually
+  supervised bridge. `skybox unmount` removes container, socket dir, socket and
+  pid file, clears record.bridge, and keeps state/origins/audit; `session
+  delete` does the same and removes data/state/runtime directories.
+- **Socket/state validation:** the bridge requires socket basename `bridge.sock`,
+  socket dir and state dir to be non-symlink directories owned by the bridge
+  UID with no group/other permissions; it opens state dir, `origins/`, and
+  `audit.log` (`0600`, append) with `O_NOFOLLOW`/directory FDs; socket is
+  `0600`; signal handlers clean up the socket only if the inode is still ours
+  and the pid file only if it still holds our PID. `skybox-bridge` writes
+  `record.json`-driven refusals/audit records; `origins/` is created `0700`.
+- **Origin snapshot:** during launch, after the record is written and before
+  container ensure, the launcher runs `git -C <canonical-project> config --get
+  remote.origin.url` on the host and atomically writes
+  `<state-dir>/origins/<export-name>` (JSON `{"source":"<canonical-project>",
+  "remote":"<url>"}`, `0600`); if there is no/empty origin it removes a stale
+  snapshot. Snapshot errors warn that capabilities for that export will be
+  refused.
+- **Per-call validation:** the bridge opens `record.json` fresh with
+  `O_NOFOLLOW` on every call (missing/corrupt refused; version 1; non-empty
+  absolute `projects`, non-empty `exports` with valid names and absolute
+  path/source), resolves `repo` against the recorded
+  project allowlist with lexical + realpath containment in
+  `skybox-policy::resolve_export`, verifies git toplevel/common/gitdir under
+  allowed roots and rejects symlinked git storage; reads `origins/<name>` with
+  `O_NOFOLLOW` and requires its `source` realpath to equal the resolved export
+  root; checks current `git config --get-all remote.origin.url` has exactly one
+  URL matching the recorded remote, rejects local `url.*` rewrites, and requires
+  a GitHub SSH remote. Fixed verbs, argv-only/no-shell, branch prefixes, base
+  probing never pushed, issue bounds, and bounded audit fields are unchanged
+  (D21/D22). All remote commands still go through `skybox-egress` and only
+  `skybox-bridge` links it.
+- **MCP shim:** `skybox-mcp` uses the fixed socket `/run/skybox/bridge.sock`
+  (overridable by `SKYBOX_BRIDGE_SOCKET`), lazily connects per `tools/call`,
+  answers `initialize`/`ping`/`tools/list`/`resources/list`/`prompts/list`
+  locally, and maps missing/non-socket to the no-bridge error, connect/timeout
+  failures to no-running-bridge, and bridge errors to tool errors.
+  `skybox://exports` parses `SKYBOX_EXPORTS` strictly as
+  `{"exports":[{"name","path","source"}]}` (absent/empty yields
+  `{"exports":[]}`; malformed is a JSON-RPC resource error `-32603`), lists only
+  the session's exported project(s), calls no bridge, and exposes no write verb.
+  `skybox-policy` and `skybox-mcp` remain free of `Command`/network I/O and
+  `skybox-egress` (D14).
+
+### Alternatives settled during implementation
+
+- **Per-client bridge watcher (old D12/D23 lifetime) vs session-scoped persistent
+  bridge:** the launcher deliberately starts the bridge without `--parent-pid`
+  so it lives until `skybox unmount`/`session delete`; a watcher would kill
+  capabilities when the attaching terminal exits and fight the second-terminal
+  reuse model. `--parent-pid` remains available for an externally supervised
+  bridge. `skybox unmount`, `session delete`, or removing the host-only record
+  is the revocation boundary; the bridge re-reads the record every call.
+- **Read-write runtime mount vs read-only socket-only mount:** the runtime
+  directory is mounted `:ro` at `/run/skybox` and only contains `bridge.sock`;
+  a read-write mount would let the container replace host artifacts/state next
+  to the socket. Bridge state and origins stay host-only.
+- **Sticky per-session image override vs clearing it implicitly:** v1 keeps
+  `--image` in the host-only record across launches/recreations and has no
+  implicit clear when project config changes; the user explicitly edits
+  `image_override` to `null` or deletes/recreates the session. An image
+  management/clear command remains deferred (see Open Questions).
+
+### Packaging and release target
+
+- Product version is bumped to **2.0.0** (root `Cargo.toml`; `pkgrel` 1, D17).
+  Built-in/user containerfile local tags use that version.
+- `packaging/PKGBUILD` adds `podman`, `shadow`, `libcap`, `git`, and
+  `util-linux` (`setsid`) to `depends`, drops host `opencode`/`curl` where no
+  longer used, keeps optional `github-cli`/`openssh` and VM optdepends,
+  installs built-in image definition/context at
+  `/usr/share/skybox/images/default/{Containerfile,skybox-mcp}` (the
+  `Containerfile` from `source=()` and the built `skybox-mcp` binary), and
+  removes the old service/sidecar/tmpfiles from `source=()`/`package()`.
+  Because makepkg resolves local sources by basename in `$startdir`, the
+  tracked `packaging/Containerfile` symlink points at
+  `images/default/Containerfile`; `updpkgsums` and `makepkg -f` follow it to
+  the canonical definition and matching checksum.
+- `packaging/opencode-skybox.install` performs idempotent upgrade cleanup:
+  stop/disable the old service, remove old password/sidecar scaffolding, delete
+  the old system account without `-r`, remove the old group only if empty, and
+  create no new system account/group/password. It preserves
+  `/var/lib/opencode-agent` untouched and prints manual migration/cleanup
+  instructions. `pre_remove` keeps the VM warning; `pacman -R` preserves
+  legacy data and prints cleanup. Rootless session containers are user-scoped
+  and are not a system service.
+
+## Verification notes
+
+- **Automated coverage implemented and run:** unit tests in every workspace
+  crate (session paths/IDs/XDG defaults, record round-trip/corruption/symlink
+  handling and target resolution, config schema/longest prefix/precedence,
+  image planning/tags, Podman argv/mount allowlist/forbidden mounts/one-off
+  modes, preflight checks with fake probes, bridge origin snapshots/args/stop/
+  reuse, bridge/MCP/policy/type protocol and validation tests) plus fake-Podman
+  CLI integration tests in `crates/skybox-cli/tests/container_sessions.rs`
+  (`mise run test-container`): first launch state/shared agent/container argv,
+  host cwd/process-group check, reuse/start/recreate and symlink spelling,
+  worktree survival, shared config vs per-session data, image
+  selection/override/recreation and prebuilt pull, stale `skybox.image_ref`/
+  `skybox.config` label recreation, invalid config and failed build/pull
+  leaving state untouched, list/unmount/delete/`--unmount`, running container
+  exec vs stopped/standalone one-off `skybox opencode`, opt-in bridge lifecycle
+  (including session delete), protected-project-path refusal, CLI
+  help/version/argument rejection, built-in Containerfile install-target
+  validation, and preflight failures. Bridge tests also reject empty/invalid
+  export records and private-file handling tightens existing modes and rejects
+  symlinks/directories. `mise run test` runs workspace tests, `mise run test-vm`
+  runs the separate VM crate tests, and `mise run check-egress` checks D14.
+  `mise exec -- openspec validate --all --strict` passes. `makepkg -f` in
+  `packaging/` succeeded and the package contents were inspected (binaries
+  plus `/usr/share/skybox/images/default/{Containerfile,skybox-mcp}`, no old
+  unit/sidecar/tmpfiles or `$srcdir` path warning); `updpkgsums` matches the
+  image Containerfile; `sh -n` and a path-rewritten temp-fixture simulation of
+  the `.install` hooks passed idempotence and legacy-data preservation checks.
+  A host preflight check against the real `/etc/subuid`, `newuidmap`
+  capabilities, and unprivileged-userns settings (with a fake Podman rootless
+  probe) passed, and simulated missing-subuid failures were covered by tests.
+- **Not runnable in the implementing sandbox (honest gaps):** live rootless
+  Podman checks (including a real `podman inspect` on a created container,
+  kernel `keep-id` ownership/subuid mapping, userns behavior, and actual
+  build/pull/run of the Arch-based image plus runtime package refusal/W^X tool
+  checks) could not run because unprivileged user namespace cloning is blocked
+  here (Podman cannot start rootless); `/dev/kvm` is absent so live VM
+  acceptance could not run; no fresh Arch install, root/pacman install/upgrade/
+  remove cycle, or real `gh`/SSH GitHub capability calls were available. Those
+  checks remain tracked in `openspec/changes/acceptance-pass/tasks.md`, the
+  unchecked live-check tasks in this change's `tasks.md`, and tasks 8.2–8.4;
+  fake-Podman integration tests and static Containerfile/install checks
+  validate argv, state sequencing, and packaging scripts but cannot substitute
+  for the kernel-level install/upgrade/runtime checks.
+- **Documentation verification:** all fenced `nu` examples in `README.md` were
+  extracted and parsed with `nu --ide-check 100` with no error diagnostics;
+  `mise tasks` lists the test helpers; README/AGENTS/config references were
+  checked against implemented paths, flags, config keys, and layout.

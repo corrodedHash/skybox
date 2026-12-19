@@ -1,20 +1,22 @@
 //! `skybox-bridge` — the human-owned half of the agent capability bridge.
 //!
-//! The agent can edit an exported repository but must not hold a credential
-//! that can push it. This process runs as *you*, listens on a Unix socket in
-//! the shared coding root, and exposes a deliberately small verb set. The
-//! sandbox side (`skybox-mcp`) is untrusted transport: it contains no policy
-//! and no credential.
+//! The agent can edit an exported project but must not hold a credential that
+//! can push it. This process runs as *you*, listens on the session's bridge
+//! socket exposed to the container, and exposes a deliberately small verb set.
+//! The sandbox side (`skybox-mcp`) is untrusted transport: it contains no
+//! policy and no credential.
 //!
-//! The allowlist is derived from the kernel, not from a state file:
+//! The allowlist comes from the launcher's host-only session state:
 //!
-//! * a repository is allowed only if it is under a live, idmapped bind mount
-//!   below the coding root (mounting needs root; the agent has no
-//!   capabilities);
-//! * the mount's source must be owned by the expected uid (the export);
+//! * `record.json` names the session's exported project(s); it is re-read on
+//!   every capability call, so removing or changing it revokes immediately;
+//! * the recorded project paths are the allowlist (subdirectories accepted,
+//!   paths outside and session worktrees refused);
 //! * the Git remote is snapshotted when `skybox` records the export, because
 //!   `.git/config` is writable by the agent and therefore cannot pin the
-//!   remote by itself.
+//!   remote by itself;
+//! * the state directory (record, origin snapshots, audit log, pid file) stays
+//!   host-only and is never mounted into the container.
 //!
 //! The verb set is `open_pr`, `list_issues`, `get_issue` and `create_issue`.
 //! Do not add `gh_api(args)` or `git(args)`: the agent already has arbitrary
@@ -47,44 +49,43 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fd::OwnedFd;
-use rustix::fs::{mkdirat, openat, Mode, OFlags};
+use rustix::fs::{fchmod, mkdirat, openat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
-use rustix::process::{geteuid, Gid};
+use rustix::process::geteuid;
 use serde_json::{json, Map, Value};
 use skybox_egress::{EgressError, Output, GIT_TIMEOUT};
 use skybox_policy::{
-    check_git_identity, check_title, choose_default_branch, find_export_mount, find_issue_url,
-    is_pull_request_url, normalize_path, parse_config_pairs, parse_github_remote,
-    parse_issue_limit, parse_issue_number, parse_issue_state, read_mountinfo,
-    reject_local_url_rewrites, resolve_export, text_value, validate_base_with_ref_check,
-    validate_branch_with_ref_check, CreateIssuePlan, GetIssuePlan, IssueListPlan, Mount,
-    OpenPrPlan, Refusal, MAX_BODY, MAX_BRANCH, MAX_REPO, MAX_TITLE, MAX_URL,
+    check_git_identity, check_title, choose_default_branch, find_issue_url, is_pull_request_url,
+    normalize_path, parse_config_pairs, parse_github_remote, parse_issue_limit, parse_issue_number,
+    parse_issue_state, reject_local_url_rewrites, resolve_export, text_value,
+    validate_base_with_ref_check, validate_branch_with_ref_check, CreateIssuePlan, GetIssuePlan,
+    IssueListPlan, OpenPrPlan, Refusal, MAX_BODY, MAX_BRANCH, MAX_REPO, MAX_TITLE, MAX_URL,
 };
 use skybox_proto::{
     error, parse_frame, read_frame, result, tool_failure, tool_success, write_frame,
 };
 use skybox_types::limits::MAX_REQUEST;
 
-const SOCKET_PREFIX: &str = "bridge-";
-const SOCKET_SUFFIX: &str = ".sock";
+const SOCKET_NAME: &str = "bridge.sock";
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_REF_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_SLEEP: Duration = Duration::from_millis(200);
 
-const USAGE: &str = "usage: skybox-bridge --socket <path> --allow-uid <uid> --allow-gid <gid> \
-[--projects-root <path>] [--parent-pid <pid>]";
+const RECORD_VERSION: u64 = 1;
+const RECORD_MISSING: &str = "session record is missing; re-run `skybox` from the project";
+const RECORD_CORRUPT: &str = "session record is corrupt; re-run `skybox` from the project";
+
+const USAGE: &str = "usage: skybox-bridge --socket <path> --state-dir <path> [--parent-pid <pid>]";
 
 // ---------------------------------------------------------------------------
 // Command line
 
-/// The parsed command line. Hand-rolled: there are five options, and the
+/// The parsed command line. Hand-rolled: there are three options, and the
 /// binary should not grow a dependency for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Args {
     socket: PathBuf,
-    allow_uid: u32,
-    allow_gid: u32,
-    projects_root: PathBuf,
+    state_dir: PathBuf,
     parent_pid: i64,
 }
 
@@ -114,9 +115,7 @@ fn main() -> std::process::ExitCode {
 
 fn parse_args(argv: &[OsString]) -> Result<Args, String> {
     let mut socket: Option<PathBuf> = None;
-    let mut allow_uid: Option<u32> = None;
-    let mut allow_gid: Option<u32> = None;
-    let mut projects_root: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
     let mut parent_pid: i64 = 0;
 
     let mut index = 0;
@@ -136,20 +135,8 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
             "--socket" => {
                 socket = Some(PathBuf::from(take_value(&name, inline, argv, &mut index)?));
             }
-            "--allow-uid" => {
-                allow_uid = Some(parse_id(
-                    &name,
-                    &take_value(&name, inline, argv, &mut index)?,
-                )?);
-            }
-            "--allow-gid" => {
-                allow_gid = Some(parse_id(
-                    &name,
-                    &take_value(&name, inline, argv, &mut index)?,
-                )?);
-            }
-            "--projects-root" => {
-                projects_root = Some(PathBuf::from(take_value(&name, inline, argv, &mut index)?));
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(take_value(&name, inline, argv, &mut index)?));
             }
             "--parent-pid" => {
                 let value = take_value(&name, inline, argv, &mut index)?;
@@ -166,12 +153,8 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
 
     Ok(Args {
         socket: socket.ok_or_else(|| "the following argument is required: --socket".to_owned())?,
-        allow_uid: allow_uid
-            .ok_or_else(|| "the following argument is required: --allow-uid".to_owned())?,
-        allow_gid: allow_gid
-            .ok_or_else(|| "the following argument is required: --allow-gid".to_owned())?,
-        projects_root: projects_root
-            .unwrap_or_else(|| PathBuf::from(skybox_policy::DEFAULT_PROJECTS_ROOT)),
+        state_dir: state_dir
+            .ok_or_else(|| "the following argument is required: --state-dir".to_owned())?,
         parent_pid,
     })
 }
@@ -191,28 +174,14 @@ fn take_value(
         .ok_or_else(|| format!("argument {name}: expected a value"))
 }
 
-fn parse_id(name: &str, value: &OsStr) -> Result<u32, String> {
-    value
-        .to_str()
-        .ok_or_else(|| format!("argument {name}: not a number"))?
-        .parse::<u32>()
-        .map_err(|_| format!("argument {name}: not a number"))
-}
-
 // ---------------------------------------------------------------------------
 // Server state
 
-/// What one `open_pr` decision needs. The audit log and stderr log are passed
-/// separately so a test can inject fakes without a socket or a mount table.
+/// What one capability decision needs. The audit log and stderr log are passed
+/// separately so a test can inject fakes without a socket.
 struct Context {
-    projects_root: PathBuf,
-    /// The agent uid (`--allow-uid`), used only for the `SO_PEERCRED` check.
-    peer_uid: u32,
-    /// The bridge's own uid, used for the export-source ownership check
-    /// (D12: "filtered to sources owned by the bridge's uid").
-    source_uid: u32,
+    state_dir: OwnedFd,
     origins_fd: OwnedFd,
-    mountinfo: PathBuf,
 }
 
 struct Audit {
@@ -247,19 +216,17 @@ impl Audit {
 }
 
 // ---------------------------------------------------------------------------
-// Startup and socket validation
+// Startup and directory/socket validation
 
 fn serve(args: &Args) -> Result<(), String> {
     let bridge_uid = geteuid().as_raw();
-    let (socket_path, bridge_dir) = validate_socket_path(&args.socket, bridge_uid, args.allow_gid)?;
-    let (dir_fd, origins_fd, audit_file) = open_state(&bridge_dir)?;
+    let (socket_path, _socket_dir) = validate_socket_path(&args.socket, bridge_uid)?;
+    let state_dir = absolute_path(&args.state_dir)?;
+    let (state_fd, origins_fd, audit_file) = open_state(&state_dir)?;
 
     let context = Context {
-        projects_root: normalize_path(&args.projects_root),
-        peer_uid: args.allow_uid,
-        source_uid: bridge_uid,
+        state_dir: state_fd,
         origins_fd,
-        mountinfo: PathBuf::from(skybox_policy::mountinfo::DEFAULT_MOUNTINFO),
     };
     let mut audit = Audit::new(audit_file);
     let mut log = io::stderr();
@@ -269,83 +236,88 @@ fn serve(args: &Args) -> Result<(), String> {
         &mut audit,
         &mut log,
         &socket_path,
-        args.allow_uid,
-        args.allow_gid,
         args.parent_pid,
     )?;
-
-    // Keep the descriptor alive for the process lifetime, as the Python
-    // bridge does: the origins directory is opened once at startup.
-    drop(dir_fd);
     Ok(())
 }
 
-/// Resolve the socket path and check the bridge directory's identity.
-///
-/// The directory checks are the Python ones: a real directory, owned by the
-/// bridge user, group `--allow-gid`, mode exactly 0750. A path the agent could
-/// replace is not a trustworthy place for the socket or the origin records.
-fn validate_socket_path(
-    socket: &Path,
-    bridge_uid: u32,
-    allow_gid: u32,
-) -> Result<(PathBuf, PathBuf), String> {
-    let socket_path = if socket.is_absolute() {
-        normalize_path(socket)
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(normalize_path(path))
     } else {
         let cwd = env::current_dir().map_err(|err| err.to_string())?;
-        normalize_path(&cwd.join(socket))
-    };
-
-    let name = socket_path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    let pid = name
-        .strip_prefix(SOCKET_PREFIX)
-        .and_then(|rest| rest.strip_suffix(SOCKET_SUFFIX));
-    let valid_name =
-        pid.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
-    if !valid_name {
-        return Err("socket must be named bridge-<pid>.sock".to_owned());
+        Ok(normalize_path(&cwd.join(path)))
     }
-
-    let bridge_dir = socket_path
-        .parent()
-        .ok_or_else(|| "socket must be named bridge-<pid>.sock".to_owned())?
-        .to_path_buf();
-    let metadata = fs::metadata(&bridge_dir)
-        .map_err(|_| format!("bridge directory is missing: {}", bridge_dir.display()))?;
-    if !metadata.is_dir() {
-        return Err(format!(
-            "bridge path is not a directory: {}",
-            bridge_dir.display()
-        ));
-    }
-    if metadata.uid() != bridge_uid {
-        return Err("bridge directory is not owned by the bridge user".to_owned());
-    }
-    if metadata.gid() != allow_gid {
-        return Err(
-            "bridge directory must be group-owned by the agent's effective group".to_owned(),
-        );
-    }
-    if metadata.mode() & 0o7777 != 0o750 {
-        return Err("bridge directory must have mode 0750".to_owned());
-    }
-
-    Ok((socket_path, bridge_dir))
 }
 
-/// Open `origins/` (created 0700) and `audit.log` (0600, append) relative to
-/// the bridge directory, both with `O_NOFOLLOW`.
-fn open_state(bridge_dir: &Path) -> Result<(OwnedFd, OwnedFd, File), String> {
+/// Resolve the socket path and check the socket directory's identity.
+///
+/// The socket must be named `bridge.sock`; its directory must be a real
+/// directory owned by the bridge user with no group or other permissions. A
+/// path the agent could replace is not a trustworthy place for the socket.
+fn validate_socket_path(socket: &Path, owner_uid: u32) -> Result<(PathBuf, PathBuf), String> {
+    let socket_path = absolute_path(socket)?;
+    let valid_name = socket_path.file_name().and_then(OsStr::to_str) == Some(SOCKET_NAME);
+    if !valid_name {
+        return Err(format!("socket must be named {SOCKET_NAME}"));
+    }
+
+    let socket_dir = socket_path
+        .parent()
+        .ok_or_else(|| format!("socket must be named {SOCKET_NAME}"))?
+        .to_path_buf();
+    validate_directory(&socket_dir, "socket directory", owner_uid)?;
+    Ok((socket_path, socket_dir))
+}
+
+fn validate_directory(path: &Path, label: &str, owner_uid: u32) -> Result<fs::Metadata, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => format!("{label} is missing: {}", path.display()),
+        _ => format!("could not inspect {label} {}: {err}", path.display()),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink: {}", path.display()));
+    }
+    if !metadata.is_dir() {
+        return Err(format!("{label} is not a directory: {}", path.display()));
+    }
+    if metadata.uid() != owner_uid {
+        return Err(format!("{label} is not owned by the bridge user"));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(format!("{label} must have no group or other permissions"));
+    }
+    Ok(metadata)
+}
+
+fn validate_state_directory(state_dir: &Path, owner_uid: u32) -> Result<fs::Metadata, String> {
+    validate_directory(state_dir, "state directory", owner_uid)
+}
+
+/// Open the host-only state directory and its `origins/` (created 0700) and
+/// `audit.log` (0600, append), both relative to the state directory with
+/// `O_NOFOLLOW`.
+fn open_state(state_dir: &Path) -> Result<(OwnedFd, OwnedFd, File), String> {
+    let owner_uid = geteuid().as_raw();
+    let metadata = validate_state_directory(state_dir, owner_uid)?;
     let dir_fd = rustix::fs::open(
-        bridge_dir,
+        state_dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|err| format!("could not open the bridge directory: {err}"))?;
+    .map_err(|err| format!("could not open the state directory: {err}"))?;
+
+    // Re-check the opened directory so a swap between validation and open
+    // cannot change its identity, owner, or mode.
+    let opened = rustix::fs::fstat(&dir_fd)
+        .map_err(|err| format!("could not inspect the state directory: {err}"))?;
+    if opened.st_dev as u64 != metadata.dev()
+        || opened.st_ino as u64 != metadata.ino()
+        || opened.st_uid != owner_uid
+        || opened.st_mode & 0o077 != 0
+    {
+        return Err("state directory changed while opening it".to_owned());
+    }
 
     let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let origins_fd = match openat(&dir_fd, "origins", directory_flags, Mode::empty()) {
@@ -361,6 +333,10 @@ fn open_state(bridge_dir: &Path) -> Result<(OwnedFd, OwnedFd, File), String> {
         Err(err) => return Err(format!("could not open bridge state: {err}")),
     };
 
+    if let Err(err) = fchmod(&origins_fd, Mode::from_bits_truncate(0o700)) {
+        return Err(format!("could not secure bridge state: {err}"));
+    }
+
     let audit_fd = openat(
         &dir_fd,
         "audit.log",
@@ -368,6 +344,9 @@ fn open_state(bridge_dir: &Path) -> Result<(OwnedFd, OwnedFd, File), String> {
         Mode::from_bits_truncate(0o600),
     )
     .map_err(|err| format!("could not open bridge state: {err}"))?;
+    if let Err(err) = fchmod(&audit_fd, Mode::from_bits_truncate(0o600)) {
+        return Err(format!("could not secure bridge state: {err}"));
+    }
 
     Ok((dir_fd, origins_fd, File::from(audit_fd)))
 }
@@ -377,24 +356,25 @@ fn run_server(
     audit: &mut Audit,
     log: &mut dyn Write,
     socket_path: &Path,
-    allow_uid: u32,
-    allow_gid: u32,
     parent_pid: i64,
 ) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     register_signals(&stop)?;
 
-    let (listener, bound_inode) = bind_socket(socket_path, allow_gid)?;
+    let (listener, bound_inode) = bind_socket(socket_path)?;
     if let Err(err) = listener.set_nonblocking(true) {
         drop(listener);
         remove_if_same(socket_path, bound_inode);
         return Err(err.to_string());
     }
-    let _ = writeln!(
-        log,
-        "listening on {} (uid {allow_uid})",
-        socket_path.display()
-    );
+    let pid = std::process::id();
+    if let Err(err) = write_pid_file(&context.state_dir, pid) {
+        remove_pid_file_if_ours(&context.state_dir, pid);
+        drop(listener);
+        remove_if_same(socket_path, bound_inode);
+        return Err(err);
+    }
+    let _ = writeln!(log, "listening on {} (pid {pid})", socket_path.display());
 
     accept_loop(
         &listener,
@@ -408,10 +388,11 @@ fn run_server(
 
     drop(listener);
     remove_if_same(socket_path, bound_inode);
+    remove_pid_file_if_ours(&context.state_dir, pid);
     Ok(())
 }
 
-fn bind_socket(socket_path: &Path, allow_gid: u32) -> Result<(UnixListener, u64), String> {
+fn bind_socket(socket_path: &Path) -> Result<(UnixListener, u64), String> {
     match fs::remove_file(socket_path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -419,7 +400,7 @@ fn bind_socket(socket_path: &Path, allow_gid: u32) -> Result<(UnixListener, u64)
     }
 
     let listener = UnixListener::bind(socket_path).map_err(|err| err.to_string())?;
-    let inode = match fs::metadata(socket_path) {
+    let inode = match fs::symlink_metadata(socket_path) {
         Ok(metadata) => metadata.ino(),
         Err(err) => {
             drop(listener);
@@ -427,12 +408,7 @@ fn bind_socket(socket_path: &Path, allow_gid: u32) -> Result<(UnixListener, u64)
             return Err(err.to_string());
         }
     };
-    if let Err(err) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660)) {
-        drop(listener);
-        let _ = fs::remove_file(socket_path);
-        return Err(err.to_string());
-    }
-    if let Err(err) = rustix::fs::chown(socket_path, None, Some(Gid::from_raw(allow_gid))) {
+    if let Err(err) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
         drop(listener);
         let _ = fs::remove_file(socket_path);
         return Err(err.to_string());
@@ -442,11 +418,45 @@ fn bind_socket(socket_path: &Path, allow_gid: u32) -> Result<(UnixListener, u64)
 
 /// Unlink the socket on exit only if the path still names the inode we bound.
 fn remove_if_same(socket_path: &Path, inode: u64) {
-    if fs::metadata(socket_path)
+    if fs::symlink_metadata(socket_path)
         .map(|metadata| metadata.ino() == inode)
         .unwrap_or(false)
     {
         let _ = fs::remove_file(socket_path);
+    }
+}
+
+fn write_pid_file(state_dir: &OwnedFd, pid: u32) -> Result<(), String> {
+    let fd = openat(
+        state_dir,
+        "bridge.pid",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|err| format!("could not write the bridge pid file: {err}"))?;
+    if let Err(err) = fchmod(&fd, Mode::from_bits_truncate(0o600)) {
+        return Err(format!("could not secure the bridge pid file: {err}"));
+    }
+    let mut file = File::from(fd);
+    file.write_all(format!("{pid}\n").as_bytes())
+        .map_err(|err| format!("could not write the bridge pid file: {err}"))
+}
+
+fn remove_pid_file_if_ours(state_dir: &OwnedFd, pid: u32) {
+    let Ok(fd) = openat(
+        state_dir,
+        "bridge.pid",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let mut contents = String::new();
+    if File::from(fd).read_to_string(&mut contents).is_err() {
+        return;
+    }
+    if contents.trim() == pid.to_string() {
+        let _ = unlinkat(state_dir, "bridge.pid", AtFlags::empty());
     }
 }
 
@@ -535,6 +545,166 @@ fn parent_alive(pid: i64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Session record and origins
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionExport {
+    name: String,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionRecord {
+    projects: Vec<PathBuf>,
+    exports: Vec<SessionExport>,
+}
+
+fn parse_session_record(value: &Value) -> Option<SessionRecord> {
+    let object = value.as_object()?;
+    if object.get("version").and_then(Value::as_u64) != Some(RECORD_VERSION) {
+        return None;
+    }
+
+    let projects_value = object.get("projects")?.as_array()?;
+    if projects_value.is_empty() {
+        return None;
+    }
+    let mut projects = Vec::with_capacity(projects_value.len());
+    for project in projects_value {
+        let text = project.as_str()?;
+        if text.is_empty() || text.contains('\0') || !Path::new(text).is_absolute() {
+            return None;
+        }
+        projects.push(PathBuf::from(text));
+    }
+
+    let exports_value = object.get("exports")?.as_array()?;
+    if exports_value.is_empty() {
+        return None;
+    }
+    let mut exports = Vec::with_capacity(exports_value.len());
+    for export in exports_value {
+        let export = export.as_object()?;
+        let name = export.get("name")?.as_str()?;
+        let path = export.get("path")?.as_str()?;
+        let source = export.get("source")?.as_str()?;
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+            || path.contains('\0')
+            || !Path::new(path).is_absolute()
+            || source.contains('\0')
+            || !Path::new(source).is_absolute()
+        {
+            return None;
+        }
+        exports.push(SessionExport {
+            name: name.to_owned(),
+            path: PathBuf::from(path),
+        });
+    }
+
+    Some(SessionRecord { projects, exports })
+}
+
+/// Read the launcher's session record fresh on every capability call, relative
+/// to the state directory and without following symlinks.
+fn read_session_record(state_dir: &OwnedFd) -> Result<SessionRecord, Refusal> {
+    let fd = openat(
+        state_dir,
+        "record.json",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|err| match err {
+        Errno::NOENT => Refusal::refused(RECORD_MISSING),
+        _ => Refusal::refused(RECORD_CORRUPT),
+    })?;
+
+    let mut file = File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|_| Refusal::refused(RECORD_CORRUPT))?;
+    if !metadata.is_file() {
+        return Err(Refusal::refused(RECORD_CORRUPT));
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|_| Refusal::refused(RECORD_CORRUPT))?;
+    let value: Value =
+        serde_json::from_slice(&contents).map_err(|_| Refusal::refused(RECORD_CORRUPT))?;
+    parse_session_record(&value).ok_or_else(|| Refusal::refused(RECORD_CORRUPT))
+}
+
+fn read_recorded_origin(
+    origins: &OwnedFd,
+    key: &str,
+    source_root: &Path,
+) -> Result<String, Refusal> {
+    if key.is_empty() || key.contains('/') || key.contains('\0') || key == "." || key == ".." {
+        return Err(Refusal::refused("invalid export name; re-run `skybox`"));
+    }
+
+    let fd = openat(
+        origins,
+        key,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| match err {
+        Errno::NOENT => {
+            Refusal::refused("no recorded origin for this export; re-run `skybox` from the project")
+        }
+        // `O_NOFOLLOW` also lands here: a symlinked record is not one we wrote.
+        _ => Refusal::refused("recorded origin is corrupt; re-run `skybox`"),
+    })?;
+
+    let mut file = File::from(fd);
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|_| Refusal::refused("recorded origin is corrupt; re-run `skybox`"))?;
+    let value: Value = serde_json::from_slice(&contents)
+        .map_err(|_| Refusal::refused("recorded origin is corrupt; re-run `skybox`"))?;
+    let Some(record) = value.as_object() else {
+        return Err(Refusal::refused(
+            "recorded origin is corrupt; re-run `skybox`",
+        ));
+    };
+    let Some(recorded_source) = record.get("source").and_then(Value::as_str) else {
+        return Err(Refusal::refused(
+            "recorded origin is corrupt; re-run `skybox`",
+        ));
+    };
+    let Some(remote) = record.get("remote").and_then(Value::as_str) else {
+        return Err(Refusal::refused(
+            "recorded origin is corrupt; re-run `skybox`",
+        ));
+    };
+
+    if realpath(Path::new(recorded_source)) != realpath(source_root) {
+        return Err(Refusal::refused(
+            "the export changed since the remote was recorded; re-run `skybox`",
+        ));
+    }
+    if remote.is_empty() {
+        return Err(Refusal::refused("the session project has no origin remote"));
+    }
+    Ok(remote.to_owned())
+}
+
+/// `os.path.realpath` for a path that should exist: resolve symlinks, and fall
+/// back to lexical normalization when it does not.
+fn realpath(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    normalize_path(left) == normalize_path(right) || realpath(left) == realpath(right)
+}
+
+// ---------------------------------------------------------------------------
 // One connection
 
 fn serve_connection(
@@ -543,27 +713,6 @@ fn serve_connection(
     log: &mut dyn Write,
     stream: UnixStream,
 ) -> io::Result<()> {
-    let peer = match rustix::net::sockopt::socket_peercred(&stream) {
-        Ok(peer) => peer,
-        Err(err) => {
-            let _ = writeln!(
-                log,
-                "rejected peer uid None; expected {} ({err})",
-                context.peer_uid
-            );
-            return Ok(());
-        }
-    };
-    if peer.uid.as_raw() != context.peer_uid {
-        let _ = writeln!(
-            log,
-            "rejected peer uid {}; expected {}",
-            peer.uid.as_raw(),
-            context.peer_uid
-        );
-        return Ok(());
-    }
-
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     stream.set_write_timeout(Some(READ_TIMEOUT))?;
 
@@ -602,6 +751,7 @@ fn decode_frame(frame: Option<&[u8]>) -> Result<Value, Value> {
 
 /// A refused capability call, or a bug in the bridge. The distinction matters
 /// only for the audit record and the message shown to the agent.
+#[derive(Debug)]
 enum CapabilityError {
     Refused(Refusal),
     Internal { kind: &'static str, detail: String },
@@ -709,8 +859,8 @@ fn handle_request_with(
         Err(CapabilityError::Refused(refusal)) => {
             audit.write(audit_refusal(name, arguments, &refusal));
             if refusal.is_not_exported() {
-                // The shim understands this marker and tries the next bridge:
-                // another session may own the requested repository.
+                // Preserve the shim's routing marker on the wire; another
+                // session may own the requested repository.
                 Some(error(
                     id,
                     -32000,
@@ -847,44 +997,43 @@ fn repo_argument(arguments: &Map<String, Value>) -> Result<String, Refusal> {
         MAX_REPO,
     )?;
     if !repo.starts_with('/') {
-        return Err(Refusal::refused("repo must be an absolute agent-side path"));
+        return Err(Refusal::refused("repo must be an absolute path"));
     }
     Ok(repo)
 }
 
-/// The host paths behind an export and the remote `skybox` recorded for it.
+/// The host paths behind a session export and the remote `skybox` recorded
+/// for it.
 struct ResolvedExport {
+    allowed: Vec<PathBuf>,
     source_root: PathBuf,
     source: PathBuf,
     recorded: String,
-    mounts: Vec<Mount>,
 }
 
-/// Resolve the agent-side path through the live mount table and read the
-/// recorded origin. The recorded value, not `.git/config`, is the remote every
-/// capability uses.
+/// Read the current session record, resolve the requested path against its
+/// exported project(s), and read the recorded origin. The record is read
+/// fresh on every call so removing or changing it revokes immediately; the
+/// recorded value, not `.git/config`, is the remote every capability uses.
 fn resolve_recorded(context: &Context, repo: &str) -> Result<ResolvedExport, CapabilityError> {
-    let mounts = read_mountinfo(&context.mountinfo)
-        .map_err(|err| CapabilityError::internal("OSError", err.to_string()))?;
-    let repo_path = Path::new(repo);
-    let (source_root, source) = resolve_export(
-        repo_path,
-        &context.projects_root,
-        &mounts,
-        context.source_uid,
-    )?;
-    let mount = find_export_mount(repo_path, &context.projects_root, &mounts)?;
-    let key = mount
-        .mountpoint
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    let recorded = read_recorded_origin(&context.origins_fd, key, &source_root)?;
+    let record = read_session_record(&context.state_dir)?;
+    let allowed = record.projects;
+    let resolved = resolve_export(Path::new(repo), &allowed)?;
+    let export = record
+        .exports
+        .iter()
+        .find(|export| paths_match(&export.path, &resolved.root))
+        .ok_or_else(|| {
+            Refusal::refused(
+                "no recorded export for this project; re-run `skybox` from the project",
+            )
+        })?;
+    let recorded = read_recorded_origin(&context.origins_fd, &export.name, &resolved.root)?;
     Ok(ResolvedExport {
-        source_root,
-        source,
+        allowed,
+        source_root: resolved.root,
+        source: resolved.path,
         recorded,
-        mounts,
     })
 }
 
@@ -916,11 +1065,12 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
     )?;
     check_title(&title)?;
 
-    let resolved = resolve_recorded(context, &repo)?;
-    let source_root = resolved.source_root;
-    let source = resolved.source;
-    let recorded = resolved.recorded;
-    let mounts = resolved.mounts;
+    let ResolvedExport {
+        allowed,
+        source_root,
+        source,
+        recorded,
+    } = resolve_recorded(context, &repo)?;
 
     let top_raw = git_out(&source, &["rev-parse", "--show-toplevel"])?;
     let top_path = Path::new(&top_raw);
@@ -936,10 +1086,7 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
         top_path,
         Path::new(&common_raw),
         Path::new(&gitdir_raw),
-        &source_root,
-        &context.projects_root,
-        &mounts,
-        context.source_uid,
+        &allowed,
     )?;
 
     let base = match &requested_base {
@@ -969,8 +1116,8 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
     };
     validate_branch_with_ref_check(&branch, &base, ref_check)?;
 
-    // The remote is snapshotted at export time. `.git/config` is inside the
-    // export, so the agent can edit it; the record is in a human-owned
+    // The remote is snapshotted at session launch. `.git/config` is inside
+    // the project, so the agent can edit it; the record is in a host-only
     // directory the agent cannot write.
     let current = git_capture(&top, &["config", "--get-all", "remote.origin.url"])?;
     if !current.success() {
@@ -986,7 +1133,7 @@ fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityErro
     }
     if urls[0] != recorded {
         return Err(Refusal::refused(
-            "remote.origin.url changed since the export; re-run `skybox`",
+            "remote.origin.url changed since the session was launched; re-run `skybox`",
         )
         .into());
     }
@@ -1308,71 +1455,6 @@ fn git_succeeds(cwd: &Path, args: &[&str]) -> Result<bool, Refusal> {
 }
 
 // ---------------------------------------------------------------------------
-// Recorded origins
-
-fn read_recorded_origin(
-    origins: &OwnedFd,
-    key: &str,
-    source_root: &Path,
-) -> Result<String, Refusal> {
-    if key.is_empty() || key.contains('/') || key == "." || key == ".." {
-        return Err(Refusal::refused("invalid export name; re-run `skybox`"));
-    }
-
-    let fd = openat(
-        origins,
-        key,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|err| match err {
-        Errno::NOENT => {
-            Refusal::refused("no recorded origin for this export; re-run `skybox` from the project")
-        }
-        // `O_NOFOLLOW` also lands here: a symlinked record is not one we wrote.
-        _ => Refusal::refused("recorded origin is corrupt; re-run `skybox`"),
-    })?;
-
-    let mut file = File::from(fd);
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)
-        .map_err(|_| Refusal::refused("recorded origin is corrupt; re-run `skybox`"))?;
-    let value: Value = serde_json::from_slice(&contents)
-        .map_err(|_| Refusal::refused("recorded origin is corrupt; re-run `skybox`"))?;
-    let Some(record) = value.as_object() else {
-        return Err(Refusal::refused(
-            "recorded origin is corrupt; re-run `skybox`",
-        ));
-    };
-    let Some(recorded_source) = record.get("source").and_then(Value::as_str) else {
-        return Err(Refusal::refused(
-            "recorded origin is corrupt; re-run `skybox`",
-        ));
-    };
-    let Some(remote) = record.get("remote").and_then(Value::as_str) else {
-        return Err(Refusal::refused(
-            "recorded origin is corrupt; re-run `skybox`",
-        ));
-    };
-
-    if realpath(Path::new(recorded_source)) != realpath(source_root) {
-        return Err(Refusal::refused(
-            "the export changed since the remote was recorded; re-run `skybox`",
-        ));
-    }
-    if remote.is_empty() {
-        return Err(Refusal::refused("the export has no origin remote"));
-    }
-    Ok(remote.to_owned())
-}
-
-/// `os.path.realpath` for a path that should exist: resolve symlinks, and fall
-/// back to lexical normalization when it does not.
-fn realpath(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 
 #[cfg(test)]
@@ -1382,237 +1464,932 @@ mod tests {
     use std::fs::OpenOptions;
 
     // ------------------------------------------------------------------
-    // Socket path validation
+    // Command line
+
+    #[test]
+    fn parses_required_and_optional_arguments() {
+        let argv: Vec<OsString> = [
+            "--socket",
+            "/run/skybox/bridge.sock",
+            "--state-dir",
+            "/state/session",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            parse_args(&argv).unwrap(),
+            Args {
+                socket: PathBuf::from("/run/skybox/bridge.sock"),
+                state_dir: PathBuf::from("/state/session"),
+                parent_pid: 0,
+            }
+        );
+
+        let argv: Vec<OsString> = [
+            "--socket=/run/skybox/bridge.sock",
+            "--state-dir=/state/session",
+            "--parent-pid=123",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            parse_args(&argv).unwrap(),
+            Args {
+                socket: PathBuf::from("/run/skybox/bridge.sock"),
+                state_dir: PathBuf::from("/state/session"),
+                parent_pid: 123,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_unknown_arguments() {
+        let parse = |arguments: &[&str]| -> Result<Args, String> {
+            let argv: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            parse_args(&argv)
+        };
+        assert_eq!(
+            parse(&["--state-dir", "/state"]).unwrap_err(),
+            "the following argument is required: --socket"
+        );
+        assert_eq!(
+            parse(&["--socket", "/run/bridge.sock"]).unwrap_err(),
+            "the following argument is required: --state-dir"
+        );
+        assert_eq!(
+            parse(&["--bogus", "1000"]).unwrap_err(),
+            "unrecognized argument: --bogus"
+        );
+        assert_eq!(
+            parse(&[
+                "--socket",
+                "/run/bridge.sock",
+                "--state-dir",
+                "/state",
+                "--parent-pid",
+                "x"
+            ])
+            .unwrap_err(),
+            "argument --parent-pid: not a number"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Socket and state directory validation
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn bridge_dir(temp: &tempfile::TempDir) -> PathBuf {
-        let path = temp.path().join("bridges");
-        fs::create_dir(&path).unwrap();
-        set_mode(&path, 0o750);
-        path
+    fn private_dir(path: &Path) {
+        fs::create_dir(path).unwrap();
+        set_mode(path, 0o700);
     }
 
     #[test]
-    fn socket_name_must_be_bridge_pid_sock() {
+    fn socket_name_must_be_bridge_sock() {
         let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("run");
+        private_dir(&directory);
         let uid = geteuid().as_raw();
-        let gid = fs::metadata(temp.path()).unwrap().gid();
         for name in [
             "other.sock",
-            "bridge-1",
-            "abridge-1.sock",
-            "bridge-.sock",
-            "bridge-x.sock",
+            "bridge-1.sock",
+            "abridge.sock",
+            "bridge.sock.tmp",
+            "bridge",
         ] {
-            let socket = temp.path().join(name);
-            let error = validate_socket_path(&socket, uid, gid).unwrap_err();
-            assert_eq!(error, "socket must be named bridge-<pid>.sock", "{name}");
+            let socket = directory.join(name);
+            let error = validate_socket_path(&socket, uid).unwrap_err();
+            assert_eq!(
+                error,
+                format!("socket must be named {SOCKET_NAME}"),
+                "{name}"
+            );
         }
+
+        let socket = directory.join("bridge.sock");
+        assert_eq!(
+            validate_socket_path(&socket, uid).unwrap(),
+            (socket.clone(), directory.clone())
+        );
     }
 
     #[test]
-    fn bridge_directory_must_exist_be_a_directory_and_match_owner_group_mode() {
+    fn socket_directory_must_exist_be_a_directory_and_match_owner_and_mode() {
         let temp = tempfile::tempdir().unwrap();
         let uid = geteuid().as_raw();
-        let gid = fs::metadata(temp.path()).unwrap().gid();
 
-        let missing = temp.path().join("missing/bridge-1.sock");
-        assert_eq!(
-            validate_socket_path(&missing, uid, gid).unwrap_err(),
-            format!(
-                "bridge directory is missing: {}",
-                temp.path().join("missing").display()
-            )
-        );
+        let missing = temp.path().join("missing/bridge.sock");
+        let error = validate_socket_path(&missing, uid).unwrap_err();
+        assert!(error.starts_with("socket directory is missing:"), "{error}");
 
         let file = temp.path().join("not-a-dir");
         fs::write(&file, b"").unwrap();
         assert_eq!(
-            validate_socket_path(&file.join("bridge-1.sock"), uid, gid).unwrap_err(),
-            format!("bridge path is not a directory: {}", file.display())
+            validate_socket_path(&file.join("bridge.sock"), uid).unwrap_err(),
+            format!("socket directory is not a directory: {}", file.display())
         );
 
-        let directory = bridge_dir(&temp);
-        let socket = directory.join("bridge-1.sock");
+        let directory = temp.path().join("run");
+        private_dir(&directory);
+        let socket = directory.join("bridge.sock");
         assert_eq!(
-            validate_socket_path(&socket, uid.wrapping_add(1), gid).unwrap_err(),
-            "bridge directory is not owned by the bridge user"
+            validate_socket_path(&socket, uid.wrapping_add(1)).unwrap_err(),
+            "socket directory is not owned by the bridge user"
         );
         assert_eq!(
-            validate_socket_path(&socket, uid, gid.wrapping_add(1)).unwrap_err(),
-            "bridge directory must be group-owned by the agent's effective group"
-        );
-
-        assert_eq!(
-            validate_socket_path(&socket, uid, gid).unwrap(),
+            validate_socket_path(&socket, uid).unwrap(),
             (socket.clone(), directory.clone())
         );
 
-        let directory = temp.path().join("wrong-mode");
-        fs::create_dir(&directory).unwrap();
-        set_mode(&directory, 0o755);
+        let loose = temp.path().join("loose");
+        fs::create_dir(&loose).unwrap();
+        set_mode(&loose, 0o755);
         assert_eq!(
-            validate_socket_path(&directory.join("bridge-1.sock"), uid, gid).unwrap_err(),
-            "bridge directory must have mode 0750"
+            validate_socket_path(&loose.join("bridge.sock"), uid).unwrap_err(),
+            "socket directory must have no group or other permissions"
+        );
+
+        let group_only = temp.path().join("group-only");
+        fs::create_dir(&group_only).unwrap();
+        set_mode(&group_only, 0o750);
+        assert_eq!(
+            validate_socket_path(&group_only.join("bridge.sock"), uid).unwrap_err(),
+            "socket directory must have no group or other permissions"
+        );
+
+        let real = temp.path().join("real-run");
+        private_dir(&real);
+        let link = temp.path().join("link-run");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            validate_socket_path(&link.join("bridge.sock"), uid).unwrap_err(),
+            format!("socket directory must not be a symlink: {}", link.display())
         );
     }
 
     #[test]
-    fn relative_socket_paths_are_made_absolute_and_normalized() {
+    fn socket_paths_are_made_absolute_and_normalized() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("run");
+        private_dir(&directory);
+        let uid = geteuid().as_raw();
+        let unnormalized = directory
+            .join("..")
+            .join(directory.file_name().expect("socket dir has a name"))
+            .join("bridge.sock");
+        let (socket, found) = validate_socket_path(&unnormalized, uid).unwrap();
+        assert_eq!(socket, normalize_path(&unnormalized));
+        assert_eq!(found, normalize_path(&directory));
+    }
+
+    #[test]
+    fn state_directory_must_exist_be_a_directory_and_match_owner_and_mode() {
         let temp = tempfile::tempdir().unwrap();
         let uid = geteuid().as_raw();
-        let gid = fs::metadata(temp.path()).unwrap().gid();
-        let directory = bridge_dir(&temp);
-        let relative = directory
-            .join("..")
-            .join(directory.file_name().expect("bridge dir has a name"))
-            .join("bridge-1.sock");
-        let (socket, found) = validate_socket_path(&relative, uid, gid).unwrap();
-        assert_eq!(socket, normalize_path(&relative));
-        assert_eq!(found, fs::canonicalize(&directory).unwrap());
+
+        let missing = temp.path().join("missing");
+        let error = validate_state_directory(&missing, uid).unwrap_err();
+        assert!(error.starts_with("state directory is missing:"), "{error}");
+
+        let file = temp.path().join("not-a-dir");
+        fs::write(&file, b"").unwrap();
+        assert_eq!(
+            validate_state_directory(&file, uid).unwrap_err(),
+            format!("state directory is not a directory: {}", file.display())
+        );
+
+        let directory = temp.path().join("state");
+        private_dir(&directory);
+        assert_eq!(
+            validate_state_directory(&directory, uid.wrapping_add(1)).unwrap_err(),
+            "state directory is not owned by the bridge user"
+        );
+        assert!(validate_state_directory(&directory, uid).is_ok());
+
+        let loose = temp.path().join("loose-state");
+        fs::create_dir(&loose).unwrap();
+        set_mode(&loose, 0o755);
+        assert_eq!(
+            validate_state_directory(&loose, uid).unwrap_err(),
+            "state directory must have no group or other permissions"
+        );
+
+        let link = temp.path().join("link-state");
+        std::os::unix::fs::symlink(&directory, &link).unwrap();
+        assert_eq!(
+            validate_state_directory(&link, uid).unwrap_err(),
+            format!("state directory must not be a symlink: {}", link.display())
+        );
+        assert!(open_state(&link).is_err());
+    }
+
+    #[test]
+    fn open_state_creates_private_origins_and_audit_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        private_dir(&state);
+        let (_state_fd, _origins_fd, _audit) = open_state(&state).unwrap();
+
+        let origins = fs::symlink_metadata(state.join("origins")).unwrap();
+        assert!(origins.is_dir());
+        assert_eq!(origins.mode() & 0o777, 0o700);
+        let audit = fs::symlink_metadata(state.join("audit.log")).unwrap();
+        assert!(audit.is_file());
+        assert_eq!(audit.mode() & 0o777, 0o600);
+
+        // Existing state files are tightened to the same private modes.
+        set_mode(&state.join("origins"), 0o755);
+        set_mode(&state.join("audit.log"), 0o644);
+        let (_state_fd, _origins_fd, _audit) = open_state(&state).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(state.join("origins")).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(state.join("audit.log"))
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn open_state_refuses_symlinked_origins_or_audit_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let state = temp.path().join("state");
+        private_dir(&state);
+        std::os::unix::fs::symlink(&target, state.join("origins")).unwrap();
+        assert!(open_state(&state).is_err());
+
+        let state = temp.path().join("state-audit");
+        private_dir(&state);
+        let target_file = temp.path().join("target.log");
+        fs::write(&target_file, b"").unwrap();
+        fs::create_dir(state.join("origins")).unwrap();
+        set_mode(&state.join("origins"), 0o700);
+        std::os::unix::fs::symlink(&target_file, state.join("audit.log")).unwrap();
+        assert!(open_state(&state).is_err());
+    }
+
+    #[test]
+    fn bind_socket_removes_a_stale_socket_and_sets_private_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("run");
+        private_dir(&directory);
+        let socket_path = directory.join("bridge.sock");
+
+        let stale = UnixListener::bind(&socket_path).unwrap();
+        drop(stale);
+        assert!(socket_path.exists());
+
+        let (listener, inode) = bind_socket(&socket_path).unwrap();
+        let metadata = fs::symlink_metadata(&socket_path).unwrap();
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.uid(), geteuid().as_raw());
+        drop(listener);
+    }
+
+    #[test]
+    fn pid_file_is_private_and_only_removed_while_it_holds_our_pid() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        private_dir(&state);
+        let (state_fd, _origins_fd, _audit) = open_state(&state).unwrap();
+        let pid_path = state.join("bridge.pid");
+
+        write_pid_file(&state_fd, 4242).unwrap();
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), "4242\n");
+        let metadata = fs::symlink_metadata(&pid_path).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.uid(), geteuid().as_raw());
+
+        fs::write(&pid_path, "9999\n").unwrap();
+        remove_pid_file_if_ours(&state_fd, 4242);
+        assert!(pid_path.exists(), "another bridge's pid file is kept");
+
+        fs::write(&pid_path, "4242\n").unwrap();
+        remove_pid_file_if_ours(&state_fd, 4242);
+        assert!(!pid_path.exists());
+
+        remove_pid_file_if_ours(&state_fd, 4242);
+    }
+
+    #[test]
+    fn write_pid_file_refuses_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        private_dir(&state);
+        let (state_fd, _origins_fd, _audit) = open_state(&state).unwrap();
+        let target = temp.path().join("elsewhere");
+        fs::write(&target, "9999\n").unwrap();
+        std::os::unix::fs::symlink(&target, state.join("bridge.pid")).unwrap();
+        assert!(write_pid_file(&state_fd, 4242).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "9999\n");
     }
 
     // ------------------------------------------------------------------
-    // Origin records
+    // Session record and origins
 
-    fn open_dir(path: &Path) -> OwnedFd {
-        rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
+    const FAKE_REMOTE: &str = "git@github.com:owner/repo.git";
+
+    fn open_test_state(state: &Path) -> (Context, File) {
+        let (state_fd, origins_fd, audit_file) = open_state(state).unwrap();
+        (
+            Context {
+                state_dir: state_fd,
+                origins_fd,
+            },
+            audit_file,
         )
-        .unwrap()
     }
 
-    fn origins(temp: &tempfile::TempDir) -> (PathBuf, OwnedFd) {
-        let path = temp.path().join("origins");
-        fs::create_dir(&path).unwrap();
-        set_mode(&path, 0o700);
-        let fd = open_dir(&path);
-        (path, fd)
+    fn make_project(parent: &Path, name: &str) -> PathBuf {
+        let project = parent.join(name);
+        fs::create_dir_all(project.join(".git/objects/info")).unwrap();
+        fs::create_dir_all(project.join(".git/refs/heads")).unwrap();
+        fs::write(project.join(".git/config"), "").unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::canonicalize(project).unwrap()
     }
 
-    fn write_record(path: &Path, value: &Value) {
+    fn make_plain_project(parent: &Path, name: &str) -> PathBuf {
+        let project = parent.join(name);
+        fs::create_dir(&project).unwrap();
+        fs::canonicalize(project).unwrap()
+    }
+
+    fn record_json(projects: &[&Path], exports: &[(&str, &Path)]) -> Value {
+        let projects: Vec<Value> = projects
+            .iter()
+            .map(|project| json!(project.to_string_lossy()))
+            .collect();
+        let exports: Vec<Value> = exports
+            .iter()
+            .map(|(name, path)| {
+                let path = path.to_string_lossy();
+                json!({
+                    "name": name,
+                    "path": path,
+                    "source": path,
+                })
+            })
+            .collect();
+        json!({
+            "version": 1,
+            "session_id": "project-0123456789ab",
+            "projects": projects,
+            "exports": exports,
+            "image_override": null,
+            "container_name": "skybox-project-0123456789ab",
+            "bridge": null,
+        })
+    }
+
+    fn write_json(path: &Path, value: &Value) {
         fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
     }
 
-    #[test]
-    fn reads_a_valid_origin_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("project");
-        fs::create_dir(&source).unwrap();
-        let source = fs::canonicalize(&source).unwrap();
-        let (path, fd) = origins(&temp);
-        write_record(
-            &path.join("project"),
-            &json!({"source": source, "remote": "git@github.com:owner/repo.git"}),
+    fn write_record(state: &Path, value: &Value) {
+        write_json(&state.join("record.json"), value);
+    }
+
+    fn write_origin(state: &Path, name: &str, source: &Path, remote: &str) {
+        let origins = state.join("origins");
+        if !origins.exists() {
+            fs::create_dir(&origins).unwrap();
+            set_mode(&origins, 0o700);
+        }
+        write_json(
+            &origins.join(name),
+            &json!({"source": source.to_string_lossy(), "remote": remote}),
         );
+    }
+
+    struct BridgeFixture {
+        _temp: tempfile::TempDir,
+        base: PathBuf,
+        project: PathBuf,
+        state: PathBuf,
+        context: Context,
+        audit_path: PathBuf,
+        audit: Audit,
+    }
+
+    impl BridgeFixture {
+        fn new(with_git: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().to_path_buf();
+            let project = if with_git {
+                make_project(&base, "project")
+            } else {
+                make_plain_project(&base, "project")
+            };
+            let state = base.join("state");
+            fs::create_dir(&state).unwrap();
+            set_mode(&state, 0o700);
+            let (context, audit_file) = open_test_state(&state);
+            let audit_path = state.join("audit.log");
+            let audit = Audit::new(audit_file);
+            Self {
+                _temp: temp,
+                base,
+                project,
+                state,
+                context,
+                audit_path,
+                audit,
+            }
+        }
+
+        fn write_default_record(&self) -> Value {
+            let record = record_json(&[&self.project], &[("project", &self.project)]);
+            write_record(&self.state, &record);
+            record
+        }
+
+        fn ready(with_git: bool) -> Self {
+            let fixture = Self::new(with_git);
+            fixture.write_default_record();
+            write_origin(&fixture.state, "project", &fixture.project, FAKE_REMOTE);
+            fixture
+        }
+
+        fn audit_records(&self) -> Vec<Value> {
+            fs::read_to_string(&self.audit_path)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    fn path_text(path: &Path) -> String {
+        path.to_str().expect("test path is UTF-8").to_owned()
+    }
+
+    fn refusal_of(result: Result<ResolvedExport, CapabilityError>) -> Refusal {
+        match result {
+            Err(CapabilityError::Refused(refusal)) => refusal,
+            Err(CapabilityError::Internal { kind, detail }) => {
+                panic!("unexpected internal error {kind}: {detail}")
+            }
+            Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    #[test]
+    fn missing_record_is_refused_and_removing_it_after_context_creation_refuses_the_next_call() {
+        let fixture = BridgeFixture::new(false);
+        let repo = path_text(&fixture.project);
+
+        let refusal = refusal_of(resolve_recorded(&fixture.context, &repo));
+        assert_eq!(refusal.message, RECORD_MISSING);
+        assert!(!refusal.is_not_exported());
+
+        // The context holds only directory descriptors, so a record written
+        // after context creation is seen immediately.
+        fixture.write_default_record();
+        write_origin(&fixture.state, "project", &fixture.project, FAKE_REMOTE);
+        assert!(resolve_recorded(&fixture.context, &repo).is_ok());
+
+        fs::remove_file(fixture.state.join("record.json")).unwrap();
+        let mut fixture = fixture;
+        let mut log = Vec::new();
+        let request = tool_call("list_issues", json!({"repo": repo}));
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(response["result"]["content"][0]["text"], RECORD_MISSING);
+        let audit = fixture.audit_records();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["kind"], "error");
+        assert_eq!(audit[0]["error"], RECORD_MISSING);
+    }
+
+    #[test]
+    fn corrupt_invalid_and_symlinked_records_are_refused() {
+        let fixture = BridgeFixture::new(false);
+        let record_path = fixture.state.join("record.json");
+
+        let write_raw = |contents: &[u8]| {
+            match fs::remove_file(&record_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => panic!("could not reset record: {err}"),
+            }
+            fs::write(&record_path, contents).unwrap();
+        };
+        let assert_corrupt = |label: &str| {
+            let error = read_session_record(&fixture.context.state_dir).unwrap_err();
+            assert_eq!(error.message, RECORD_CORRUPT, "{label}");
+            assert!(!error.is_not_exported(), "{label}");
+        };
+
+        write_raw(b"{not json");
+        assert_corrupt("not JSON");
+
+        write_raw(b"[1,2,3]");
+        assert_corrupt("not an object");
+
+        let project = path_text(&fixture.project);
+        let base_record = record_json(&[&fixture.project], &[("project", &fixture.project)]);
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        for (label, mutate) in [
+            ("missing version", 0),
+            ("wrong version", 1),
+            ("string version", 2),
+            ("float version", 3),
+            ("missing projects", 4),
+            ("empty projects", 5),
+            ("relative project", 6),
+            ("non-string project", 7),
+            ("missing exports", 8),
+            ("non-array exports", 9),
+            ("export missing source", 10),
+            ("export non-string name", 11),
+            ("export non-string path", 12),
+            ("export non-string source", 13),
+            ("empty exports", 14),
+            ("relative export path", 15),
+            ("relative export source", 16),
+            ("empty export name", 17),
+            ("dotdot export name", 18),
+            ("slash export name", 19),
+        ] {
+            let mut record = base_record.clone();
+            let object = record.as_object_mut().unwrap();
+            match mutate {
+                0 => {
+                    object.remove("version");
+                }
+                1 => {
+                    object.insert("version".to_owned(), json!(2));
+                }
+                2 => {
+                    object.insert("version".to_owned(), json!("1"));
+                }
+                3 => {
+                    object.insert("version".to_owned(), json!(1.0));
+                }
+                4 => {
+                    object.remove("projects");
+                }
+                5 => {
+                    object.insert("projects".to_owned(), json!([]));
+                }
+                6 => {
+                    object.insert("projects".to_owned(), json!(["relative/project"]));
+                }
+                7 => {
+                    object.insert("projects".to_owned(), json!([7]));
+                }
+                8 => {
+                    object.remove("exports");
+                }
+                9 => {
+                    object.insert("exports".to_owned(), json!({}));
+                }
+                10 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "project", "path": project}]),
+                    );
+                }
+                11 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": 7, "path": project, "source": project}]),
+                    );
+                }
+                12 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "project", "path": 7, "source": project}]),
+                    );
+                }
+                13 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "project", "path": project, "source": 7}]),
+                    );
+                }
+                14 => {
+                    object.insert("exports".to_owned(), json!([]));
+                }
+                15 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "project", "path": "relative/path", "source": project}]),
+                    );
+                }
+                16 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "project", "path": project, "source": "relative/source"}]),
+                    );
+                }
+                17 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "", "path": project, "source": project}]),
+                    );
+                }
+                18 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "..", "path": project, "source": project}]),
+                    );
+                }
+                19 => {
+                    object.insert(
+                        "exports".to_owned(),
+                        json!([{"name": "a/b", "path": project, "source": project}]),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            cases.push((label, record));
+        }
+        for (label, record) in cases {
+            write_raw(&serde_json::to_vec(&record).unwrap());
+            assert_corrupt(label);
+        }
+
+        // Missing projects/exports fields on the base shape are also tested
+        // above; an empty projects array is invalid because there must be at
+        // least one exported project.
+        write_raw(b"{\"version\":1,\"projects\":[],\"exports\":[]}");
+        assert_corrupt("empty projects array");
+
+        // A symlinked record is not one we wrote.
+        let target = fixture.base.join("elsewhere-record.json");
+        write_json(
+            &target,
+            &record_json(&[&fixture.project], &[("project", &fixture.project)]),
+        );
+        fs::remove_file(&record_path).unwrap();
+        std::os::unix::fs::symlink(&target, &record_path).unwrap();
+        assert_corrupt("symlinked record");
+
+        // A directory named record.json is not a regular file.
+        fs::remove_file(&record_path).unwrap();
+        fs::create_dir(&record_path).unwrap();
+        assert_corrupt("directory record");
+
+        // Extra fields are ignored.
+        fs::remove_dir(&record_path).unwrap();
+        let mut record = record_json(&[&fixture.project], &[("project", &fixture.project)]);
+        record
+            .as_object_mut()
+            .unwrap()
+            .insert("future_field".to_owned(), json!({"anything": true}));
+        write_json(&record_path, &record);
+        let parsed = read_session_record(&fixture.context.state_dir).unwrap();
+        assert_eq!(parsed.projects, vec![fixture.project.clone()]);
+        assert_eq!(parsed.exports.len(), 1);
+        assert_eq!(parsed.exports[0].name, "project");
+    }
+
+    #[test]
+    fn record_allowlist_and_exports_are_reread_on_every_call() {
+        let fixture = BridgeFixture::ready(false);
+        let other = make_plain_project(&fixture.base, "other");
+        assert!(resolve_recorded(&fixture.context, &path_text(&fixture.project)).is_ok());
+
+        write_record(
+            &fixture.state,
+            &record_json(&[&other], &[("other", &other)]),
+        );
+        write_origin(&fixture.state, "other", &other, FAKE_REMOTE);
+
+        let refusal = refusal_of(resolve_recorded(
+            &fixture.context,
+            &path_text(&fixture.project),
+        ));
+        assert!(refusal.is_not_exported());
+        let resolved = resolve_recorded(&fixture.context, &path_text(&other)).unwrap();
+        assert_eq!(resolved.source_root, other);
+        assert_eq!(resolved.recorded, FAKE_REMOTE);
+    }
+
+    #[test]
+    fn export_without_a_matching_record_entry_is_refused() {
+        let fixture = BridgeFixture::new(false);
+        let other = make_plain_project(&fixture.base, "other");
+        write_record(
+            &fixture.state,
+            &record_json(&[&fixture.project], &[("other", &other)]),
+        );
+        write_origin(&fixture.state, "other", &other, FAKE_REMOTE);
+
+        let refusal = refusal_of(resolve_recorded(
+            &fixture.context,
+            &path_text(&fixture.project),
+        ));
         assert_eq!(
-            read_recorded_origin(&fd, "project", &source).unwrap(),
-            "git@github.com:owner/repo.git"
+            refusal.message,
+            "no recorded export for this project; re-run `skybox` from the project"
+        );
+        assert!(!refusal.is_not_exported());
+    }
+
+    #[test]
+    fn accepts_the_exported_project_root_and_subdirectories() {
+        let fixture = BridgeFixture::ready(false);
+        let subdirectory = fixture.project.join("src/deep");
+        fs::create_dir_all(&subdirectory).unwrap();
+
+        let resolved = resolve_recorded(&fixture.context, &path_text(&fixture.project)).unwrap();
+        assert_eq!(resolved.allowed, vec![fixture.project.clone()]);
+        assert_eq!(resolved.source_root, fixture.project);
+        assert_eq!(resolved.source, fixture.project);
+        assert_eq!(resolved.recorded, FAKE_REMOTE);
+
+        let resolved = resolve_recorded(&fixture.context, &path_text(&subdirectory)).unwrap();
+        assert_eq!(resolved.source_root, fixture.project);
+        assert_eq!(resolved.source, subdirectory);
+        assert_eq!(resolved.recorded, FAKE_REMOTE);
+
+        // Record path spelling is normalized before matching the export key.
+        let odd_spelling = fixture.project.join("src/..");
+        write_record(
+            &fixture.state,
+            &record_json(&[&fixture.project], &[("project", &odd_spelling)]),
+        );
+        let resolved = resolve_recorded(&fixture.context, &path_text(&fixture.project)).unwrap();
+        assert_eq!(resolved.source_root, fixture.project);
+    }
+
+    #[test]
+    fn rejects_paths_outside_the_exported_project() {
+        let fixture = BridgeFixture::ready(false);
+        let outside = make_plain_project(&fixture.base, "outside");
+        let refusal = refusal_of(resolve_recorded(&fixture.context, &path_text(&outside)));
+        assert!(refusal.is_not_exported(), "{refusal:?}");
+
+        let traversal = fixture.project.join("..").join("outside");
+        let refusal = refusal_of(resolve_recorded(&fixture.context, &path_text(&traversal)));
+        assert!(refusal.is_not_exported(), "{refusal:?}");
+    }
+
+    #[test]
+    fn rejects_a_symlink_escaping_the_exported_project() {
+        let fixture = BridgeFixture::ready(false);
+        let secret = make_plain_project(&fixture.base, "secret");
+        let escape = fixture.project.join("escape");
+        std::os::unix::fs::symlink(&secret, &escape).unwrap();
+
+        let refusal = refusal_of(resolve_recorded(&fixture.context, &path_text(&escape)));
+        assert!(refusal.is_not_exported(), "{refusal:?}");
+        assert!(
+            refusal.message.contains("escape"),
+            "unexpected refusal: {}",
+            refusal.message
         );
     }
 
     #[test]
-    fn rejects_a_missing_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let (_path, fd) = origins(&temp);
-        let error = read_recorded_origin(&fd, "project", temp.path()).unwrap_err();
+    fn a_session_worktree_refusal_carries_the_worktree_hint() {
+        let fixture = BridgeFixture::ready(true);
+        let worktree = fixture
+            .base
+            .join("sessions")
+            .join("project-0123456789ab")
+            .join("worktrees")
+            .join("feature");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}/.git/worktrees/feature\n",
+                fixture.project.display()
+            ),
+        )
+        .unwrap();
+
+        let refusal = refusal_of(resolve_recorded(&fixture.context, &path_text(&worktree)));
+        assert!(refusal.is_not_exported(), "{refusal:?}");
+        assert!(
+            refusal
+                .message
+                .contains("this is a git worktree, not an exported project"),
+            "worktree hint missing: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("pass the exported project"),
+            "worktree guidance missing: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn origin_errors_are_reported_clearly() {
+        let fixture = BridgeFixture::ready(false);
+        let repo = path_text(&fixture.project);
+        let origin_path = fixture.state.join("origins/project");
+
+        fs::remove_file(&origin_path).unwrap();
         assert_eq!(
-            error.message,
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
             "no recorded origin for this export; re-run `skybox` from the project"
         );
-    }
 
-    #[test]
-    fn rejects_a_source_mismatch() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("project");
-        let other = temp.path().join("other");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&other).unwrap();
-        let (path, fd) = origins(&temp);
-        write_record(
-            &path.join("project"),
-            &json!({"source": fs::canonicalize(&other).unwrap(), "remote": "git@github.com:o/r"}),
-        );
-        let error = read_recorded_origin(&fd, "project", &source).unwrap_err();
+        fs::write(&origin_path, b"{not json").unwrap();
         assert_eq!(
-            error.message,
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
+            "recorded origin is corrupt; re-run `skybox`"
+        );
+
+        write_json(&origin_path, &json!([1, 2, 3]));
+        assert_eq!(
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
+            "recorded origin is corrupt; re-run `skybox`"
+        );
+
+        write_json(&origin_path, &json!({"source": 7, "remote": "x"}));
+        assert_eq!(
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
+            "recorded origin is corrupt; re-run `skybox`"
+        );
+
+        write_json(
+            &origin_path,
+            &json!({"source": fixture.project.to_string_lossy(), "remote": 7}),
+        );
+        assert_eq!(
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
+            "recorded origin is corrupt; re-run `skybox`"
+        );
+
+        let other = make_plain_project(&fixture.base, "other");
+        write_origin(&fixture.state, "project", &other, FAKE_REMOTE);
+        assert_eq!(
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
             "the export changed since the remote was recorded; re-run `skybox`"
         );
-    }
 
-    #[test]
-    fn rejects_corrupt_json_and_non_objects() {
-        let temp = tempfile::tempdir().unwrap();
-        let (path, fd) = origins(&temp);
-        fs::write(path.join("project"), b"{not json").unwrap();
+        write_origin(&fixture.state, "project", &fixture.project, "");
         assert_eq!(
-            read_recorded_origin(&fd, "project", temp.path())
-                .unwrap_err()
-                .message,
-            "recorded origin is corrupt; re-run `skybox`"
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
+            "the session project has no origin remote"
         );
 
-        fs::write(path.join("project"), b"[1,2,3]").unwrap();
-        assert_eq!(
-            read_recorded_origin(&fd, "project", temp.path())
-                .unwrap_err()
-                .message,
-            "recorded origin is corrupt; re-run `skybox`"
-        );
-
-        fs::write(path.join("project"), b"{\"source\": 7, \"remote\": \"x\"}").unwrap();
-        assert_eq!(
-            read_recorded_origin(&fd, "project", temp.path())
-                .unwrap_err()
-                .message,
-            "recorded origin is corrupt; re-run `skybox`"
-        );
-    }
-
-    #[test]
-    fn rejects_a_symlinked_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = fs::canonicalize(temp.path()).unwrap();
-        let (path, fd) = origins(&temp);
-        let target = temp.path().join("elsewhere");
-        write_record(
+        // A symlinked origin record is corrupt.
+        let target = fixture.base.join("elsewhere-origin");
+        write_json(
             &target,
-            &json!({"source": source, "remote": "git@github.com:o/r"}),
+            &json!({"source": fixture.project.to_string_lossy(), "remote": FAKE_REMOTE}),
         );
-        std::os::unix::fs::symlink(&target, path.join("project")).unwrap();
-
-        let error = read_recorded_origin(&fd, "project", &source).unwrap_err();
-        assert_eq!(error.message, "recorded origin is corrupt; re-run `skybox`");
+        fs::remove_file(&origin_path).unwrap();
+        std::os::unix::fs::symlink(&target, &origin_path).unwrap();
+        assert_eq!(
+            refusal_of(resolve_recorded(&fixture.context, &repo)).message,
+            "recorded origin is corrupt; re-run `skybox`"
+        );
     }
 
     #[test]
-    fn rejects_invalid_export_names_and_empty_remotes() {
+    fn reads_a_valid_origin_record_and_rejects_invalid_names() {
         let temp = tempfile::tempdir().unwrap();
-        let (path, fd) = origins(&temp);
+        let source = make_plain_project(temp.path(), "project");
+        let state = temp.path().join("state");
+        private_dir(&state);
+        let (state_fd, origins_fd, _audit) = open_state(&state).unwrap();
+        write_origin(&state, "project", &source, FAKE_REMOTE);
+        assert_eq!(
+            read_recorded_origin(&origins_fd, "project", &source).unwrap(),
+            FAKE_REMOTE
+        );
+
         for key in ["", ".", "..", "a/b"] {
             assert_eq!(
-                read_recorded_origin(&fd, key, temp.path())
+                read_recorded_origin(&origins_fd, key, &source)
                     .unwrap_err()
                     .message,
                 "invalid export name; re-run `skybox`"
             );
         }
 
-        write_record(
-            &path.join("project"),
-            &json!({"source": temp.path(), "remote": ""}),
-        );
+        // An invalid export name in the record is refused as a corrupt record
+        // before opening the origin.
+        let record = record_json(&[&source], &[("..", &source)]);
+        write_record(&state, &record);
+        let context = Context {
+            state_dir: state_fd,
+            origins_fd,
+        };
         assert_eq!(
-            read_recorded_origin(&fd, "project", temp.path())
-                .unwrap_err()
-                .message,
-            "the export has no origin remote"
+            refusal_of(resolve_recorded(&context, &path_text(&source))).message,
+            RECORD_CORRUPT
         );
     }
 
@@ -1799,10 +2576,10 @@ mod tests {
     }
 
     #[test]
-    fn a_not_exported_refusal_routes_to_the_next_bridge() {
+    fn a_not_exported_refusal_keeps_the_protocol_marker() {
         let mut fixture = AuditFixture::new();
         let mut open = |_arguments: &Value| -> Result<Value, CapabilityError> {
-            Err(Refusal::not_exported("not a live skybox export: /x").into())
+            Err(Refusal::not_exported("not an exported skybox project: /x").into())
         };
         let (response, _) = call(
             &json!({
@@ -1817,7 +2594,10 @@ mod tests {
         let response = response.unwrap();
         assert_eq!(response["id"], 8);
         assert_eq!(response["error"]["code"], -32000);
-        assert_eq!(response["error"]["message"], "not a live skybox export: /x");
+        assert_eq!(
+            response["error"]["message"],
+            "not an exported skybox project: /x"
+        );
         assert_eq!(response["error"]["data"], json!({"skybox": "not-exported"}));
         assert!(response.get("result").is_none());
 
@@ -1976,6 +2756,19 @@ mod tests {
     }
 
     #[test]
+    fn batch_requests_are_rejected_as_invalid_requests() {
+        let mut fixture = AuditFixture::new();
+        let mut open = |_arguments: &Value| Ok(json!({}));
+        let batch = json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]);
+        let (response, _) = call(&batch, &mut fixture.audit, &mut open);
+        let response = response.unwrap();
+        assert_eq!(response["error"]["code"], -32600);
+        assert_eq!(response["error"]["message"], "invalid request");
+        assert!(response["id"].is_null());
+        assert!(fixture.lines().is_empty());
+    }
+
+    #[test]
     fn framing_errors_have_null_ids() {
         let too_large = decode_frame(Some(&vec![b'x'; MAX_REQUEST + 1])).unwrap_err();
         assert_eq!(too_large["error"]["code"], -32600);
@@ -1997,7 +2790,6 @@ mod tests {
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    const FAKE_REMOTE: &str = "git@github.com:owner/repo.git";
     const FAKE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const FAKE_URL: &str = "https://github.com/owner/repo/pull/42";
 
@@ -2094,73 +2886,27 @@ esac
         }
     }
 
+    fn fake_git_env(fixture: &BridgeFixture) -> Vec<(&'static str, OsString)> {
+        vec![
+            ("FAKE_BRIDGE_TOP", fixture.project.clone().into_os_string()),
+            (
+                "FAKE_BRIDGE_GITDIR",
+                fixture.project.join(".git").into_os_string(),
+            ),
+            ("FAKE_BRIDGE_REMOTE", OsString::from(FAKE_REMOTE)),
+            ("FAKE_BRIDGE_COMMIT", OsString::from(FAKE_COMMIT)),
+            ("FAKE_BRIDGE_URL", OsString::from(FAKE_URL)),
+        ]
+    }
+
     #[test]
     fn open_pr_runs_the_whole_flow_against_fake_tools() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path();
-        let bin = base.join("bin");
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
         write_fake_tools(&bin);
-
-        let home = base.join("home");
-        let project = home.join("project");
-        let coding = base.join("coding");
-        let target = coding.join("project");
-        fs::create_dir_all(project.join(".git/objects/info")).unwrap();
-        fs::create_dir_all(project.join(".git/refs/heads")).unwrap();
-        fs::write(project.join(".git/config"), "").unwrap();
-        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::create_dir_all(&target).unwrap();
-        let source = fs::canonicalize(&project).unwrap();
-        let gitdir = source.join(".git");
-
-        let mountinfo = base.join("mountinfo");
-        fs::write(
-            &mountinfo,
-            format!(
-                "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
-                 2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
-                home = home.display(),
-                project = project.display(),
-                target = target.display(),
-            ),
-        )
-        .unwrap();
-
-        let origins_path = base.join("origins");
-        fs::create_dir(&origins_path).unwrap();
-        let origins_fd = open_dir(&origins_path);
-        write_record(
-            &origins_path.join("project"),
-            &json!({"source": source, "remote": FAKE_REMOTE}),
-        );
-
-        let fake = FakePath::install(
-            &bin,
-            vec![
-                ("FAKE_BRIDGE_TOP", source.clone().into_os_string()),
-                ("FAKE_BRIDGE_GITDIR", gitdir.clone().into_os_string()),
-                ("FAKE_BRIDGE_REMOTE", OsString::from(FAKE_REMOTE)),
-                ("FAKE_BRIDGE_COMMIT", OsString::from(FAKE_COMMIT)),
-                ("FAKE_BRIDGE_URL", OsString::from(FAKE_URL)),
-            ],
-        );
-
-        let context = Context {
-            projects_root: coding.clone(),
-            peer_uid: geteuid().as_raw(),
-            source_uid: geteuid().as_raw(),
-            origins_fd,
-            mountinfo,
-        };
-        let audit_path = base.join("audit.log");
-        let mut audit = Audit::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&audit_path)
-                .unwrap(),
-        );
+        let fake = FakePath::install(&bin, fake_git_env(&fixture));
         let mut log = Vec::new();
+        let repo = path_text(&fixture.project);
         let request = json!({
             "jsonrpc": "2.0",
             "id": 11,
@@ -2168,7 +2914,7 @@ esac
             "params": {
                 "name": "open_pr",
                 "arguments": {
-                    "repo": target,
+                    "repo": repo,
                     "branch": "feat/thing",
                     "title": "A title",
                     "body": "A body\n",
@@ -2176,7 +2922,8 @@ esac
             },
         });
 
-        let response = handle_request(&context, &mut audit, &mut log, &request).unwrap();
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
         drop(fake);
 
         assert!(
@@ -2192,85 +2939,26 @@ esac
             format!("{{\"url\":\"{FAKE_URL}\"}}")
         );
 
-        let audit = fs::read_to_string(&audit_path).unwrap();
-        let record: Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
-        assert_eq!(record["ok"], true);
-        assert_eq!(record["url"], FAKE_URL);
-        assert_eq!(record["branch"], "feat/thing");
+        let audit = fixture.audit_records();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["ok"], true);
+        assert_eq!(audit[0]["url"], FAKE_URL);
+        assert_eq!(audit[0]["branch"], "feat/thing");
         assert_eq!(
-            record["repo"],
-            target.to_string_lossy().into_owned(),
-            "the audit keeps the agent-side path"
+            audit[0]["repo"], repo,
+            "the audit keeps the path the agent passed"
         );
+        assert!(audit[0]["time"].is_u64());
     }
 
     #[test]
     fn an_explicit_base_must_exist_on_the_remote() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path();
-        let bin = base.join("bin");
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
         write_fake_tools(&bin);
-
-        let home = base.join("home");
-        let project = home.join("project");
-        let coding = base.join("coding");
-        let target = coding.join("project");
-        fs::create_dir_all(project.join(".git/objects/info")).unwrap();
-        fs::create_dir_all(project.join(".git/refs/heads")).unwrap();
-        fs::write(project.join(".git/config"), "").unwrap();
-        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::create_dir_all(&target).unwrap();
-        let source = fs::canonicalize(&project).unwrap();
-        let gitdir = source.join(".git");
-
-        let mountinfo = base.join("mountinfo");
-        fs::write(
-            &mountinfo,
-            format!(
-                "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
-                 2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
-                home = home.display(),
-                project = project.display(),
-                target = target.display(),
-            ),
-        )
-        .unwrap();
-
-        let origins_path = base.join("origins");
-        fs::create_dir(&origins_path).unwrap();
-        let origins_fd = open_dir(&origins_path);
-        write_record(
-            &origins_path.join("project"),
-            &json!({"source": source, "remote": FAKE_REMOTE}),
-        );
-
-        let fake = FakePath::install(
-            &bin,
-            vec![
-                ("FAKE_BRIDGE_TOP", source.clone().into_os_string()),
-                ("FAKE_BRIDGE_GITDIR", gitdir.clone().into_os_string()),
-                ("FAKE_BRIDGE_REMOTE", OsString::from(FAKE_REMOTE)),
-                ("FAKE_BRIDGE_COMMIT", OsString::from(FAKE_COMMIT)),
-                ("FAKE_BRIDGE_URL", OsString::from(FAKE_URL)),
-            ],
-        );
-
-        let context = Context {
-            projects_root: coding.clone(),
-            peer_uid: geteuid().as_raw(),
-            source_uid: geteuid().as_raw(),
-            origins_fd,
-            mountinfo,
-        };
-        let audit_path = base.join("audit.log");
-        let mut audit = Audit::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&audit_path)
-                .unwrap(),
-        );
+        let fake = FakePath::install(&bin, fake_git_env(&fixture));
         let mut log = Vec::new();
+        let repo = path_text(&fixture.project);
         let request = |id: u64| {
             json!({
                 "jsonrpc": "2.0",
@@ -2279,7 +2967,7 @@ esac
                 "params": {
                     "name": "open_pr",
                     "arguments": {
-                        "repo": target,
+                        "repo": repo,
                         "branch": "feat/thing",
                         "base": "feat/parent",
                         "title": "A title",
@@ -2289,7 +2977,8 @@ esac
             })
         };
 
-        let response = handle_request(&context, &mut audit, &mut log, &request(12)).unwrap();
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request(12)).unwrap();
         assert_eq!(response["result"]["isError"], true, "{response}");
         assert_eq!(
             response["result"]["content"][0]["text"],
@@ -2298,7 +2987,8 @@ esac
 
         // The parent branch is pushed (here: made visible on the fake remote).
         env::set_var("FAKE_BRIDGE_BASE", "feat/parent");
-        let response = handle_request(&context, &mut audit, &mut log, &request(13)).unwrap();
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request(13)).unwrap();
         env::remove_var("FAKE_BRIDGE_BASE");
         drop(fake);
 
@@ -2308,54 +2998,20 @@ esac
             format!("{{\"url\":\"{FAKE_URL}\"}}")
         );
 
-        let audit = fs::read_to_string(&audit_path).unwrap();
-        let records: Vec<Value> = audit
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0]["ok"], false);
-        assert_eq!(records[0]["base"], "feat/parent");
-        assert_eq!(records[1]["ok"], true);
-        assert_eq!(records[1]["base"], "feat/parent");
-        assert_eq!(records[1]["url"], FAKE_URL);
+        let audit = fixture.audit_records();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0]["ok"], false);
+        assert_eq!(audit[0]["base"], "feat/parent");
+        assert_eq!(audit[1]["ok"], true);
+        assert_eq!(audit[1]["base"], "feat/parent");
+        assert_eq!(audit[1]["url"], FAKE_URL);
     }
 
     #[test]
     fn issue_verbs_run_the_whole_flow_against_fake_tools() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path();
-        let bin = base.join("bin");
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
         write_fake_tools(&bin);
-
-        let home = base.join("home");
-        let project = home.join("project");
-        let coding = base.join("coding");
-        let target = coding.join("project");
-        fs::create_dir_all(&project).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        let source = fs::canonicalize(&project).unwrap();
-
-        let mountinfo = base.join("mountinfo");
-        fs::write(
-            &mountinfo,
-            format!(
-                "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
-                 2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
-                home = home.display(),
-                project = project.display(),
-                target = target.display(),
-            ),
-        )
-        .unwrap();
-
-        let origins_path = base.join("origins");
-        fs::create_dir(&origins_path).unwrap();
-        let origins_fd = open_dir(&origins_path);
-        write_record(
-            &origins_path.join("project"),
-            &json!({"source": source, "remote": FAKE_REMOTE}),
-        );
 
         let list_payload = concat!(
             r#"[{"number":7,"title":"An issue","state":"OPEN","#,
@@ -2378,31 +3034,16 @@ esac
                 ("FAKE_BRIDGE_ISSUE_URL", OsString::from(created_url)),
             ],
         );
-
-        let context = Context {
-            projects_root: coding.clone(),
-            peer_uid: geteuid().as_raw(),
-            source_uid: geteuid().as_raw(),
-            origins_fd,
-            mountinfo,
-        };
-        let audit_path = base.join("audit.log");
-        let mut audit = Audit::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&audit_path)
-                .unwrap(),
-        );
         let mut log = Vec::new();
+        let repo = path_text(&fixture.project);
 
         let list = handle_request(
-            &context,
-            &mut audit,
+            &fixture.context,
+            &mut fixture.audit,
             &mut log,
             &tool_call(
                 "list_issues",
-                json!({"repo": target, "state": "all", "limit": 5}),
+                json!({"repo": repo, "state": "all", "limit": 5}),
             ),
         )
         .unwrap();
@@ -2412,10 +3053,10 @@ esac
         assert_eq!(payload["issues"][0]["number"], 7);
 
         let get = handle_request(
-            &context,
-            &mut audit,
+            &fixture.context,
+            &mut fixture.audit,
             &mut log,
-            &tool_call("get_issue", json!({"repo": target, "number": 7})),
+            &tool_call("get_issue", json!({"repo": repo, "number": 7})),
         )
         .unwrap();
         assert_eq!(get["result"]["isError"], false, "{get}");
@@ -2425,12 +3066,12 @@ esac
         assert_eq!(payload["issue"]["comments"][0]["body"], "A comment");
 
         let created = handle_request(
-            &context,
-            &mut audit,
+            &fixture.context,
+            &mut fixture.audit,
             &mut log,
             &tool_call(
                 "create_issue",
-                json!({"repo": target, "title": "New issue", "body": "Details\n"}),
+                json!({"repo": repo, "title": "New issue", "body": "Details\n"}),
             ),
         )
         .unwrap();
@@ -2442,19 +3083,18 @@ esac
 
         drop(fake);
 
-        let audit = fs::read_to_string(&audit_path).unwrap();
-        let records: Vec<Value> = audit
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0]["tool"], "list_issues");
-        assert_eq!(records[0]["state"], "all");
-        assert_eq!(records[0]["limit"], 5);
-        assert_eq!(records[1]["tool"], "get_issue");
-        assert_eq!(records[1]["number"], 7);
-        assert_eq!(records[2]["tool"], "create_issue");
-        assert_eq!(records[2]["url"], created_url);
-        assert_eq!(records[2]["title"], "New issue");
+        let audit = fixture.audit_records();
+        assert_eq!(audit.len(), 3);
+        assert_eq!(audit[0]["tool"], "list_issues");
+        assert_eq!(audit[0]["state"], "all");
+        assert_eq!(audit[0]["limit"], 5);
+        assert_eq!(audit[0]["ok"], true);
+        assert_eq!(audit[1]["tool"], "get_issue");
+        assert_eq!(audit[1]["number"], 7);
+        assert_eq!(audit[1]["ok"], true);
+        assert_eq!(audit[2]["tool"], "create_issue");
+        assert_eq!(audit[2]["url"], created_url);
+        assert_eq!(audit[2]["title"], "New issue");
+        assert_eq!(audit[2]["ok"], true);
     }
 }

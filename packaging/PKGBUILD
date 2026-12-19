@@ -1,17 +1,22 @@
 # Maintainer: Lukas Wölfer <lukas.woelfer@rwth-aachen.de>
 #
-# opencode-skybox — run the OpenCode server for opencode-agent as a systemd
-# service in its private home, expose it through the `skybox` command
-# (/usr/bin/skybox), and export projects on demand via a kernel idmapped bind
-# mount (no bindfs/FUSE, no AUR dependency, no /etc/fuse.conf, no shared
-# workspace on /srv, no persisted mounts).
+# opencode-skybox — run OpenCode in rootless Podman session containers with the
+# `skybox` command (/usr/bin/skybox), keep the human-owned capability bridge as
+# the only holder of GitHub authority, and ship the disposable test VM
+# (`skybox vm`).
+#
+# The built-in image definitions and their build context (`skybox-mcp`) are
+# installed under /usr/share/skybox/images/ and built lazily on first use.
+# There is no systemd service, sidecar, temporary system account, group, or
+# password.
 #
 # The three workspace binaries (`skybox`, `skybox-mcp`, `skybox-bridge`) come
 # from the Rust workspace at the repository root; `skybox-vm` comes from the
 # separate `vm/` crate (x86_64 only). Neither tree can be listed in `source=()`:
 # makepkg flattens local entries to their basenames, so a crate tree of
 # `lib.rs` files would collide. `prepare()` copies both from the repository
-# root instead; the remaining sources are plain files next to this PKGBUILD.
+# root instead; the remaining source is the built-in image Containerfile next
+# to this PKGBUILD.
 
 pkgname=opencode-skybox
 # The product version lives in the root Cargo.toml; do not duplicate it here.
@@ -24,11 +29,11 @@ pkgver=$(awk -F'"' '
 ' "$startdir/../Cargo.toml")
 : "${pkgver:?cannot read [workspace.package].version from ../Cargo.toml}"
 pkgrel=1
-pkgdesc="OpenCode agent server (systemd service), the skybox client, a human-owned capability bridge, and the disposable test VM"
+pkgdesc="OpenCode in rootless Podman session containers with the skybox CLI, a human-owned capability bridge, and a disposable test VM"
 arch=('x86_64' 'aarch64')
 url='https://github.com/corrodedHash/configs'
 license=('MIT')
-depends=('opencode' 'curl' 'git')
+depends=('podman' 'shadow' 'libcap' 'git' 'util-linux')
 makedepends=('cargo')
 optdepends=(
     'github-cli: open pull requests and read or create issues from the agent through the capability bridge'
@@ -46,14 +51,12 @@ if [[ $CARCH == x86_64 ]]; then
     )
 fi
 install=opencode-skybox.install
-source=(
-    'write-sidecar'
-    'opencode-agent.service'
-    'opencode-skybox.tmpfiles'
-)
-sha256sums=('2ecb2bdae3fd319c9fd323ef6620175f969b6a9efd555907316bce96b712b545'
-            '55a5d490e44ced15f27322a3157781bc77398202ff92c77f78a5e4b8c008abe9'
-            '17e2ae47b730e228b254eb963bb61076436196a6f7ce35727c369faa9d039264')
+# makepkg resolves local sources by basename in $startdir; the root-level
+# `Containerfile` symlink points at the canonical built-in image definition so
+# the source entry can name `images/default/Containerfile` while makepkg still
+# extracts it to $srcdir/Containerfile.
+source=('images/default/Containerfile')
+sha256sums=('aeb6d81e485ffebdc57db1588e786d45564a6dceceb801f6dd803f0ad45c507e')
 
 prepare() {
     rm -rf "$srcdir/skybox-$pkgver"
@@ -77,9 +80,13 @@ prepare() {
 build() {
     cd "$srcdir/skybox-$pkgver"
     export CARGO_HOME="$srcdir/cargo-home"
-    cargo build --release --locked --offline
+    # Pin each crate's target dir so package() paths do not depend on a
+    # developer's user-level cargo config (e.g. a shared target-dir).
+    CARGO_TARGET_DIR="$srcdir/skybox-$pkgver/target" \
+        cargo build --release --locked --offline
     if [[ $CARCH == x86_64 ]]; then
-        cargo build --release --locked --offline --manifest-path vm/Cargo.toml
+        CARGO_TARGET_DIR="$srcdir/skybox-$pkgver/vm/target" \
+            cargo build --release --locked --offline --manifest-path vm/Cargo.toml
     fi
 }
 
@@ -92,7 +99,8 @@ package() {
         install -Dm755 "$srcdir/skybox-$pkgver/vm/target/release/vm" \
             "$pkgdir/usr/bin/skybox-vm"
     fi
-    install -Dm644 "$srcdir/opencode-agent.service" "$pkgdir/usr/lib/systemd/system/opencode-agent.service"
-    install -Dm755 "$srcdir/write-sidecar" "$pkgdir/usr/lib/opencode-agent/write-sidecar"
-    install -Dm644 "$srcdir/opencode-skybox.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/opencode-skybox.conf"
+    install -Dm644 "$srcdir/Containerfile" \
+        "$pkgdir/usr/share/skybox/images/default/Containerfile"
+    install -Dm755 "$bin/skybox-mcp" \
+        "$pkgdir/usr/share/skybox/images/default/skybox-mcp"
 }

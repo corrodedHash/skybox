@@ -11,11 +11,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -24,33 +22,31 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use skybox_policy::mountinfo::DEFAULT_MOUNTINFO;
-use skybox_policy::{live_exports, read_mountinfo, DEFAULT_PROJECTS_ROOT};
 use skybox_proto::{
     error, parse_frame, read_frame, result, tool_failure, write_frame, DEFAULT_PROTOCOL,
     SUPPORTED_PROTOCOLS,
 };
+use skybox_types::session::{self, ExportEntry};
 use skybox_types::{limits, CAPABILITIES};
 
 // The product version is inherited from the workspace Cargo.toml (D17).
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_BRIDGES: &str = "/var/lib/opencode-agent/coding/.bridges";
 const EXPORTS_URI: &str = "skybox://exports";
 const RESOURCE_MIME: &str = "application/json";
-const SOCKET_SUFFIX: &[u8] = b".sock";
 const MAX_RESPONSE: usize = 1_048_576;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 const NO_BRIDGE: &str =
-    "no skybox bridge for this session — run `skybox` from the project checkout to expose it";
+    "no skybox bridge for this session — run `skybox --bridge` from the project to expose it";
 const NO_RUNNING_BRIDGE: &str =
-    "no running skybox bridge for this session — run `skybox` from the project checkout";
+    "no running skybox bridge for this session — run `skybox --bridge` from the project";
 const NOT_EXPORTED: &str =
-    "this repository is not a live skybox export; run `skybox` from the project checkout";
+    "this repository is not an exported skybox project; run `skybox` from the project checkout";
 
 /// A tool-level failure shown to the model. Transport failures are
-/// [`RpcFailure::Unavailable`] instead, so another bridge can be tried.
+/// [`RpcFailure::Unavailable`] instead, so the fixed session socket can be
+/// reported as not running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolError(String);
 
@@ -78,57 +74,45 @@ pub trait BridgeClient {
 }
 
 enum RpcFailure {
-    /// The socket could not be reached or answered; try the next one.
+    /// The socket could not be reached or answered.
     Unavailable(String),
     /// The bridge answered, but not with a usable result.
     Tool(String),
 }
 
-/// Read-only view of the live exports under the coding root.
+/// Read-only view of the session's exported projects.
 ///
-/// The shim reads the same kernel mount table as `skybox list`; it never asks a
-/// bridge and never writes anything. `main` uses the system paths and tests
-/// point it at fixtures.
+/// The launcher passes the export descriptor through `SKYBOX_EXPORTS`; the
+/// shim never asks a bridge and never writes anything.
 pub struct ExportSource {
-    projects_root: PathBuf,
-    mountinfo: PathBuf,
+    descriptor: Option<String>,
 }
 
 impl ExportSource {
-    pub fn system() -> Self {
-        Self {
-            projects_root: PathBuf::from(DEFAULT_PROJECTS_ROOT),
-            mountinfo: PathBuf::from(DEFAULT_MOUNTINFO),
+    pub fn from_env() -> Self {
+        match std::env::var(session::EXPORTS_ENV) {
+            Ok(value) if !value.is_empty() => Self::from_descriptor(value),
+            _ => Self { descriptor: None },
         }
     }
 
-    #[cfg(test)]
-    fn new(projects_root: impl Into<PathBuf>, mountinfo: impl Into<PathBuf>) -> Self {
+    pub fn from_descriptor(text: impl Into<String>) -> Self {
         Self {
-            projects_root: projects_root.into(),
-            mountinfo: mountinfo.into(),
+            descriptor: Some(text.into()),
+        }
+    }
+
+    fn entries(&self) -> Result<Vec<ExportEntry>, String> {
+        match self.descriptor.as_deref() {
+            None | Some("") => Ok(Vec::new()),
+            Some(text) => session::parse_exports_descriptor(text)
+                .map_err(|err| format!("invalid {} descriptor: {err}", session::EXPORTS_ENV)),
         }
     }
 
     fn payload(&self) -> Result<Value, String> {
-        let mounts = read_mountinfo(&self.mountinfo)
-            .map_err(|err| format!("could not read the mount table: {err}"))?;
-        let exports: Vec<Value> = live_exports(&mounts, &self.projects_root)
-            .iter()
-            .map(|export| {
-                let name = export
-                    .mountpoint
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| export.mountpoint.display().to_string());
-                json!({
-                    "name": name,
-                    "path": export.mountpoint.display().to_string(),
-                    "source": export.source.as_ref().map(|source| source.display().to_string()),
-                })
-            })
-            .collect();
-        Ok(json!({"exports": exports}))
+        let entries = self.entries()?;
+        Ok(session::exports_descriptor(&entries))
     }
 }
 
@@ -136,24 +120,24 @@ fn exports_resource() -> Value {
     json!({
         "uri": EXPORTS_URI,
         "name": "exports",
-        "title": "Live skybox exports",
-        "description": "Read-only list of the live skybox exports: project name, agent-side path, and host source when it can be resolved. Worktrees under coding/worktrees/ are not exports.",
+        "title": "Session skybox exports",
+        "description": "Read-only list of the session's exported projects: project name, path visible in the container, and host source. Session worktrees are not exports.",
         "mimeType": RESOURCE_MIME,
     })
 }
 
-/// Bridges are discovered under `.bridges/<uid>/*.sock`, lazily, on every call.
+/// Connects to the fixed session bridge socket, lazily, on every call.
 pub struct SocketBridgeClient {
-    root: PathBuf,
+    socket: PathBuf,
     max_response: usize,
     connect_timeout: Duration,
     read_timeout: Duration,
 }
 
 impl SocketBridgeClient {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
-            root: root.into(),
+            socket: socket.into(),
             max_response: MAX_RESPONSE,
             connect_timeout: CONNECT_TIMEOUT,
             read_timeout: READ_TIMEOUT,
@@ -161,11 +145,11 @@ impl SocketBridgeClient {
     }
 
     pub fn from_env() -> Self {
-        let root = std::env::var_os("SKYBOX_BRIDGES")
+        let socket = std::env::var_os(session::BRIDGE_SOCKET_ENV)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_BRIDGES));
-        Self::new(root)
+            .unwrap_or_else(|| PathBuf::from(session::BRIDGE_SOCKET_PATH));
+        Self::new(socket)
     }
 
     /// Testing hook for the response cap; the default is [`MAX_RESPONSE`].
@@ -235,108 +219,54 @@ impl SocketBridgeClient {
 
 impl BridgeClient for SocketBridgeClient {
     fn call(&self, name: &str, arguments: &Value) -> Result<Value, ToolError> {
-        let paths = bridge_sockets(&self.root);
-        if paths.is_empty() {
-            return Err(ToolError::new(NO_BRIDGE));
+        match fs::symlink_metadata(&self.socket) {
+            Ok(metadata) if metadata.file_type().is_socket() => {}
+            _ => return Err(ToolError::new(NO_BRIDGE)),
         }
 
-        let mut not_exported: Vec<String> = Vec::new();
-        let mut unavailable: Vec<String> = Vec::new();
-        for path in paths {
-            let response = match self.rpc(&path, name, arguments) {
-                Ok(response) => response,
-                Err(RpcFailure::Unavailable(reason)) => {
-                    let directory = path
-                        .parent()
-                        .map(|parent| parent.display().to_string())
-                        .unwrap_or_default();
-                    unavailable.push(format!("{directory}: {reason}"));
-                    continue;
+        let response = match self.rpc(&self.socket, name, arguments) {
+            Ok(response) => response,
+            Err(RpcFailure::Unavailable(_reason)) => return Err(ToolError::new(NO_RUNNING_BRIDGE)),
+            Err(RpcFailure::Tool(message)) => return Err(ToolError::new(message)),
+        };
+
+        if let Some(bridge_error) = response.get("error") {
+            if bridge_error.is_object() {
+                if is_not_exported(bridge_error) {
+                    let message = python_str(bridge_error.get("message"));
+                    return Err(ToolError::new(not_exported_message(&message)));
                 }
-                Err(RpcFailure::Tool(message)) => return Err(ToolError::new(message)),
-            };
-
-            if let Some(bridge_error) = response.get("error") {
-                if bridge_error.is_object() {
-                    if is_not_exported(bridge_error) {
-                        not_exported.push(python_str(bridge_error.get("message")));
-                        continue;
-                    }
-                    let message = bridge_error
-                        .get("message")
-                        .map(|value| python_str(Some(value)))
-                        .unwrap_or_else(|| "skybox bridge error".to_owned());
-                    return Err(ToolError::new(message));
-                }
+                let message = bridge_error
+                    .get("message")
+                    .map(|value| python_str(Some(value)))
+                    .unwrap_or_else(|| "skybox bridge error".to_owned());
+                return Err(ToolError::new(message));
             }
-
-            let Some(tool_result) = response.get("result").filter(|value| value.is_object()) else {
-                return Err(ToolError::new("skybox bridge returned no result"));
-            };
-            if tool_result.get("isError").is_some_and(truthy) {
-                let text = content_text(tool_result);
-                return Err(ToolError::new(if text.is_empty() {
-                    "skybox bridge failed".to_owned()
-                } else {
-                    text
-                }));
-            }
-            return Ok(tool_result.clone());
         }
 
-        if !unavailable.is_empty() && not_exported.is_empty() {
-            Err(ToolError::new(NO_RUNNING_BRIDGE))
-        } else {
-            Err(ToolError::new(not_exported_message(&not_exported)))
+        let Some(tool_result) = response.get("result").filter(|value| value.is_object()) else {
+            return Err(ToolError::new("skybox bridge returned no result"));
+        };
+        if tool_result.get("isError").is_some_and(truthy) {
+            let text = content_text(tool_result);
+            return Err(ToolError::new(if text.is_empty() {
+                "skybox bridge failed".to_owned()
+            } else {
+                text
+            }));
         }
+        Ok(tool_result.clone())
     }
 }
 
 /// Keep the generic guidance for an ordinary refusal, but surface a bridge's
 /// worktree hint: it names the exported checkout the caller must pass instead.
-fn not_exported_message(messages: &[String]) -> String {
-    messages
-        .iter()
-        .filter(|message| message.contains("git worktree"))
-        .max_by_key(|message| message.len())
-        .cloned()
-        .unwrap_or_else(|| NOT_EXPORTED.to_owned())
-}
-
-fn bridge_sockets(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut paths = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            let Ok(children) = fs::read_dir(entry.path()) else {
-                continue;
-            };
-            for child in children.flatten() {
-                if is_bridge_socket_name(&child.file_name()) && is_socket(&child.path()) {
-                    paths.push(child.path());
-                }
-            }
-        } else if is_bridge_socket_name(&entry.file_name()) && is_socket(&entry.path()) {
-            paths.push(entry.path());
-        }
+fn not_exported_message(message: &str) -> String {
+    if message.contains("git worktree") {
+        message.to_owned()
+    } else {
+        NOT_EXPORTED.to_owned()
     }
-    paths.sort();
-    paths
-}
-
-fn is_bridge_socket_name(name: &OsStr) -> bool {
-    name.as_bytes().ends_with(SOCKET_SUFFIX)
-}
-
-fn is_socket(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_socket())
-        .unwrap_or(false)
 }
 
 /// Connect with a timeout. `std` has no `connect_timeout` for Unix sockets, so
@@ -419,7 +349,7 @@ fn content_text(tool_result: &Value) -> String {
 
 /// Answer one JSON-RPC message. `None` means "notification: no response".
 pub fn handle_request(request: &Value, client: &dyn BridgeClient) -> Option<Value> {
-    handle_request_with(request, client, &ExportSource::system())
+    handle_request_with(request, client, &ExportSource::from_env())
 }
 
 fn handle_request_with(
@@ -532,7 +462,7 @@ fn handle_request_with(
 
 /// Answer one parsed line: a single request or a JSON-RPC batch.
 pub fn handle_message(message: Value, client: &dyn BridgeClient) -> Option<Value> {
-    handle_message_with(message, client, &ExportSource::system())
+    handle_message_with(message, client, &ExportSource::from_env())
 }
 
 fn handle_message_with(
@@ -644,9 +574,41 @@ mod tests {
     use std::cell::RefCell;
     use std::io::Cursor;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct EnvVar {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVar {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let original = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     struct FakeClient {
         response: Result<Value, ToolError>,
@@ -754,7 +716,7 @@ mod tests {
     #[test]
     fn initialize_and_tools_list_work_with_no_bridge_at_all() {
         let root = tempfile::tempdir().unwrap();
-        let client = SocketBridgeClient::new(root.path());
+        let client = SocketBridgeClient::new(root.path().join("bridge.sock"));
 
         let response = handle_request(
             &json!({
@@ -796,7 +758,8 @@ mod tests {
 
     #[test]
     fn every_manifest_tool_name_is_forwarded() {
-        for name in ["list_issues", "get_issue", "create_issue"] {
+        for capability in skybox_types::CAPABILITIES {
+            let name = capability.name;
             let client = FakeClient::ok(json!({
                 "content": [{"type": "text", "text": "ok"}],
                 "isError": false,
@@ -828,21 +791,18 @@ mod tests {
             .unwrap()["result"],
             json!({})
         );
+        let resources = handle_request(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
+            &client,
+        )
+        .unwrap()["result"]["resources"]
+            .clone();
+        assert_eq!(resources[0]["uri"], EXPORTS_URI);
+        assert_eq!(resources[0]["mimeType"], RESOURCE_MIME);
+        assert_eq!(resources[0]["title"], "Session skybox exports");
         assert_eq!(
-            handle_request(
-                &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
-                &client
-            )
-            .unwrap()["result"]["resources"][0]["uri"],
-            EXPORTS_URI
-        );
-        assert_eq!(
-            handle_request(
-                &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
-                &client
-            )
-            .unwrap()["result"]["resources"][0]["mimeType"],
-            RESOURCE_MIME
+            resources[0]["description"],
+            "Read-only list of the session's exported projects: project name, path visible in the container, and host source. Session worktrees are not exports."
         );
         assert_eq!(
             handle_request(
@@ -854,86 +814,97 @@ mod tests {
         );
     }
 
-    fn export_fixture() -> (tempfile::TempDir, ExportSource, PathBuf) {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path();
-        let home = base.join("home");
-        let coding = base.join("coding");
-        let project = home.join("project");
-        let target = coding.join("project");
-        fs::create_dir_all(&project).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        let mountinfo = base.join("mountinfo");
-        fs::write(
-            &mountinfo,
-            format!(
-                "1 0 0:1 {home} {home} rw - btrfs /dev/x rw\n\
-                 2 1 0:1 {project} {target} rw,idmapped - btrfs /dev/x rw\n",
-                home = home.display(),
-                project = project.display(),
-                target = target.display(),
-            ),
-        )
-        .unwrap();
-        (temp, ExportSource::new(&coding, &mountinfo), target)
-    }
-
-    #[test]
-    fn exports_resource_lists_live_exports() {
-        let (_temp, source, target) = export_fixture();
-        let client = FakeClient::err("resources/read must not call the bridge");
-        let response = handle_request_with(
+    fn read_exports(client: &dyn BridgeClient, source: &ExportSource) -> Value {
+        handle_request_with(
             &json!({
                 "jsonrpc": "2.0",
                 "id": 9,
                 "method": "resources/read",
                 "params": {"uri": EXPORTS_URI},
             }),
-            &client,
-            &source,
+            client,
+            source,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn exports_resource_lists_the_sessions_exported_projects() {
+        let entries = vec![
+            ExportEntry {
+                name: "project".to_owned(),
+                path: "/work/project".to_owned(),
+                source: "/home/user/project".to_owned(),
+            },
+            ExportEntry {
+                name: "other".to_owned(),
+                path: "/work/other".to_owned(),
+                source: "/home/user/other".to_owned(),
+            },
+        ];
+        let descriptor = session::exports_descriptor(&entries).to_string();
+        let source = ExportSource::from_descriptor(descriptor);
+        let client = FakeClient::err("resources/read must not call the bridge");
+        let response = read_exports(&client, &source);
 
         assert!(response.get("error").is_none());
         assert_eq!(response["result"]["contents"][0]["uri"], EXPORTS_URI);
         assert_eq!(response["result"]["contents"][0]["mimeType"], RESOURCE_MIME);
         let text = response["result"]["contents"][0]["text"].as_str().unwrap();
         let payload: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(payload["exports"][0]["name"], "project");
-        assert_eq!(payload["exports"][0]["path"], target.display().to_string());
-        assert!(payload["exports"][0]["source"]
-            .as_str()
-            .unwrap()
-            .ends_with("project"));
+        assert_eq!(
+            payload,
+            json!({
+                "exports": [
+                    {"name": "project", "path": "/work/project", "source": "/home/user/project"},
+                    {"name": "other", "path": "/work/other", "source": "/home/user/other"},
+                ]
+            })
+        );
         assert!(client.seen().is_none());
     }
 
     #[test]
-    fn exports_resource_is_empty_without_live_exports() {
-        let temp = tempfile::tempdir().unwrap();
-        let mountinfo = temp.path().join("mountinfo");
-        fs::write(&mountinfo, "").unwrap();
-        let source = ExportSource::new(temp.path().join("coding"), &mountinfo);
-        let response = handle_request_with(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 9,
-                "method": "resources/read",
-                "params": {"uri": EXPORTS_URI},
-            }),
-            &FakeClient::err("unused"),
-            &source,
-        )
-        .unwrap();
+    fn exports_resource_is_empty_when_the_env_is_missing_or_empty() {
+        let _guard = env_lock();
+        let _env = EnvVar::set(session::EXPORTS_ENV, None);
+        let response = read_exports(&FakeClient::err("unused"), &ExportSource::from_env());
         let text = response["result"]["contents"][0]["text"].as_str().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(text).unwrap()["exports"],
-            json!([])
+            serde_json::from_str::<Value>(text).unwrap(),
+            json!({"exports": []})
+        );
+
+        drop(_env);
+        let _env = EnvVar::set(session::EXPORTS_ENV, Some(""));
+        let response = read_exports(&FakeClient::err("unused"), &ExportSource::from_env());
+        let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            json!({"exports": []})
         );
     }
 
     #[test]
+    fn invalid_exports_descriptor_is_a_resource_error() {
+        for descriptor in [
+            "not json",
+            "[]",
+            r#"{"exports":{}}"#,
+            r#"{"exports":[{"name":"x"}]}"#,
+        ] {
+            let source = ExportSource::from_descriptor(descriptor);
+            let response = read_exports(&FakeClient::err("unused"), &source);
+            assert_eq!(response["error"]["code"], -32603, "{descriptor}");
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(message.contains("SKYBOX_EXPORTS"), "{message}");
+            assert!(message.contains("descriptor"), "{message}");
+        }
+    }
+
+    #[test]
     fn reading_an_unknown_resource_is_invalid_params() {
+        let source = ExportSource::from_descriptor(r#"{"exports":[]}"#);
         let response = handle_request_with(
             &json!({
                 "jsonrpc": "2.0",
@@ -942,7 +913,7 @@ mod tests {
                 "params": {"uri": "skybox://other"},
             }),
             &FakeClient::err("unused"),
-            &ExportSource::system(),
+            &source,
         )
         .unwrap();
         assert_eq!(response["error"]["code"], -32602);
@@ -951,7 +922,7 @@ mod tests {
         let response = handle_request_with(
             &json!({"jsonrpc": "2.0", "id": 11, "method": "resources/read"}),
             &FakeClient::err("unused"),
-            &ExportSource::system(),
+            &source,
         )
         .unwrap();
         assert_eq!(response["error"]["code"], -32602);
@@ -1150,20 +1121,13 @@ mod tests {
         assert_eq!(responses[1]["result"], json!({}));
     }
 
-    fn user_dir(root: &Path) -> PathBuf {
-        let path = root.join("1000");
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
     /// Serve exactly one connection. The handler receives the parsed request
     /// line and returns the raw bytes to write back (including any newline).
-    fn start_raw_bridge<F>(root: &Path, name: &str, handler: F) -> JoinHandle<()>
+    fn start_raw_bridge<F>(path: &Path, handler: F) -> JoinHandle<()>
     where
         F: FnOnce(Value) -> Vec<u8> + Send + 'static,
     {
-        let path = user_dir(root).join(name);
-        let listener = UnixListener::bind(&path).unwrap();
+        let listener = UnixListener::bind(path).unwrap();
         thread::spawn(move || {
             let Ok((mut stream, _address)) = listener.accept() else {
                 return;
@@ -1182,11 +1146,11 @@ mod tests {
         })
     }
 
-    fn start_bridge<F>(root: &Path, name: &str, handler: F) -> JoinHandle<()>
+    fn start_bridge<F>(path: &Path, handler: F) -> JoinHandle<()>
     where
         F: FnOnce(Value) -> Value + Send + 'static,
     {
-        start_raw_bridge(root, name, move |request| {
+        start_raw_bridge(path, move |request| {
             let mut bytes = serde_json::to_vec(&handler(request)).unwrap();
             bytes.push(b'\n');
             bytes
@@ -1205,11 +1169,12 @@ mod tests {
     }
 
     #[test]
-    fn forwards_tools_call_to_a_bridge_socket() {
+    fn forwards_tools_call_to_the_session_bridge_socket() {
         let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bridge.sock");
         let seen = Arc::new(Mutex::new(None));
         let seen_in_thread = Arc::clone(&seen);
-        let server = start_bridge(root.path(), "bridge-1.sock", move |request| {
+        let server = start_bridge(&path, move |request| {
             *seen_in_thread.lock().unwrap() = Some(request.clone());
             json!({
                 "jsonrpc": "2.0",
@@ -1221,51 +1186,90 @@ mod tests {
             })
         });
 
-        let result = SocketBridgeClient::new(root.path())
+        let result = SocketBridgeClient::new(path.clone())
             .call("list_issues", &json!({"repo": "/x"}))
             .unwrap();
         server.join().unwrap();
 
         assert_eq!(result["content"][0]["text"], "{\"url\":\"u\"}");
         let request = seen.lock().unwrap().clone().unwrap();
-        assert_eq!(request["method"], "tools/call");
-        assert_eq!(request["params"]["name"], "list_issues");
-        assert_eq!(request["params"]["arguments"], json!({"repo": "/x"}));
+        assert_eq!(
+            request,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "list_issues", "arguments": {"repo": "/x"}},
+            })
+        );
     }
 
     #[test]
-    fn not_exported_falls_through_to_the_next_bridge() {
+    fn missing_or_non_socket_paths_are_the_no_bridge_error() {
         let root = tempfile::tempdir().unwrap();
-        let first_hits = Arc::new(AtomicUsize::new(0));
-        let hits = Arc::clone(&first_hits);
-        let first = start_bridge(root.path(), "a.sock", move |request| {
-            hits.fetch_add(1, Ordering::SeqCst);
-            json!({
-                "jsonrpc": "2.0",
-                "id": request["id"].clone(),
-                "error": {
-                    "code": -32000,
-                    "message": "not a live skybox export",
-                    "data": {"skybox": "not-exported"},
-                },
-            })
-        });
-        let second = start_bridge(root.path(), "b.sock", |request| success_response(&request));
 
-        let result = SocketBridgeClient::new(root.path())
+        let missing = root.path().join("missing.sock");
+        let err = SocketBridgeClient::new(missing)
             .call("open_pr", &json!({"repo": "/x"}))
-            .unwrap();
-        first.join().unwrap();
-        second.join().unwrap();
+            .unwrap_err();
+        assert_eq!(err.message(), NO_BRIDGE);
 
-        assert_eq!(result["content"][0]["text"], "ok");
-        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        let missing_dir = root.path().join("missing-dir").join("bridge.sock");
+        let err = SocketBridgeClient::new(missing_dir)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap_err();
+        assert_eq!(err.message(), NO_BRIDGE);
+
+        let regular = root.path().join("regular.sock");
+        fs::write(&regular, b"").unwrap();
+        let err = SocketBridgeClient::new(regular)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap_err();
+        assert_eq!(err.message(), NO_BRIDGE);
+
+        let target = root.path().join("target.sock");
+        let listener = UnixListener::bind(&target).unwrap();
+        let link = root.path().join("link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = SocketBridgeClient::new(link)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap_err();
+        assert_eq!(err.message(), NO_BRIDGE);
+        drop(listener);
+
+        let directory = root.path().join("directory.sock");
+        fs::create_dir(&directory).unwrap();
+        let err = SocketBridgeClient::new(directory)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap_err();
+        assert_eq!(err.message(), NO_BRIDGE);
     }
 
     #[test]
-    fn all_not_exported_means_not_a_live_export() {
+    fn bridge_socket_defaults_to_the_session_path_and_honors_the_env_override() {
+        let _guard = env_lock();
+        {
+            let _env = EnvVar::set(session::BRIDGE_SOCKET_ENV, None);
+            let client = SocketBridgeClient::from_env();
+            assert_eq!(client.socket, PathBuf::from(session::BRIDGE_SOCKET_PATH));
+        }
+        {
+            let _env = EnvVar::set(session::BRIDGE_SOCKET_ENV, Some(""));
+            let client = SocketBridgeClient::from_env();
+            assert_eq!(client.socket, PathBuf::from(session::BRIDGE_SOCKET_PATH));
+        }
+        {
+            let _env = EnvVar::set(session::BRIDGE_SOCKET_ENV, Some("/tmp/session-bridge.sock"));
+            let client = SocketBridgeClient::from_env();
+            assert_eq!(client.socket, PathBuf::from("/tmp/session-bridge.sock"));
+        }
+    }
+
+    #[test]
+    fn not_exported_without_a_worktree_hint_uses_the_generic_message() {
         let root = tempfile::tempdir().unwrap();
-        let server = start_bridge(root.path(), "bridge-1.sock", |request| {
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| {
             json!({
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
@@ -1277,7 +1281,7 @@ mod tests {
             })
         });
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
@@ -1288,11 +1292,11 @@ mod tests {
     #[test]
     fn a_worktree_hint_from_a_bridge_reaches_the_caller() {
         let root = tempfile::tempdir().unwrap();
-        let hint = "not a live skybox export: /var/lib/opencode-agent/coding/worktrees/wt \
-                    — this is a git worktree, not an export; pass the exported main checkout \
-                    /var/lib/opencode-agent/coding/skybox as `repo` and the worktree's branch \
-                    name as `branch`";
-        let server = start_bridge(root.path(), "bridge-1.sock", move |request| {
+        let path = root.path().join("bridge.sock");
+        let hint = "not an exported skybox project: /home/user/.local/share/skybox/sessions/project-abc/worktrees/wt \
+                    — this is a git worktree, not an export; pass the exported project \
+                    /home/user/project as `repo` and the worktree's branch name as `branch`";
+        let server = start_bridge(&path, move |request| {
             json!({
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
@@ -1304,10 +1308,10 @@ mod tests {
             })
         });
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .call(
                 "open_pr",
-                &json!({"repo": "/var/lib/opencode-agent/coding/worktrees/wt"}),
+                &json!({"repo": "/home/user/.local/share/skybox/sessions/project-abc/worktrees/wt"}),
             )
             .unwrap_err();
         server.join().unwrap();
@@ -1316,53 +1320,22 @@ mod tests {
     }
 
     #[test]
-    fn no_sockets_is_the_no_bridge_error() {
+    fn a_dead_socket_is_the_no_running_bridge_error() {
         let root = tempfile::tempdir().unwrap();
-        let err = SocketBridgeClient::new(root.path())
-            .call("open_pr", &json!({"repo": "/x"}))
-            .unwrap_err();
-        assert_eq!(err.message(), NO_BRIDGE);
-
-        let missing = root.path().join("missing");
-        let err = SocketBridgeClient::new(missing)
-            .call("open_pr", &json!({"repo": "/x"}))
-            .unwrap_err();
-        assert_eq!(err.message(), NO_BRIDGE);
-    }
-
-    #[test]
-    fn an_unavailable_socket_is_skipped() {
-        let root = tempfile::tempdir().unwrap();
-        let dead = user_dir(root.path()).join("a.sock");
-        let listener = UnixListener::bind(&dead).unwrap();
-        drop(listener);
-        let server = start_bridge(root.path(), "b.sock", |request| success_response(&request));
-
-        let result = SocketBridgeClient::new(root.path())
-            .call("open_pr", &json!({"repo": "/x"}))
-            .unwrap();
-        server.join().unwrap();
-
-        assert_eq!(result["content"][0]["text"], "ok");
-    }
-
-    #[test]
-    fn all_unavailable_is_the_no_running_bridge_error() {
-        let root = tempfile::tempdir().unwrap();
-        let path = user_dir(root.path()).join("bridge-1.sock");
+        let path = root.path().join("bridge.sock");
         let listener = UnixListener::bind(&path).unwrap();
         drop(listener);
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         assert_eq!(err.message(), NO_RUNNING_BRIDGE);
     }
 
     #[test]
-    fn a_bridge_that_never_answers_times_out_as_unavailable() {
+    fn a_bridge_that_never_answers_times_out_as_not_running() {
         let root = tempfile::tempdir().unwrap();
-        let path = user_dir(root.path()).join("bridge-1.sock");
+        let path = root.path().join("bridge.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
             let Ok((stream, _address)) = listener.accept() else {
@@ -1374,7 +1347,7 @@ mod tests {
             thread::sleep(Duration::from_millis(200));
         });
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .with_read_timeout(Duration::from_millis(50))
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
@@ -1386,7 +1359,8 @@ mod tests {
     #[test]
     fn oversized_bridge_responses_are_a_tool_error() {
         let root = tempfile::tempdir().unwrap();
-        let server = start_bridge(root.path(), "bridge-1.sock", |request| {
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| {
             json!({
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
@@ -1394,7 +1368,7 @@ mod tests {
             })
         });
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .with_response_cap(64)
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
@@ -1406,7 +1380,8 @@ mod tests {
     #[test]
     fn a_bridge_is_error_result_becomes_a_tool_error() {
         let root = tempfile::tempdir().unwrap();
-        let server = start_bridge(root.path(), "bridge-1.sock", |request| {
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| {
             json!({
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
@@ -1417,7 +1392,7 @@ mod tests {
             })
         });
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
@@ -1426,9 +1401,33 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_is_error_result_uses_the_generic_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "result": {
+                    "content": [],
+                    "isError": true,
+                },
+            })
+        });
+
+        let err = SocketBridgeClient::new(path)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap_err();
+        server.join().unwrap();
+
+        assert_eq!(err.message(), "skybox bridge failed");
+    }
+
+    #[test]
     fn a_bridge_json_rpc_error_is_a_tool_error() {
         let root = tempfile::tempdir().unwrap();
-        let server = start_bridge(root.path(), "bridge-1.sock", |request| {
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| {
             json!({
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
@@ -1436,7 +1435,7 @@ mod tests {
             })
         });
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
@@ -1445,13 +1444,32 @@ mod tests {
     }
 
     #[test]
-    fn invalid_bridge_json_is_a_tool_error() {
+    fn a_json_rpc_error_without_a_message_uses_a_generic_message() {
         let root = tempfile::tempdir().unwrap();
-        let server = start_raw_bridge(root.path(), "bridge-1.sock", |_request| {
-            b"not json\n".to_vec()
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+                "error": {"code": -32000},
+            })
         });
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap_err();
+        server.join().unwrap();
+
+        assert_eq!(err.message(), "skybox bridge error");
+    }
+
+    #[test]
+    fn invalid_bridge_json_is_a_tool_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bridge.sock");
+        let server = start_raw_bridge(&path, |_request| b"not json\n".to_vec());
+
+        let err = SocketBridgeClient::new(path)
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
@@ -1462,9 +1480,10 @@ mod tests {
     #[test]
     fn a_non_object_bridge_response_is_a_tool_error() {
         let root = tempfile::tempdir().unwrap();
-        let server = start_bridge(root.path(), "bridge-1.sock", |_request| json!(["nope"]));
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |_request| json!(["nope"]));
 
-        let err = SocketBridgeClient::new(root.path())
+        let err = SocketBridgeClient::new(path)
             .call("open_pr", &json!({"repo": "/x"}))
             .unwrap_err();
         server.join().unwrap();
@@ -1473,25 +1492,35 @@ mod tests {
     }
 
     #[test]
-    fn discovers_direct_and_nested_sockets_only() {
+    fn a_missing_bridge_result_is_an_error() {
         let root = tempfile::tempdir().unwrap();
-        let direct_path = root.path().join("bridge-root.sock");
-        let nested_path = user_dir(root.path()).join("bridge-1.sock");
-        let direct = UnixListener::bind(&direct_path).unwrap();
-        let nested = UnixListener::bind(&nested_path).unwrap();
-        fs::write(root.path().join("regular.sock"), b"").unwrap();
-        fs::create_dir(root.path().join("directory.sock")).unwrap();
-        std::os::unix::fs::symlink(&direct_path, root.path().join("link.sock")).unwrap();
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": request["id"].clone(),
+            })
+        });
 
-        let paths = bridge_sockets(root.path());
+        let err = SocketBridgeClient::new(path)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap_err();
+        server.join().unwrap();
 
-        assert_eq!(paths.len(), 2);
-        assert!(paths.contains(&direct_path));
-        assert!(paths.contains(&nested_path));
-        let mut sorted = paths.clone();
-        sorted.sort();
-        assert_eq!(paths, sorted);
-        drop(direct);
-        drop(nested);
+        assert_eq!(err.message(), "skybox bridge returned no result");
+    }
+
+    #[test]
+    fn success_response_round_trips_without_extra_bridges() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bridge.sock");
+        let server = start_bridge(&path, |request| success_response(&request));
+
+        let result = SocketBridgeClient::new(path)
+            .call("open_pr", &json!({"repo": "/x"}))
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(result["content"][0]["text"], "ok");
     }
 }
