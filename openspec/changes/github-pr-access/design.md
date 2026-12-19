@@ -1,12 +1,11 @@
-# Idea: let the sandboxed agent see its PR via `gh`, and not much more
+# Design
 
-Status: **open — not implemented**. Written 2026-10-23 while evaluating whether
-the agent can be given GitHub PR context at all.
+## Context
 
-This note is about **read** scope. Write actions — pushing a branch and opening
-a PR — are a different problem because they need a credential that can *do*
-something; D12 in `docs/decisions.md` and the README "Capabilities" section cover
-the human-owned bridge that now handles them.
+**Status:** open — not implemented. Captured 2026-10-23 while evaluating
+whether the agent can be given GitHub PR context at all. This note is about
+**read** scope. Write actions — pushing a branch and opening a PR — are handled
+by the human-owned bridge through validated capability verbs (D12, D21).
 
 Question that started it: *can an agent in a skybox see the PR it is working on,
 but not more, using the `gh` CLI?* Short answer: yes, but the thing that limits
@@ -98,15 +97,15 @@ if access is optional); no `skybox` change.
 - **A now**, if the repos are personal and read-only access is enough.
 - **B** if the repos are org-owned, or if short-lived + currently-mounted-only
   is wanted: a small root/host broker mints installation tokens narrowed to the
-  repo(s) actually present under `/var/lib/opencode-agent/coding`, optionally
-  gated on the PR whose head branch is checked out.
+  repo(s) actually exported, optionally gated on the PR whose head branch is
+  checked out.
 - **C** only if "no other PR of this repo" is a hard requirement. Costs: `gh`
   speaks HTTPS only (no Unix-socket support), so it needs a local CA trusted via
   `SSL_CERT_FILE` in the sandbox plus a proxy in the trust path.
 - **D** if the goal is context, not live tooling — zero credentials in the
   sandbox, at the price of a static snapshot.
 
-Open questions before choosing:
+## Open Questions
 
 - [ ] Personal repos or org-owned (decides PAT vs GitHub App)?
 - [ ] Read-only, or should the agent be able to comment / review / push? Write

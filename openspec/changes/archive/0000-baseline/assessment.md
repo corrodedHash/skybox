@@ -1,5 +1,9 @@
 # Agent sandbox security assessment
 
+> Archived 2026-12-19 as part of the OpenSpec migration. Point-in-time assessment
+> against the pre-migration OS-user design; paths under `docs/` refer to
+> pre-migration locations preserved in git history.
+
 **Date:** 2026-12-05
 **Assessor:** the sandboxed agent itself (`opencode-agent`, uid 958)
 **Scope:** `opencode-agent.service`, the exported mounts under

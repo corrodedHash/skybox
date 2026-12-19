@@ -1,0 +1,41 @@
+schema: spec-driven
+skillsScope: project
+
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+context: |
+  opencode-skybox is an Arch Linux package and Rust workspace (crates/skybox-* plus
+  the separate vm/ Cargo project). Today it runs OpenCode as a dedicated
+  opencode-agent OS user and exports one project directory into an idmapped bind
+  mount. The current boundary is the OS user plus the export; systemd hardening is
+  defense-in-depth only (D1). Read AGENTS.md and the specs before planning changes.
+
+  Hard invariants: capability calls go through skybox-bridge only, with fixed
+  validated verbs, argv-only execution, the live-export allowlist, and the remote
+  recorded by skybox. Never add gh_api/git(args) or a shell to the bridge (D12,
+  D21). Remote egress lives only in skybox-egress, and only skybox-bridge may
+  depend on it; skybox-mcp and skybox-policy stay free of egress and Command (D14).
+  The product version lives in root Cargo.toml's [workspace.package].version;
+  packaging/PKGBUILD derives pkgver and owns only pkgrel (D17). Shell commands in
+  docs must be valid nushell: no backslash line continuations, no &&/||; use
+  $env.NAME for environment variables.
+
+  Documentation: README.md is the user manual; AGENTS.md records conventions and
+  invariants; openspec/specs is the behavior contract; each change records its
+  design and rejected alternatives in design.md. Historical Dn records live in
+  openspec/changes/archive/0000-baseline/decisions.md.
+
+rules:
+  proposal:
+    - State which existing decisions the change supersedes or narrows, and what is out of scope.
+  design:
+    - List alternatives considered and why they were rejected; record what would reopen a settled choice.
+  specs:
+    - Write normative requirements with SHALL/MUST and at least one WHEN/THEN scenario.
+    - Describe observable behavior; structural and security invariants may be stated only when they are part of the contract or enforced by checks.
+  tasks:
+    - Every task states how completion is verified (test, command, or observable behavior).
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.

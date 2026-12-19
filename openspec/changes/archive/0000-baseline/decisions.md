@@ -1,5 +1,10 @@
 # Decisions
 
+> Archived 2026-12-19 as part of the OpenSpec migration. This file is the frozen
+> pre-OpenSpec decision log; new decisions are recorded in each change's
+> `design.md`. Paths under `docs/` and `commitments.md` refer to pre-migration
+> locations preserved in git history.
+
 Why this package is the way it is. Append-only: one `Dn` per decision, oldest
 first, never renumbered and never deleted. A reversal is a *new* entry, plus
 `**Superseded by:** Dn` added to the head of the old one — that annotation is
