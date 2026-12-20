@@ -11,5 +11,5 @@ disable_changelog = true
 pre_bump_hooks = [
     # Update only [workspace.package].version in the root workspace manifest.
     "sed -i -E '/^\\[workspace\\.package\\]/,/^\\[/ s/^version = \"[^\"]+\"/version = \"{{version}}\"/' Cargo.toml",
-    "cargo update --workspace --offline --quiet",
+    "cargo update --workspace --quiet",
 ]
