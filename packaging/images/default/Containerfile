@@ -1,4 +1,7 @@
-# Built-in default skybox image: Arch Linux with OpenCode and skybox-mcp.
+# Built-in default skybox image: Arch Linux with OpenCode and its toolchain.
+# The credential-free MCP shim is not baked here; the launcher bind-mounts the
+# packaged /usr/bin/skybox-mcp read-only at /usr/local/bin/skybox-mcp in every
+# container.
 # The base image is fully qualified because Arch Linux registries have no
 # default search registries.
 FROM docker.io/library/archlinux:base
@@ -30,11 +33,6 @@ RUN groupadd --gid 1000 agent \
         /home/agent/.local/share/opencode/auth.json \
     && install -m 0600 -o agent -g agent /dev/null \
         /home/agent/.config/opencode/AGENTS.md
-
-# `skybox-mcp` is the credential-free shim that talks to the host-owned bridge
-# over the session socket; credentials never enter the image.
-COPY skybox-mcp /usr/local/bin/skybox-mcp
-RUN chmod 0755 /usr/local/bin/skybox-mcp
 
 USER agent
 ENV HOME=/home/agent

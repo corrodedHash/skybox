@@ -17,10 +17,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use skybox_types::session::{BRIDGE_SOCKET_PATH, EXPORTS_ENV};
 
+use crate::agent::CONTAINER_MCP_PATH;
 use crate::config::{local_image_tag, Config, ImageDefinition, BUILTIN_DEFAULT};
 use crate::preflight::resolve_podman_binary;
 
 pub const DEFAULT_IMAGES_DIR: &str = "/usr/share/skybox/images";
+pub const DEFAULT_SKYBOX_MCP: &str = "/usr/bin/skybox-mcp";
 
 pub fn podman_binary() -> Result<PathBuf, String> {
     resolve_podman_binary().ok_or_else(|| {
@@ -58,6 +60,50 @@ pub fn images_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGES_DIR))
 }
 
+fn validate_skybox_mcp(path: &Path) -> Result<PathBuf, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "skybox-mcp binary {} is missing or inaccessible: {error}; reinstall opencode-skybox",
+            path.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "skybox-mcp binary {} must be a regular file, not a symlink; reinstall opencode-skybox",
+            path.display()
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(format!(
+            "skybox-mcp binary {} must be a regular file; reinstall opencode-skybox",
+            path.display()
+        ));
+    }
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Err(format!(
+            "skybox-mcp binary {} is not executable; reinstall opencode-skybox",
+            path.display()
+        ));
+    }
+    fs::canonicalize(path).map_err(|error| {
+        format!(
+            "could not resolve skybox-mcp binary {}: {error}",
+            path.display()
+        )
+    })
+}
+
+/// Resolve and validate the host `skybox-mcp` executable bind-mounted
+/// read-only at `/usr/local/bin/skybox-mcp` in every container. `SKYBOX_MCP`
+/// is a test/developer override.
+pub fn skybox_mcp_binary() -> Result<PathBuf, String> {
+    let path = env::var_os("SKYBOX_MCP")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SKYBOX_MCP));
+    validate_skybox_mcp(&path)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedLayer {
     pub config_dir: PathBuf,
@@ -80,6 +126,9 @@ pub struct ContainerSpec {
     pub home: PathBuf,
     pub workdir: PathBuf,
     pub shared: SharedLayer,
+    /// Validated host `skybox-mcp` executable mounted read-only at
+    /// `/usr/local/bin/skybox-mcp` in every container.
+    pub mcp_binary: PathBuf,
     /// Host per-session runtime directory mounted at `/run/skybox` read-only;
     /// it contains only the bridge socket.
     pub runtime_dir: Option<PathBuf>,
@@ -125,6 +174,7 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.shared.config_dir));
     hash_path(&mut hasher, Some(&spec.shared.auth_file));
     hash_path(&mut hasher, Some(&spec.shared.agents_md));
+    hash_path(&mut hasher, Some(&spec.mcp_binary));
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
     hex::encode(hasher.finalize())
@@ -259,6 +309,13 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
             container_config.join("AGENTS.md").display()
         ),
     );
+    // The packaged shim is the sole host `/usr` mount: one validated
+    // executable file read-only, never a host tool directory.
+    push_pair(
+        &mut args,
+        "--volume",
+        format!("{}:{}:ro", spec.mcp_binary.display(), CONTAINER_MCP_PATH),
+    );
     if let Some(runtime_dir) = &spec.runtime_dir {
         push_pair(
             &mut args,
@@ -351,14 +408,6 @@ pub fn plan_image(
                     "built-in image definition {} is missing; reinstall opencode-skybox or set \
                      SKYBOX_IMAGES_DIR",
                     containerfile.display()
-                ));
-            }
-            let mcp = context.join("skybox-mcp");
-            if !mcp.is_file() {
-                return Err(format!(
-                    "built-in image build context is missing {}; reinstall opencode-skybox or \
-                     set SKYBOX_IMAGES_DIR",
-                    mcp.display()
                 ));
             }
             Ok(ImagePlan::LocalBuild {
@@ -709,6 +758,7 @@ mod tests {
             home: session_dir.join("home"),
             workdir: project.to_path_buf(),
             shared: shared.clone(),
+            mcp_binary: PathBuf::from("/usr/bin/skybox-mcp"),
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
             exports_descriptor: exports_descriptor(&exports).to_string(),
         }
@@ -788,6 +838,8 @@ mod tests {
             )
             .as_str()
         ));
+        assert!(volumes
+            .contains(&format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display()).as_str()));
         assert!(volumes.contains(
             &format!(
                 "{}:/run/skybox:ro",
@@ -825,6 +877,8 @@ mod tests {
         let spec = spec(&project, &session, &shared);
         let args = strings(&run_args(&spec, RunKind::Persistent, &persistent_command()));
         let volumes = value_after(&args, "--volume");
+        let allowed_mcp = format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display());
+        assert!(volumes.contains(&allowed_mcp.as_str()));
         let forbidden_sources = [
             host_home.display().to_string(),
             host_home.join(".ssh").display().to_string(),
@@ -835,6 +889,9 @@ mod tests {
             "/root".to_owned(),
         ];
         for volume in volumes {
+            if volume == allowed_mcp {
+                continue;
+            }
             let source = volume.split(':').next().unwrap_or_default();
             for forbidden in &forbidden_sources {
                 assert!(
@@ -899,6 +956,7 @@ mod tests {
             home: PathBuf::from("/home/agent"),
             workdir: PathBuf::from("/home/agent"),
             shared,
+            mcp_binary: PathBuf::from("/usr/bin/skybox-mcp"),
             runtime_dir: None,
             exports_descriptor: r#"{"exports":[]}"#.to_owned(),
         };
@@ -908,7 +966,7 @@ mod tests {
             &opencode_command(&[OsString::from("--help")]),
         ));
         let volumes = value_after(&args, "--volume");
-        assert_eq!(volumes.len(), 3, "{volumes:?}");
+        assert_eq!(volumes.len(), 4, "{volumes:?}");
         assert!(volumes.contains(
             &format!(
                 "{}:/home/agent/.config/opencode:rw",
@@ -923,17 +981,18 @@ mod tests {
             )
             .as_str()
         ));
+        assert!(volumes
+            .contains(&format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display()).as_str()));
         assert!(!volumes.iter().any(|volume| volume.contains(":/run/skybox")));
     }
 
     #[test]
-    fn image_plan_uses_version_tag_and_requires_builtin_context() {
+    fn image_plan_uses_version_tag_and_requires_builtin_containerfile() {
         let temp = tempfile::tempdir().unwrap();
         let images = temp.path().join("images");
         let default_dir = images.join("default");
         fs::create_dir_all(&default_dir).unwrap();
         fs::write(default_dir.join("Containerfile"), "FROM scratch\n").unwrap();
-        fs::write(default_dir.join("skybox-mcp"), "binary").unwrap();
 
         let config = Config::default();
         assert_eq!(
@@ -947,9 +1006,53 @@ mod tests {
         let error = plan_image(&Config::default(), "missing", &images, "9.9.9").unwrap_err();
         assert!(error.contains("unknown image"), "{error}");
 
-        fs::remove_file(default_dir.join("skybox-mcp")).unwrap();
+        fs::remove_file(default_dir.join("Containerfile")).unwrap();
         let error = plan_image(&config, "default", &images, "9.9.9").unwrap_err();
-        assert!(error.contains("skybox-mcp"), "{error}");
+        assert!(error.contains("Containerfile"), "{error}");
+    }
+
+    #[test]
+    fn skybox_mcp_binary_must_be_a_regular_executable_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("skybox-mcp");
+        fs::write(&binary, "#!/bin/sh\n").unwrap();
+        let error = validate_skybox_mcp(&binary).unwrap_err();
+        assert!(error.contains("not executable"), "{error}");
+
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            validate_skybox_mcp(&binary).unwrap(),
+            fs::canonicalize(&binary).unwrap()
+        );
+
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        let error = validate_skybox_mcp(&link).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        let error = validate_skybox_mcp(&dir).unwrap_err();
+        assert!(error.contains("regular file"), "{error}");
+
+        let error = validate_skybox_mcp(&temp.path().join("missing")).unwrap_err();
+        assert!(error.contains("missing or inaccessible"), "{error}");
+    }
+
+    #[test]
+    fn spec_fingerprint_includes_the_mcp_binary_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("work/project");
+        let session = temp.path().join("data/project-id");
+        let shared = SharedLayer {
+            config_dir: temp.path().join("agent/config/opencode"),
+            auth_file: temp.path().join("agent/opencode/auth.json"),
+            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
+        };
+        let spec = spec(&project, &session, &shared);
+        let mut changed = spec.clone();
+        changed.mcp_binary = PathBuf::from("/usr/bin/other-skybox-mcp");
+        assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
     }
 
     #[test]

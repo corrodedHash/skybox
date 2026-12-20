@@ -22,8 +22,12 @@ context: |
 
   Hard invariants: images come from $XDG_CONFIG_HOME/skybox/config.json with
   session override > longest component-wise project prefix > default; built-in
-  default image ships OpenCode + skybox-mcp; no host toolchain mounts, no baked
-  credentials, no runtime system package installs. Capability calls go through
+  default image ships OpenCode (git/ssh/gh/ripgrep on Arch) but does not bake
+  skybox-mcp; the launcher validates and bind-mounts the static host
+  /usr/bin/skybox-mcp read-only at /usr/local/bin/skybox-mcp into every
+  persistent and one-off container (the only host /usr path mount), with no
+  host toolchain directory mounts, no baked credentials, no runtime system
+  package installs. Capability calls go through
   skybox-bridge only, with fixed validated verbs, argv-only execution, the
   host-only recorded export allowlist re-read every call, the host-recorded
   remote.origin.url snapshot checked every call, and socket-only exposure; the
