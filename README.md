@@ -134,6 +134,73 @@ Upgrading from a pre-container install is described in
 Legacy data: upgrading preserves `/var/lib/opencode-agent`; it does not copy
 credentials or scratch data automatically.
 
+### NixOS
+
+The repository is a Nix flake with a `skybox` package (`packages.<system>.skybox`
+and `default`, plus `skybox-mcp`) for `x86_64-linux` and `aarch64-linux`, and a
+NixOS module (`nixosModules.default`, alias `nixosModules.skybox`). The Nix
+package derives its version from the root `Cargo.toml` (the version is not
+duplicated), compiles the store output into the launcher as `SKYBOX_PREFIX`, and
+installs regular files under `$out`: `bin/skybox`, `bin/skybox-bridge`, a
+statically linked `bin/skybox-mcp`, the built-in image definitions under
+`share/skybox/images/{default,bases/arch-1}/Containerfile`, and on x86_64
+`bin/skybox-vm` (`skybox vm` is omitted on aarch64). The `skybox` wrapper only
+prepends `/run/wrappers/bin` and `podman`/`git`/`util-linux`/`libcap` to `PATH`;
+it sets no `SKYBOX_*` path overrides because the compiled prefix already
+resolves the installed binaries and image definitions.
+
+Use the flake from a NixOS configuration:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    skybox.url = "github:corrodedHash/skybox";
+  };
+
+  outputs = { nixpkgs, skybox, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        skybox.nixosModules.default
+        ./configuration.nix
+      ];
+    };
+  };
+}
+```
+
+In `configuration.nix`, enable the module and declare the user's subordinate UID
+and GID ranges (required for rootless Podman):
+
+```nix
+{ ... }: {
+  programs.skybox.enable = true;
+
+  users.users.you = {
+    subUidRanges = [ { startUid = 100000; count = 65536; } ];
+    subGidRanges = [ { startGid = 100000; count = 65536; } ];
+  };
+}
+```
+
+The module installs `programs.skybox.package` (defaulting to the flake package)
+into `environment.systemPackages` and sets `virtualisation.podman.enable =
+lib.mkDefault true`. It creates no system services, accounts, groups, or
+`security.wrappers` entries; NixOS's shadow/podman setup owns the
+`newuidmap`/`newgidmap` wrappers, and subordinate ranges remain declarative
+per user. Build the package directly from a checkout with:
+
+```nu
+nix flake check
+nix build .#skybox
+nix build .#skybox-mcp
+```
+
+`skybox vm` is x86_64-only and opt-in: install libvirt, QEMU,
+cloud-image-utils, and passt, and set `VM_AGENT_USER`/`VM_AGENT_HOME` as
+documented in `vm/README.md` (no legacy `opencode-agent` account is created).
+
 ---
 
 ## Quick start

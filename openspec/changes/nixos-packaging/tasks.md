@@ -1,0 +1,14 @@
+# Tasks
+
+## 1. Nix flake package and NixOS module
+
+- [x] 1.1 Add root `flake.nix`, `nix/package.nix`, and `nix/module.nix` for `x86_64-linux`/`aarch64-linux` with `packages.<system>.skybox`/`default`/`skybox-mcp` and `nixosModules.default`/`skybox`; derive the version from root `Cargo.toml` via `builtins.fromTOML`, use `lib.fileset.toSource` for the workspace/image and `vm/` source sets, and keep `packaging/PKGBUILD`/`pkgrel` untouched. Verify by inspecting the Nix expressions and confirming `git diff --stat` shows no Rust or Arch packaging changes.
+- [x] 1.2 Set `env.SKYBOX_PREFIX = placeholder "out"` for the workspace build, build `skybox-mcp` with `pkgsStatic`, build the separate `vm/` crate only on x86_64, install regular binaries/image Containerfiles in `postInstall`, and wrap only `skybox` with `/run/wrappers/bin` plus `makeBinPath [ podman git util-linux libcap ]` (no `shadow`, no `SKYBOX_*` overrides). Leave `doCheck` default-enabled with `git` in `nativeCheckInputs`. Verify with source inspection/grep and a review of nixpkgs unstable hook and package attribute names.
+- [x] 1.3 Implement `programs.skybox.enable` (`mkEnableOption`) and `programs.skybox.package` (`mkPackageOption`), installing the package into `environment.systemPackages` and defaulting `virtualisation.podman.enable = lib.mkDefault true`, with no services/accounts/groups/`security.wrappers`; document per-user `subUidRanges`/`subGidRanges` in the option description and README. Verify with source/grep inspection.
+- [x] 1.4 Update `README.md` (Install and upgrade / NixOS), `AGENTS.md`, `openspec/config.yaml`, and add this change's proposal/design/tasks/delta spec. Verify shell examples are valid Nushell and Nix blocks are fenced as `nix`.
+
+## 2. Verification
+
+- [x] 2.1 Run `PATH="$HOME/.local/share/mise/installs/node/22.24.0/bin:$PATH" mise exec -- openspec validate nixos-packaging --strict` and `git diff --check`; verify both pass and no version or `pkgrel` changed.
+- [x] 2.2 Review Nix syntax and attribute names against nixpkgs unstable (`buildRustPackage`, `cargoLock.lockFile`, `lib.fileset.toSource`, `pkgsStatic`, `makeWrapper`, `mkPackageOption`); no Nix binary is available in this container, so this is a static review only.
+- [ ] 2.3 Requires a real Nix/NixOS host (not available in this container): run `nix flake check`, `nix build .#skybox`, `nix build .#skybox-mcp`, and a NixOS module evaluation/build; verify the build/tests pass, `$out/bin/{skybox,skybox-bridge,skybox-mcp,skybox-vm}` and image definitions exist as regular files (no symlinks), `skybox-mcp` is statically linked, `skybox` embeds the store prefix with only the runtime PATH wrapper, `skybox-vm` is absent on aarch64, and the module installs the package plus `virtualisation.podman.enable` without services/accounts/groups/wrappers. Tick only after running on a Nix host.
