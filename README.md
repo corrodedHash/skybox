@@ -32,8 +32,8 @@ This model replaces that machinery with:
 - **images for toolchains** (a built-in `default` image plus user-registered
   images/Containerfiles), so no host tool directories are mounted and system
   packages cannot be installed at runtime;
-- **one opt-in, human-owned capability bridge per session** for the four fixed
-  GitHub verbs (`open_pr`, `list_issues`, `get_issue`, `create_issue`).
+- **one opt-in, human-owned capability bridge per session** for the five fixed
+  GitHub verbs (`open_pr`, `edit_pr`, `list_issues`, `get_issue`, `create_issue`).
 
 The boundary is rootless Podman namespaces + explicit bind mounts + the
 human-owned bridge. `keep-id` is deliberately fail-open: container uid 1000 is
@@ -99,7 +99,7 @@ every container. Toolchains belong in images; see
 The package installs under `/usr`:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.2.0-1-x86_64.pkg.tar.zst
 ```
 
 - `/usr/bin/skybox`, `/usr/bin/skybox-bridge`, a statically linked
@@ -167,6 +167,10 @@ skybox [--bridge] [--image <name>]    start or attach this project's session
 skybox list                            list sessions
 skybox unmount [project|id]            close a session, keep its state
 skybox session delete [project|id]     delete a session's container and state
+skybox allow-pr <number> [project]     let the agent update a PR the bridge did not open
+skybox allow-pr --list                 list explicit pull-request grants
+skybox allow-pr --remove <number> [project]
+                                       revoke a grant
 skybox opencode <...>                  run the agent-side OpenCode CLI
 skybox vm <...>                        manage the disposable test VM
 ```
@@ -223,6 +227,7 @@ subdirectory of a known session project when resolving the current directory.
 | Session data | `$XDG_DATA_HOME/skybox/sessions/<session-id>/` (default `~/.local/share/skybox/sessions/<session-id>/`) | Mounted read-write at the identical absolute path. Contains `home/` (container `$HOME`: histories, caches, user-local installs) and `worktrees/` (git worktrees and scratch). |
 | Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted writable at `<session-home>/.config/opencode`, `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`, and `config/opencode/AGENTS.md` mounted read-only at `<session-home>/.config/opencode/AGENTS.md`. |
 | Host-only session state | `$XDG_STATE_HOME/skybox/sessions/<session-id>/` (default `~/.local/state/skybox/sessions/<session-id>/`) | **Never mounted.** Holds `record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`, and `bridge.pid` (mode `0700` directory; files `0600`). |
+| Capability provenance and grants | `$XDG_STATE_HOME/skybox/{push,pr,allow}/` (default `~/.local/state/skybox/{push,pr,allow}/`) | **Never mounted.** Human-owned records of pushed commits and opened PRs, plus explicit `skybox allow-pr` grants (`0700` directories; `0600` files). Repository-scoped and preserved across `skybox session delete`. |
 | Runtime bridge dir | `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/` | Contains only `bridge.sock`; mounted read-only at `/run/skybox`. If `XDG_RUNTIME_DIR` is unset, falls back to `/run/user/<euid>` when that directory exists, then a per-user temp dir. |
 | User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image and project selection; validated before state changes. |
 
@@ -386,6 +391,9 @@ skybox [--bridge] [--image <name>]
 skybox list
 skybox unmount [project|id]
 skybox session delete [project|id]
+skybox allow-pr <number> [project]
+skybox allow-pr --list [project]
+skybox allow-pr --remove <number> [project]
 skybox opencode <...>
 skybox vm <...>
 skybox --help | -h
@@ -453,6 +461,22 @@ deletes the session data directory, host-only state directory, and runtime
 directory. The project tree and other sessions are untouched. Target resolution
 and unknown/ambiguous refusal match `skybox unmount`. There is no automatic
 garbage collection in v1; state stays until explicit deletion.
+
+### `skybox allow-pr <number> [project]`
+
+Records an explicit grant for one pull request in the repository recorded from
+the resolved session's origin snapshot. `--list` shows grants (`owner/repo#N`),
+optionally filtered by the resolved project's repository; `--remove <number>
+[project]` revokes one. Without a project, the current directory/session is
+used; target resolution (session id, project path, subdirectory, unambiguous
+basename) matches `skybox unmount`. Unknown/ambiguous targets, malformed
+numbers, or missing session/origin records exit non-zero without changing a
+grant. The grant is durable and repository-scoped, not tied to a session or
+bridge process; it permits `edit_pr` and non-force fast-forward pushes to that
+PR's head branch, including a head branch without an agent prefix. It never
+permits a force-push or a push to the default branch. The command needs no
+running container or bridge; it works after a prior `skybox` launch recorded
+the session and origin snapshot.
 
 ### `skybox opencode <args>`
 
@@ -540,7 +564,7 @@ per-session override (`skybox --image <name>`)
   `/usr/share/skybox/images/default/`. It is Arch-based and ships OpenCode,
   `git`, OpenSSH, `gh`, and `ripgrep`; it does **not** contain `skybox-mcp`.
   Local tag: `localhost/skybox/default:<version>` (currently
-  `localhost/skybox/default:2.1.0`).
+  `localhost/skybox/default:2.2.0`).
 - **User Containerfile image**: tagged
   `localhost/skybox/<name>:<version>`; built if that tag is absent. The
   Containerfile and context must be absolute paths that exist on the host.
@@ -557,7 +581,7 @@ per-session override (`skybox --image <name>`)
   A copy inside an image at that path would be shadowed by the mount.
 
 Preparation is lazy on use. The tag includes the installed product version
-(2.1.0 in this release), so a product upgrade naturally builds a fresh image.
+(2.2.0 in this release), so a product upgrade naturally builds a fresh image.
 Build/pull output is shown; a failure refuses the session with a clear
 diagnostic **before** project or session state is created or modified. Images
 must not bake in host credentials; the built-in image contains none.
@@ -588,11 +612,12 @@ An exported project is editable inside the container but has no GitHub or SSH
 authority. `skybox --bridge` starts a **human-owned** `skybox-bridge` on the
 host, and the in-container `skybox-mcp` shim (mounted read-only from the host
 package at `/usr/local/bin/skybox-mcp`) can reach it through a session
-socket for four fixed verbs:
+socket for five fixed verbs:
 
 ```text
 OpenCode in the session container (untrusted agent)
   └─ MCP tools: open_pr(repo, branch, base?, title, body)
+                edit_pr(repo, number, title?, body?, base?)
                 list_issues(repo, state, limit)
                 get_issue(repo, number)
                 create_issue(repo, title, body)
@@ -603,8 +628,10 @@ OpenCode in the session container (untrusted agent)
         ▼
   skybox-bridge (on host, your identity)
         │ host-only record allowlist + recorded remote snapshot
+        │ human-owned push/PR provenance and allow-pr grants
         ▼
      gh issue list/view/create (your gh login)
+     gh pr view/edit (your gh login)
      git push → gh pr create (your SSH + gh login)
 ```
 
@@ -613,7 +640,7 @@ Two rules keep the boundary intact:
 1. **The shim is untrusted transport.** It runs with the agent, contains no
    credential and no policy, and the agent can replace or bypass it. All
    authority and validation live in the host bridge.
-2. **The bridge is not a `gh`/`git` passthrough.** It exposes four fixed verbs,
+2. **The bridge is not a `gh`/`git` passthrough.** It exposes five fixed verbs,
    not `gh_api(args)` or `git(args)`. The agent already has arbitrary execution
    inside the container; the bridge must not lend it arbitrary execution on the
    host.
@@ -651,23 +678,56 @@ For every verb the host bridge:
 `open_pr` additionally:
 
 4. requires `branch` to exist as a local ref in the exported checkout (a branch
-   checked out only in a worktree is fine), start with one of `feat/`, `fix/`,
-   `docs/`, `chore/`, `refactor/`, `test/`, `perf/`, `build/`, `ci/`, `style/`,
-   and differ from the default branch;
-5. refuses a branch that already exists on the remote at a different commit (it
-   will not update or force-push someone else's branch);
+   checked out only in a worktree is fine) and differ from the default branch;
+   the default is read from the recorded remote with `git ls-remote --symref`,
+   not the export's agent-writable `origin/HEAD`. A **new** branch must start
+   with one of `feat/`, `fix/`, `docs/`, `chore/`, `refactor/`, `test/`,
+   `perf/`, `build/`, `ci/`, or `style/`. The prefix rule does not apply to the
+   head of a granted PR: you already chose that name;
+5. pushes a new branch, **fast-forwards a branch the bridge itself pushed**, or
+   **fast-forwards the head of a granted PR**. For a bridge-owned branch it
+   records the pushed commit under `$XDG_STATE_HOME/skybox/{push,pr}`; a later
+   call may push only while the remote still points at that commit. A granted
+   PR is gated by the grant instead, so revoking the grant stops future pushes.
+   Every push is non-forced, so it can append but never rewrite history; a
+   branch whose remote head moved elsewhere is refused without pushing;
 6. accepts an optional `base`, the branch the PR targets. It must be a valid
    branch name, differ from `branch`, and already exist on the recorded remote
-   (probed with `git ls-remote --heads`, never pushed). Without `base`, the
-   target is the default branch. Any existing remote branch is allowed as a base
-   (no prefix rule): this is how an agent opens a **stacked** PR against a parent
-   `feat/` branch;
+   (probed with `git ls-remote --heads`, never pushed). Without `base`, a
+   granted PR's base is authoritative; otherwise the target is the default
+   branch. Any existing remote branch is allowed as a base (no prefix rule):
+   this is how an agent opens a **stacked** PR against a parent `feat/` branch;
 7. verifies `gh` is authenticated for `github.com` before pushing, pushes with
    argv only — no shell, no force, hooks disabled, no submodule recursion,
    `GIT_TERMINAL_PROMPT=0` — then runs `gh pr create --head <branch> --base
    <base>` with bounded title/body, and returns the PR URL. If an open PR
    already exists for the same head and base, it returns that URL instead of
    creating a duplicate.
+
+`edit_pr` changes metadata only — `title`, `body`, and/or `base` — and only for
+a PR the bridge opened, or one you explicitly granted with `skybox allow-pr`:
+
+- At least one of `title`, `body`, `base` is required; `title` is one non-blank
+  line, `body` is bounded Markdown sent on stdin, and `base` must be a valid
+  branch on the recorded remote that differs from the PR's head.
+- The bridge refuses a PR it did not open and you did not grant, a closed or
+  merged PR, a fork/cross-repository PR, and one whose recorded head changed,
+  without editing anything. It never changes commits itself.
+- It returns `{"number": N, "url": "https://github.com/…/pull/N"}`.
+
+`skybox allow-pr <number> [project]` records an explicit grant for one PR in
+the repository recorded for that session; `--list` and `--remove` manage the
+grants. A grant is durable and repository-scoped; it permits `edit_pr` metadata
+and **non-forced fast-forward pushes** to that PR's head branch, skips the agent
+prefix rule for that head, and is re-checked on every push. A granted branch is
+deliberately not recorded as bridge-owned, so revoking the grant removes push
+authority. If the provenance state directory is unavailable, `open_pr` still
+creates a new branch but refuses to update an existing one, and `edit_pr` is
+disabled.
+
+Provenance starts with this version. A branch the bridge pushed before the
+record existed is not adopted automatically: grant its PR to update it, or push
+a new branch.
 
 The issue verbs use the recorded remote and `gh` (they do not push or run git
 writes):
@@ -740,8 +800,9 @@ skybox opencode mcp add skybox --global -- /usr/local/bin/skybox-mcp
 `mcp add` cannot set `codemode`; add `"codemode": false` to the entry in the
 shared `opencode.json` if you want direct tool names instead of Code Mode. If
 the agent's OpenCode policy is deny-by-default, allow `skybox_*` (for example
-`skybox_open_pr`, `skybox_list_issues`, `skybox_get_issue`,
-`skybox_create_issue`). That policy is a guardrail; it is not the boundary,
+`skybox_open_pr`, `skybox_edit_pr`, `skybox_list_issues`,
+`skybox_get_issue`, `skybox_create_issue`). That policy is a guardrail; it is
+not the boundary,
 because the agent can reach the bridge socket directly. OpenCode watches its
 config and reloads MCP servers, so a running TUI picks up changes without a
 restart.
@@ -773,6 +834,15 @@ restart.
   recorded export allowlist, and the recorded remote on every call, and only the
   intended session's socket is exposed. Option C (`--uidmap` + `:idmap`) is
   deferred; reopen it if a distinct-uid boundary is needed.
+- **Provenance and grants are human-owned state.** The bridge records the
+  commits it pushed and the PRs it opened under `$XDG_STATE_HOME/skybox`
+  (`~/.local/state/skybox`; `0700` directories, `0600` files); `skybox allow-pr`
+  writes the same `allow/` tree. The agent cannot read or write it because it
+  is never mounted, and it survives `skybox session delete`. A grant is for one
+  repository and PR (`owner/repo#N`), not another repository's PR with the same
+  number. If the provenance state directory is unavailable, `open_pr` still
+  creates branches but refuses to update an existing one, and `edit_pr` is
+  disabled.
 - **Branch content is not scoped.** The bridge controls the branch name, not the
   commits. Branch protection, required reviews, CI, and secret scoping on the
   remote remain your controls. A pushed branch can trigger CI; on a repository
@@ -780,10 +850,11 @@ restart.
   bridge does not fix.
 - **The bridge runs with your authority.** A bug in its argument handling is a
   host-side escalation; keep it small, argv-only, shell-free, and limited to the
-  four fixed verbs.
+  five fixed verbs.
 - **Optional supervisor hook.** When run manually, `skybox-bridge --socket
-  <dir>/bridge.sock --state-dir <dir> [--parent-pid <pid>]` accepts a parent PID
-  to exit when that process exits; the launcher starts it without
+  <dir>/bridge.sock --state-dir <dir> [--provenance-dir <dir>]
+  [--parent-pid <pid>]` accepts a parent PID to exit when that process exits;
+  the launcher passes `--state-dir` and `--provenance-dir` and starts it without
   `--parent-pid`, so the session-scoped bridge persists until `skybox unmount`
   or `skybox session delete`.
 
@@ -957,7 +1028,7 @@ change bumps `pkgrel`. `mise run release` does the bump and refreshes
 
 ```nu
 mise run release
-mise run release --pkgver 2.1.0
+mise run release --pkgver 2.2.0
 ```
 
 `mise run release` refreshes sums and increments `pkgrel`; with `--pkgver X.Y.Z`
@@ -971,7 +1042,7 @@ symlink points at it. Committing and tagging stay manual — the commit message
 is the release note.
 
 Built-in and user Containerfile image tags include the installed version
-(`localhost/skybox/<name>:2.1.0` in this release), so a product bump naturally
+(`localhost/skybox/<name>:2.2.0` in this release), so a product bump naturally
 prepares a fresh image on next use. The separate `vm/` crate keeps its own tool
 version; it is not the product version. The version rules live in `AGENTS.md`
 ("Versioning & releases"); why the version lives in Cargo.toml is D4/D17 in
@@ -987,7 +1058,7 @@ Build and install on a fresh Arch box, then check the package and rootless
 preflight:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.2.0-1-x86_64.pkg.tar.zst
 skybox --version
 sudo pacman -Ql opencode-skybox | rg 'skybox|images/default'
 podman info --format '{{.Host.Security.Rootless}}'
@@ -1124,6 +1195,7 @@ with `with-env { SKYBOX_VM: './vm/target/release/vm' } { skybox vm up }`.
 | `openspec/changes/` | open changes (unimplemented specs) and archived history |
 | `openspec/changes/containerized-skybox/` | containerized session/image/bridge design, delta specs, and implementation decisions |
 | `openspec/changes/runtime-skybox-mcp-mount/` | runtime `skybox-mcp` bind-mount design, delta specs, and verification tasks |
+| `openspec/changes/pr-update-grants/` | PR update provenance/grants, `edit_pr`, and `skybox allow-pr` design and delta specs |
 | `openspec/changes/archive/0000-baseline/` | historical `Dn` decision records, architecture map, and security assessment |
 | `AGENTS.md` | conventions and invariants for anyone (or anything) changing this repo |
 

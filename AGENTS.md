@@ -92,25 +92,40 @@ change's design says otherwise).
   `bridge.pid`) and must never be mounted, not even a parent directory. Only the
   runtime directory's `bridge.sock` is exposed, mounted read-only at
   `/run/skybox`.
+- Human-owned capability provenance and grants live in
+  `$XDG_STATE_HOME/skybox/{push,pr,allow}/` (`0700` directories, `0600` files;
+  the `skybox-state` crate validates keys, uses `O_NOFOLLOW`, atomic writes, and
+  a per-branch push lock); they are never mounted and are repository/PR-scoped,
+  surviving `skybox session delete`. They record bridge-pushed commits, PRs the
+  bridge opened, and explicit `skybox allow-pr` grants; they must never live in
+  `.git` or another agent-writable path.
 - `record.json` (version, session_id, projects, exports [{name,path,source}],
   image_override, container_name, bridge) is the launcher's authoritative
   exported-project allowlist and session metadata; the bridge re-reads it from
   the host-only state directory on every call and refuses missing/corrupt
   records instead of falling back.
 - Capability calls go through `skybox-bridge` only: fixed validated verbs
-  (`open_pr`, `list_issues`, `get_issue`, `create_issue`), argv-only and no
-  shell, allowlist = recorded canonical exported project(s) (subdirectories
-  accepted; outside paths, symlink escapes and session worktrees refused with a
-  hint naming the exported project), and the `remote.origin.url` host snapshot
-  in `origins/<export-name>` taken at launch and checked against git config on
-  every call. Never add `gh_api`/`git(args)` or a shell; PR base behavior
-  unchanged. → D12 narrowed, D21/D22
+  (`open_pr`, `edit_pr`, `list_issues`, `get_issue`, `create_issue`), argv-only
+  and no shell, allowlist = recorded canonical exported project(s)
+  (subdirectories accepted; outside paths, symlink escapes and session worktrees
+  refused with a hint naming the exported project), and the `remote.origin.url`
+  host snapshot in `origins/<export-name>` taken at launch and checked against
+  git config on every call. `open_pr` updates only branches whose remote head is
+  the commit the bridge last pushed or an open PR granted with
+  `skybox allow-pr` (non-force; granted branches stay non-bridge-owned so
+  revocation stops pushes); `edit_pr` edits metadata only for a recorded or
+  granted open same-repository PR. The remote default branch comes from
+  `git ls-remote --symref <recorded-remote> HEAD`, never the export's
+  `origin/HEAD`. Never add `gh_api`/`git(args)` or a shell; PR base behavior
+  unchanged. → D12 narrowed, D21/D22, D24
 - `skybox --bridge` is opt-in; one bridge/socket per session, persistent until
   `skybox unmount`/`skybox session delete`; only the socket is exposed; the
   bridge validates socket/state dirs and uses the host-only PID/state files.
-  Under `keep-id`, `SO_PEERCRED` same-uid is an accepted limitation (not a
-  distinct-uid check); policy remains in the bridge and revocation is
-  unmount/delete/record removal. → D12 narrowed
+  The bridge `--state-dir` is the per-session state; `--provenance-dir` is the
+  separate capability state root (`$XDG_STATE_HOME/skybox`). Under `keep-id`,
+  `SO_PEERCRED` same-uid is an accepted limitation (not a distinct-uid check);
+  policy remains in the bridge and revocation is unmount/delete/record removal
+  or `skybox allow-pr --remove`. → D12 narrowed
 - The MCP surface exposes `skybox://exports` read-only from the launcher's
   `SKYBOX_EXPORTS` descriptor, listing the session's exported project(s) and
   not worktrees; it needs no bridge or credential and must never become a tool
@@ -138,7 +153,7 @@ change's design says otherwise).
   override (`--image`, stored in the record and preserved across launches and
   recreations) > component-wise longest project path prefix > default. The
   built-in `default` image has local tag `localhost/skybox/<name>:<version>`
-  (`2.1.0` in this release), contains OpenCode (+ git/ssh/gh/ripgrep on Arch),
+  (`2.2.0` in this release), contains OpenCode (+ git/ssh/gh/ripgrep on Arch),
   and is built from installed `/usr/share/skybox/images/default/Containerfile`;
   `skybox-mcp` is not baked into images or required in user Containerfile
   contexts: the launcher validates the statically linked host
@@ -154,8 +169,9 @@ change's design says otherwise).
 - Remote egress lives only in `skybox-egress`, and only `skybox-bridge` may
   depend on it. `skybox` (the CLI) may run local host commands (`podman`, `git`,
   etc.) but must not depend on the egress crate or an HTTP/TLS stack;
-  `skybox-mcp` and `skybox-policy` stay free of egress and `Command`/network I/O.
-  → D14
+  `skybox-mcp`, `skybox-policy`, and the filesystem-only `skybox-state` stay
+  free of egress, and `skybox-mcp`/`skybox-policy`/`skybox-state` stay free of
+  `Command`/network I/O (`skybox-mcp` must not link `skybox-state`). → D14
 - The product version lives in the root `Cargo.toml`; `packaging/PKGBUILD`
   derives `pkgver` from it and owns only `pkgrel`. The package installs built-in
   image definitions at `/usr/share/skybox/images/default/Containerfile` and

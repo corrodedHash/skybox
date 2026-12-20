@@ -11,7 +11,7 @@ exclude = ["vm"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "2.1.0"
+version = "2.2.0"
 
 [workspace.dependencies]
 serde_json = "1"
@@ -25,3 +25,4 @@ skybox-types = { path = "crates/skybox-types" }
 skybox-proto = { path = "crates/skybox-proto" }
 skybox-policy = { path = "crates/skybox-policy" }
 skybox-egress = { path = "crates/skybox-egress" }
+skybox-state = { path = "crates/skybox-state" }

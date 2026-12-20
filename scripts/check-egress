@@ -18,7 +18,7 @@ flag() {
 }
 
 # 1. No remote authority outside the bridge.
-for pkg in skybox-types skybox-proto skybox-policy skybox-mcp skybox-cli; do
+for pkg in skybox-types skybox-proto skybox-policy skybox-state skybox-mcp skybox-cli; do
     tree=$(cargo tree -p "$pkg" --edges normal 2>/dev/null || true)
     if grep -Eq 'skybox-egress|reqwest|hyper|rustls|openssl|ureq' <<<"$tree"; then
         flag "$pkg links skybox-egress or an HTTP/TLS crate"
@@ -33,9 +33,13 @@ fi
 
 # 2. Agent-side and policy code does no process or network I/O and does not
 #    read a mount table (the old mountinfo export resolution is retired).
+#    Human-owned provenance state is human-side only: the shim must not link it.
 if grep -RInE 'Command::new|process::Command|TcpStream|TcpListener|UdpSocket|std::net' \
-        crates/skybox-mcp crates/skybox-policy --include='*.rs'; then
+        crates/skybox-mcp crates/skybox-policy crates/skybox-state --include='*.rs'; then
     flag "agent-side or policy code contains process/network I/O"
+fi
+if cargo tree -p skybox-mcp --edges normal 2>/dev/null | grep -q 'skybox-state'; then
+    flag "skybox-mcp links skybox-state"
 fi
 if grep -RInE 'mountinfo|/proc/self/mount' \
         crates/skybox-mcp crates/skybox-policy --include='*.rs'; then

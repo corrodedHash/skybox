@@ -19,12 +19,13 @@ pub mod export;
 pub mod git;
 pub mod issue;
 pub mod plan;
+pub mod pr;
 pub mod remote;
 pub mod text;
 
 pub use branch::{
     branch_name_is_safe, choose_default_branch, validate_base, validate_base_with_ref_check,
-    validate_branch, validate_branch_with_ref_check,
+    validate_branch, validate_branch_with_ref_check, validate_granted_branch,
 };
 pub use export::{
     check_git_identity, normalize_path, path_is_under, repos_under, resolve_export, ResolvedExport,
@@ -37,15 +38,17 @@ pub use issue::{
     parse_issue_limit, parse_issue_number, parse_issue_state, CreateIssuePlan, GetIssuePlan,
     IssueListPlan, IssueState,
 };
-pub use plan::OpenPrPlan;
+pub use plan::{OpenPrPlan, UpdatePrPlan};
+pub use pr::{parse_pr_number, require_edit_field};
 pub use remote::{parse_github_remote, GithubSshRemote};
 pub use text::{
     check_text, check_title, find_issue_url, find_pull_request_url, is_issue_url,
-    is_pull_request_url, text_value,
+    is_pull_request_url, pull_request_number, text_value,
 };
 
 pub use skybox_types::limits::{
-    DEFAULT_ISSUE_LIMIT, MAX_BODY, MAX_BRANCH, MAX_ISSUE_LIMIT, MAX_REPO, MAX_TITLE, MAX_URL,
+    DEFAULT_ISSUE_LIMIT, MAX_BODY, MAX_BRANCH, MAX_ISSUE_LIMIT, MAX_ISSUE_NUMBER, MAX_REPO,
+    MAX_TITLE, MAX_URL,
 };
 
 /// Why a request was refused.

@@ -15,10 +15,12 @@ context: |
   layer under $XDG_DATA_HOME/skybox/agent/ (config/opencode writable,
   opencode/auth.json writable, config/opencode/AGENTS.md read-only),
   host-only state under $XDG_STATE_HOME/skybox/sessions/<session-id>/ (record,
-  origins, audit, bridge logs/pid; never mounted), and the bridge runtime
-  socket under $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/bridge.sock
-  (mounted read-only at /run/skybox, socket only). Read AGENTS.md and the specs
-  before planning changes.
+  origins, audit, bridge logs/pid; never mounted), human-owned capability
+  provenance and grants under $XDG_STATE_HOME/skybox/{push,pr,allow}/ (never
+  mounted), and the bridge runtime socket under
+  $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/bridge.sock (mounted read-only
+  at /run/skybox, socket only). Read AGENTS.md and the specs before planning
+  changes.
 
   Hard invariants: images come from $XDG_CONFIG_HOME/skybox/config.json with
   session override > longest component-wise project prefix > default; built-in
@@ -28,14 +30,17 @@ context: |
   persistent and one-off container (the only host /usr path mount), with no
   host toolchain directory mounts, no baked credentials, no runtime system
   package installs. Capability calls go through
-  skybox-bridge only, with fixed validated verbs, argv-only execution, the
-  host-only recorded export allowlist re-read every call, the host-recorded
-  remote.origin.url snapshot checked every call, and socket-only exposure; the
-  same-uid SO_PEERCRED limitation under keep-id is accepted. Never add
-  gh_api/git(args) or a shell to the bridge (D12, D21, D22). Remote egress lives
-  only in skybox-egress, and only skybox-bridge may depend on it; skybox-cli,
-  skybox-mcp and skybox-policy stay free of egress, and skybox-mcp and
-  skybox-policy stay free of Command/network I/O (D14). The product version
+  skybox-bridge only, with fixed validated verbs (open_pr, edit_pr,
+  list_issues, get_issue, create_issue), argv-only execution, the host-only
+  recorded export allowlist re-read every call, the host-recorded
+  remote.origin.url snapshot checked every call, PR updates gated by
+  bridge-push provenance or explicit durable `skybox allow-pr` grants, and
+  socket-only exposure; the same-uid SO_PEERCRED limitation under keep-id is
+  accepted. Never add gh_api/git(args) or a shell to the bridge (D12, D21, D22,
+  D24). Remote egress lives only in skybox-egress, and only skybox-bridge may
+  depend on it; skybox-cli, skybox-mcp, skybox-policy and skybox-state stay free
+  of egress, and skybox-mcp, skybox-policy and skybox-state stay free of
+  Command/network I/O (D14). The product version
   lives in root Cargo.toml's [workspace.package].version; packaging/PKGBUILD
   derives pkgver and owns only pkgrel (D17). Shell commands in docs must be
   valid nushell: no backslash line continuations, no &&/||; use $env.NAME for
