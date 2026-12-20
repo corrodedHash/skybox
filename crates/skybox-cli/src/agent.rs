@@ -108,20 +108,7 @@ impl AgentLayer {
         // been initialized yet, so existing per-session credentials can seed
         // it, while a present snapshot (including `[]`) is authoritative.
         match fs::symlink_metadata(&self.credentials_file) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(format!(
-                        "{} must not be a symlink",
-                        self.credentials_file.display()
-                    ));
-                }
-                if !metadata.is_file() {
-                    return Err(format!(
-                        "{} is not a regular file",
-                        self.credentials_file.display()
-                    ));
-                }
-            }
+            Ok(_) => crate::session::check_regular_file(&self.credentials_file)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(format!(

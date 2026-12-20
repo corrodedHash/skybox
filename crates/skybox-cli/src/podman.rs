@@ -84,7 +84,10 @@ pub struct ContainerSpec {
     /// Host scratch directory mounted at `<home>/.local/share/opencode` for a
     /// standalone `skybox opencode auth ...` one-off container, so its
     /// OpenCode V2 credential database survives across the import, command,
-    /// and export invocations that share the scratch mount.
+    /// and export invocations that share the scratch mount. One-off-only and
+    /// intentionally excluded from `spec_fingerprint`: one-off containers are
+    /// never reused, so the scratch path need not invalidate a persistent
+    /// container's config label.
     pub opencode_data_dir: Option<PathBuf>,
     /// Host per-session runtime directory mounted at `/run/skybox` read-only;
     /// it contains only the bridge socket.
@@ -132,7 +135,6 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.shared.auth_file));
     hash_path(&mut hasher, Some(&spec.shared.credentials_dir));
     hash_path(&mut hasher, Some(&spec.shared.agents_md));
-    hash_path(&mut hasher, spec.opencode_data_dir.as_deref());
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
     hex::encode(hasher.finalize())
@@ -476,7 +478,7 @@ pub fn prepare_image(
                 }
                 Err(error) => {
                     eprintln!("skybox: could not run podman build: {error}");
-                    Err(127)
+                    Err(spawn_exit_code(&error))
                 }
             }
         }
@@ -504,7 +506,7 @@ pub fn prepare_image(
                 }
                 Err(error) => {
                     eprintln!("skybox: could not run podman pull: {error}");
-                    Err(127)
+                    Err(spawn_exit_code(&error))
                 }
             }
         }
@@ -586,6 +588,16 @@ pub fn inspect_container(podman: &Path, name: &str) -> Result<Option<ContainerIn
     Ok(Some(ContainerInfo { running, labels }))
 }
 
+/// Map a failure to spawn `podman` to the CLI exit code: 127 when the binary
+/// is missing, 1 otherwise.
+pub fn spawn_exit_code(error: &std::io::Error) -> i32 {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        127
+    } else {
+        1
+    }
+}
+
 fn run_status(podman: &Path, args: &[&str], failure: &str) -> Result<(), i32> {
     match Command::new(podman)
         .args(args)
@@ -599,7 +611,7 @@ fn run_status(podman: &Path, args: &[&str], failure: &str) -> Result<(), i32> {
         }
         Err(error) => {
             eprintln!("skybox: could not run podman: {error}");
-            Err(127)
+            Err(spawn_exit_code(&error))
         }
     }
 }
@@ -670,7 +682,7 @@ pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> 
         }
         Err(error) => {
             eprintln!("skybox: could not run podman: {error}");
-            Err(127)
+            Err(spawn_exit_code(&error))
         }
     }
 }

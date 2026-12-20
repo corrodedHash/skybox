@@ -267,9 +267,10 @@ credentials absent from or different from the snapshot are removed with
 entries are imported with `opencode auth import <snapshot>`. This is needed
 because `auth import` only adds missing ids and skips existing ones, so
 import-only syncing would keep logged-out, switched, or refreshed credentials
-stale in other sessions. After a successful chat or credential-changing
-command the session's `auth export` is written back to the snapshot atomically
-(private `0600`, sibling temp file plus rename).
+stale in other sessions. After the chat TUI exits (even with a signal, since a
+login may have completed first) or after a successful credential-changing
+command, the session's `auth export` is written back to the snapshot atomically
+(private `0600`, unique sibling temp file plus rename).
 
 A missing snapshot means first use or upgrade from 2.0.0: the launcher leaves
 existing per-session credentials alone and seeds the snapshot after the next
@@ -676,9 +677,9 @@ remove or weaken the decisions above.
 - Credential sync: before the chat TUI and before `skybox opencode auth …`
   commands, the launcher reconciles the session database with the shared V2
   snapshot (logout stale/changed ids, import missing shared entries) and after
-  a successful chat or credential-changing command exports back to the
-  snapshot through a sibling temp file and rename. Sync failures warn and skip
-  the post-export; corrupt snapshots warn and are preserved.
+  the chat exits or a successful credential-changing command exports back to
+  the snapshot through a unique sibling temp file and rename. Sync failures
+  warn and skip the post-export; corrupt snapshots warn and are preserved.
 - `skybox opencode <args>` initializes the same shared layer. If the current
   directory belongs to a known session whose matching container is running, it
   runs `podman exec --interactive [--tty] --workdir <current-canonical-path>

@@ -78,8 +78,12 @@ impl Paths {
         self.state_home.join("skybox/sessions")
     }
 
+    pub fn runtime_root(&self) -> PathBuf {
+        self.runtime_home.join("skybox")
+    }
+
     pub fn sessions_runtime_root(&self) -> PathBuf {
-        self.runtime_home.join("skybox/sessions")
+        self.runtime_root().join("sessions")
     }
 
     pub fn session_data_dir(&self, session_id: &str) -> PathBuf {

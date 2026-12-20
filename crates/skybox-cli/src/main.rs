@@ -12,19 +12,20 @@
 mod agent;
 mod bridge;
 mod config;
+mod credentials;
 mod paths;
 mod podman;
 mod preflight;
 mod session;
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use agent::AgentLayer;
 use config::Config;
+use credentials::{AuthSync, CredentialSync, CredentialTarget, ScratchOpencodeData};
 use paths::{canonical_project, session_id, validate_project_path, Paths};
 use podman::{ContainerSpec, SharedLayer};
 use session::{BridgeState, SessionRecord};
@@ -218,11 +219,7 @@ fn vm_command(args: &[OsString]) -> Result<(), i32> {
     }
     let error = command.exec();
     eprintln!("skybox: could not run {}: {error}", binary.display());
-    Err(if error.kind() == io::ErrorKind::NotFound {
-        127
-    } else {
-        1
-    })
+    Err(podman::spawn_exit_code(&error))
 }
 
 // ---------------------------------------------------------------------------
@@ -585,7 +582,7 @@ fn session_spec(
     }
 }
 
-fn ignore_terminal_interrupts() {
+pub(crate) fn ignore_terminal_interrupts() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -606,11 +603,7 @@ fn run_chat(podman: &Path, container_name: &str) -> Result<(), i32> {
         Ok(child) => child,
         Err(error) => {
             eprintln!("skybox: could not run podman exec: {error}");
-            return Err(if error.kind() == io::ErrorKind::NotFound {
-                127
-            } else {
-                1
-            });
+            return Err(podman::spawn_exit_code(&error));
         }
     };
     ignore_terminal_interrupts();
@@ -624,271 +617,8 @@ fn run_chat(podman: &Path, container_name: &str) -> Result<(), i32> {
     }
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
+pub(crate) fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
-}
-
-// ---------------------------------------------------------------------------
-// Shared OpenCode credential sync
-// ---------------------------------------------------------------------------
-
-/// What an `opencode` invocation can do to provider credentials. OpenCode V2
-/// stores credentials in the per-session sqlite database, so the launcher
-/// pulls the shared `auth export` snapshot before invocations that can read
-/// credentials and pushes the session's credentials back afterwards when the
-/// invocation can change them.
-struct AuthSync {
-    export: bool,
-}
-
-/// Credential-affecting `opencode` invocations: `auth <subcommand>` without
-/// help/version flags. Only mutating auth subcommands export back to the
-/// shared layer.
-fn auth_sync(args: &[OsString]) -> Option<AuthSync> {
-    if args.first().and_then(|arg| arg.to_str()) != Some("auth") {
-        return None;
-    }
-    if args
-        .iter()
-        .any(|arg| matches!(arg.to_str(), Some("--help" | "-h" | "--version" | "-v")))
-    {
-        return None;
-    }
-    let export = matches!(
-        args.get(1).and_then(|arg| arg.to_str()),
-        Some("login" | "logout" | "import" | "switch")
-    );
-    Some(AuthSync { export })
-}
-
-/// Where credential sync commands run: inside a running session container, or
-/// in a one-off container built from `spec`.
-enum CredentialTarget<'a> {
-    Exec {
-        podman: &'a Path,
-        container: &'a str,
-        workdir: &'a Path,
-    },
-    OneOff {
-        podman: &'a Path,
-        spec: &'a ContainerSpec,
-    },
-}
-
-impl CredentialTarget<'_> {
-    fn command(&self, args: &[OsString], tty: bool) -> Command {
-        match self {
-            CredentialTarget::Exec {
-                podman,
-                container,
-                workdir,
-            } => podman::exec_command(podman, container, workdir, args, tty),
-            CredentialTarget::OneOff { podman, spec } => {
-                podman::one_off_command(podman, spec, args, tty)
-            }
-        }
-    }
-}
-
-/// Parse and validate the JSON array printed by `opencode auth export`.
-fn parse_credentials(text: &str) -> Result<Vec<serde_json::Value>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|error| format!("is not valid JSON: {error}"))?;
-    let Some(items) = value.as_array() else {
-        return Err("is not a JSON array printed by `opencode auth export`".to_owned());
-    };
-    for (index, item) in items.iter().enumerate() {
-        let has_id = item
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| !id.is_empty());
-        let has_integration = item
-            .get("integrationID")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| !id.is_empty());
-        if !has_id || !has_integration {
-            return Err(format!(
-                "credential at index {index} has no id/integrationID"
-            ));
-        }
-    }
-    Ok(items.clone())
-}
-
-/// Read the shared snapshot. `Ok(None)` means the snapshot has never been
-/// written (first use or upgrade from a layout without shared V2 creds);
-/// a present snapshot, even `[]`, is authoritative.
-fn read_shared_credentials(path: &Path) -> Result<Option<Vec<serde_json::Value>>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
-    };
-    parse_credentials(&text)
-        .map(Some)
-        .map_err(|error| format!("{} {error}", path.display()))
-}
-
-fn stderr_excerpt(output: &std::process::Output) -> String {
-    let text = String::from_utf8_lossy(&output.stderr);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        format!("exit {}", output.status.code().unwrap_or(1))
-    } else {
-        trimmed.lines().take(4).collect::<Vec<_>>().join(" | ")
-    }
-}
-
-fn run_auth_command(
-    target: &CredentialTarget,
-    args: &[OsString],
-    label: &str,
-) -> Result<std::process::Output, String> {
-    let output = target
-        .command(args, false)
-        .output()
-        .map_err(|error| format!("could not run podman: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "`opencode {label}` failed: {}",
-            stderr_excerpt(&output)
-        ));
-    }
-    Ok(output)
-}
-
-fn export_session_credentials(
-    target: &CredentialTarget,
-) -> Result<(String, Vec<serde_json::Value>), String> {
-    let args = [OsString::from("auth"), OsString::from("export")];
-    let output = run_auth_command(target, &args, "auth export")?;
-    let text = String::from_utf8(output.stdout)
-        .map_err(|_| "`opencode auth export` output is not UTF-8".to_owned())?;
-    let items =
-        parse_credentials(&text).map_err(|error| format!("`opencode auth export` {error}"))?;
-    Ok((text, items))
-}
-
-fn export_shared_credentials(
-    target: &CredentialTarget,
-    credentials_file: &Path,
-) -> Result<(), String> {
-    let (text, _) = export_session_credentials(target)?;
-    let mut content = text.trim_end().to_owned();
-    content.push('\n');
-    session::replace_private_file(credentials_file, content.as_bytes())
-}
-
-/// Make the session's credential database match the shared snapshot before an
-/// invocation: `auth import` only adds missing ids and skips existing ones, so
-/// stale, changed, switched or logged-out session entries are removed with
-/// `auth logout <integrationID> <credentialID>` first and missing/updated ones
-/// are then imported. A missing snapshot is left alone so existing session
-/// credentials can be exported into it on first use.
-fn reconcile_shared_credentials(
-    target: &CredentialTarget,
-    credentials_file: &Path,
-    container_home: &Path,
-) -> Result<(), String> {
-    let Some(shared) = read_shared_credentials(credentials_file)? else {
-        return Ok(());
-    };
-    let (_, session) = export_session_credentials(target)?;
-    for credential in &session {
-        if shared.contains(credential) {
-            continue;
-        }
-        let id = credential["id"]
-            .as_str()
-            .ok_or_else(|| "session credential has no id".to_owned())?;
-        let integration = credential["integrationID"]
-            .as_str()
-            .ok_or_else(|| "session credential has no integrationID".to_owned())?;
-        let args = [
-            OsString::from("auth"),
-            OsString::from("logout"),
-            OsString::from(integration),
-            OsString::from(id),
-        ];
-        run_auth_command(target, &args, "auth logout")?;
-    }
-    let needs_import = shared
-        .iter()
-        .any(|credential| !session.contains(credential));
-    if needs_import && !shared.is_empty() {
-        let container_path =
-            container_home.join(".local/share/opencode/credentials/credentials.json");
-        let args = [
-            OsString::from("auth"),
-            OsString::from("import"),
-            container_path.into_os_string(),
-        ];
-        run_auth_command(target, &args, "auth import")?;
-    }
-    Ok(())
-}
-
-/// Reconcile the shared snapshot before an invocation. Returns false when the
-/// sync failed, in which case the caller must not export back (that could
-/// replace the shared snapshot with an un-reconciled session database).
-fn sync_shared_credentials_before(
-    target: &CredentialTarget,
-    credentials_file: &Path,
-    container_home: &Path,
-) -> bool {
-    match reconcile_shared_credentials(target, credentials_file, container_home) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("skybox: warning: could not sync shared OpenCode credentials: {error}");
-            false
-        }
-    }
-}
-
-fn sync_shared_credentials_after(target: &CredentialTarget, credentials_file: &Path) {
-    if let Err(error) = export_shared_credentials(target, credentials_file) {
-        eprintln!(
-            "skybox: warning: could not save OpenCode credentials to the shared layer: {error}"
-        );
-    }
-}
-
-/// Scratch `~/.local/share/opencode` for a standalone one-off credential
-/// invocation: OpenCode V2's credential database must survive the import,
-/// command, and export container runs, and is removed afterwards.
-struct ScratchOpencodeData {
-    root: PathBuf,
-    opencode: PathBuf,
-}
-
-impl ScratchOpencodeData {
-    fn create(paths: &Paths) -> Result<Self, String> {
-        let root = paths.runtime_home.join(format!(
-            "skybox/auth-{}",
-            rustix::process::getpid().as_raw_pid()
-        ));
-        session::ensure_private_dir(&paths.runtime_home)?;
-        if let Ok(metadata) = fs::symlink_metadata(&root) {
-            if !metadata.is_dir() {
-                return Err(format!("{} is not a directory", root.display()));
-            }
-            fs::remove_dir_all(&root)
-                .map_err(|error| format!("could not clear {}: {error}", root.display()))?;
-        }
-        let opencode = root.join("opencode");
-        session::ensure_private_dir(&root)?;
-        session::ensure_private_dir(&opencode)?;
-        // Nested shared credential mounts need targets inside the bind mount.
-        session::ensure_private_file(&opencode.join("auth.json"), "")?;
-        session::ensure_private_dir(&opencode.join("credentials"))?;
-        Ok(Self { root, opencode })
-    }
-}
-
-impl Drop for ScratchOpencodeData {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,13 +759,8 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         workdir: &project,
     };
     let container_home = data_dir.join("home");
-    let imported =
-        sync_shared_credentials_before(&target, &layer.credentials_file, &container_home);
-    let result = run_chat(&podman, &record.container_name);
-    if imported {
-        sync_shared_credentials_after(&target, &layer.credentials_file);
-    }
-    result
+    CredentialSync::new(target, &layer.credentials_file, &container_home)
+        .run_chat(|| run_chat(&podman, &record.container_name))
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,6 +847,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     let images_dir = podman::images_dir();
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let layer = AgentLayer::for_paths(&paths);
+    let auth = AuthSync::for_args(args);
 
     if let Some(record) = &record_opt {
         let expected_ref = podman::plan_image(&config, &effective_image, &images_dir, version)
@@ -1146,44 +872,21 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             })?;
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();
-            if let Some(sync) = auth_sync(args) {
+            if auth != AuthSync::None {
                 let target = CredentialTarget::Exec {
                     podman: &podman,
                     container: &record.container_name,
                     workdir: &project,
                 };
                 let session_home = paths.session_data_dir(&record.session_id).join("home");
-                let imported =
-                    sync_shared_credentials_before(&target, &layer.credentials_file, &session_home);
-                let status = match target.command(args, tty).status() {
-                    Ok(status) => status,
-                    Err(error) => {
-                        eprintln!("skybox: could not run podman: {error}");
-                        return Err(if error.kind() == io::ErrorKind::NotFound {
-                            127
-                        } else {
-                            1
-                        });
-                    }
-                };
-                if sync.export && imported && status.success() {
-                    sync_shared_credentials_after(&target, &layer.credentials_file);
-                }
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(exit_code(status).max(1))
-                };
+                return CredentialSync::new(target, &layer.credentials_file, &session_home)
+                    .run_auth(args, tty, auth);
             }
             let mut command =
                 podman::exec_command(&podman, &record.container_name, &project, args, tty);
             let error = command.exec();
             eprintln!("skybox: could not run podman: {error}");
-            return Err(if error.kind() == io::ErrorKind::NotFound {
-                127
-            } else {
-                1
-            });
+            return Err(podman::spawn_exit_code(&error));
         }
     }
 
@@ -1242,7 +945,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         },
     };
 
-    if let Some(sync) = auth_sync(args) {
+    if auth != AuthSync::None {
         let scratch = if known_record {
             None
         } else {
@@ -1256,35 +959,16 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         };
         let mut spec = spec;
         if let Some(scratch) = &scratch {
-            spec.opencode_data_dir = Some(scratch.opencode.clone());
+            spec.opencode_data_dir = Some(scratch.opencode());
         }
         let target = CredentialTarget::OneOff {
             podman: &podman,
             spec: &spec,
         };
-        let container_home = spec.home.clone();
-        let imported =
-            sync_shared_credentials_before(&target, &layer.credentials_file, &container_home);
-        let status = match target.command(args, tty).status() {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("skybox: could not run podman: {error}");
-                return Err(if error.kind() == io::ErrorKind::NotFound {
-                    127
-                } else {
-                    1
-                });
-            }
-        };
-        if sync.export && imported && status.success() {
-            sync_shared_credentials_after(&target, &layer.credentials_file);
-        }
+        let result = CredentialSync::new(target, &layer.credentials_file, &spec.home)
+            .run_auth(args, tty, auth);
         drop(scratch);
-        return if status.success() {
-            Ok(())
-        } else {
-            Err(exit_code(status).max(1))
-        };
+        return result;
     }
 
     let _ = io::stdout().flush();
@@ -1292,11 +976,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     let mut command = podman::one_off_command(&podman, &spec, args, tty);
     let error = command.exec();
     eprintln!("skybox: could not run podman: {error}");
-    Err(if error.kind() == io::ErrorKind::NotFound {
-        127
-    } else {
-        1
-    })
+    Err(podman::spawn_exit_code(&error))
 }
 
 #[cfg(test)]

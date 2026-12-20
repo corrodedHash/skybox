@@ -425,6 +425,10 @@ exit 0
     }
 }
 
+const CREDENTIAL_SHARED: &str = r#"[{"id":"cred_shared","integrationID":"anthropic","label":"shared","active":true,"value":{"type":"key","key":"shared-key"}}]"#;
+const CREDENTIAL_STALE: &str = r#"[{"id":"cred_stale","integrationID":"openai","label":"stale","active":true,"value":{"type":"key","key":"stale-key"}}]"#;
+const CREDENTIAL_FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
+
 fn chmod(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -1150,14 +1154,11 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
 
 #[test]
 fn chat_launch_reconciles_shared_credentials_before_tui_and_exports_after() {
-    const SHARED: &str = r#"[{"id":"cred_shared","integrationID":"anthropic","label":"shared","active":true,"value":{"type":"key","key":"shared-key"}}]"#;
-    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
-
     let env = FakeEnv::new();
     let project = env.project("app");
     assert_ok(&env.skybox(&project, &[]));
     let (id, data_dir, _, _) = env.session_dirs(&project);
-    env.write_shared_credentials(&format!("{SHARED}\n"));
+    env.write_shared_credentials(&format!("{CREDENTIAL_SHARED}\n"));
     env.reset_auth_export_count();
 
     let before = env.podman_invocations().len();
@@ -1166,7 +1167,7 @@ fn chat_launch_reconciles_shared_credentials_before_tui_and_exports_after() {
         &[],
         &[
             ("FAKE_PODMAN_AUTH_EXPORT_INITIAL", "[]"),
-            ("FAKE_PODMAN_AUTH_EXPORT", FINAL),
+            ("FAKE_PODMAN_AUTH_EXPORT", CREDENTIAL_FINAL),
         ],
     );
     assert_ok(&output);
@@ -1216,7 +1217,7 @@ fn chat_launch_reconciles_shared_credentials_before_tui_and_exports_after() {
     assert_eq!(chat.last().map(String::as_str), Some("opencode"));
     assert_eq!(
         fs::read_to_string(env.credentials_file()).unwrap(),
-        format!("{FINAL}\n")
+        format!("{CREDENTIAL_FINAL}\n")
     );
     assert_eq!(
         fs::metadata(env.credentials_file())
@@ -1230,15 +1231,11 @@ fn chat_launch_reconciles_shared_credentials_before_tui_and_exports_after() {
 
 #[test]
 fn running_session_auth_command_reconciles_snapshot_and_exports_changes() {
-    const SHARED: &str = r#"[{"id":"cred_shared","integrationID":"anthropic","label":"shared","active":true,"value":{"type":"key","key":"shared-key"}}]"#;
-    const STALE: &str = r#"[{"id":"cred_stale","integrationID":"openai","label":"stale","active":true,"value":{"type":"key","key":"stale-key"}}]"#;
-    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
-
     let env = FakeEnv::new();
     let project = env.project("app");
     assert_ok(&env.skybox(&project, &[]));
     let (_, data_dir, _, _) = env.session_dirs(&project);
-    env.write_shared_credentials(&format!("{SHARED}\n"));
+    env.write_shared_credentials(&format!("{CREDENTIAL_SHARED}\n"));
     env.reset_auth_export_count();
 
     let before = env.podman_invocations().len();
@@ -1246,8 +1243,8 @@ fn running_session_auth_command_reconciles_snapshot_and_exports_changes() {
         &project,
         &["opencode", "auth", "login"],
         &[
-            ("FAKE_PODMAN_AUTH_EXPORT_INITIAL", STALE),
-            ("FAKE_PODMAN_AUTH_EXPORT", FINAL),
+            ("FAKE_PODMAN_AUTH_EXPORT_INITIAL", CREDENTIAL_STALE),
+            ("FAKE_PODMAN_AUTH_EXPORT", CREDENTIAL_FINAL),
         ],
     );
     assert_ok(&output);
@@ -1273,14 +1270,12 @@ fn running_session_auth_command_reconciles_snapshot_and_exports_changes() {
     );
     assert_eq!(
         fs::read_to_string(env.credentials_file()).unwrap(),
-        format!("{FINAL}\n")
+        format!("{CREDENTIAL_FINAL}\n")
     );
 }
 
 #[test]
 fn empty_shared_snapshot_is_authoritative_for_session_credentials() {
-    const STALE: &str = r#"[{"id":"cred_stale","integrationID":"openai","label":"stale","active":true,"value":{"type":"key","key":"stale-key"}}]"#;
-
     let env = FakeEnv::new();
     let project = env.project("app");
     assert_ok(&env.skybox(&project, &[]));
@@ -1291,7 +1286,7 @@ fn empty_shared_snapshot_is_authoritative_for_session_credentials() {
     let output = env.skybox_env(
         &project,
         &["opencode", "auth", "list"],
-        &[("FAKE_PODMAN_AUTH_EXPORT", STALE)],
+        &[("FAKE_PODMAN_AUTH_EXPORT", CREDENTIAL_STALE)],
     );
     assert_ok(&output);
     let commands = env.opencode_commands_since(before);
@@ -1313,12 +1308,9 @@ fn empty_shared_snapshot_is_authoritative_for_session_credentials() {
 
 #[test]
 fn one_off_auth_login_uses_private_scratch_data_dir_and_shared_credentials() {
-    const SHARED: &str = r#"[{"id":"cred_shared","integrationID":"anthropic","label":"shared","active":true,"value":{"type":"key","key":"shared-key"}}]"#;
-    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
-
     let env = FakeEnv::new();
     let standalone = env.project("standalone");
-    env.write_shared_credentials(&format!("{SHARED}\n"));
+    env.write_shared_credentials(&format!("{CREDENTIAL_SHARED}\n"));
     env.reset_auth_export_count();
 
     let before = env.podman_invocations().len();
@@ -1327,7 +1319,7 @@ fn one_off_auth_login_uses_private_scratch_data_dir_and_shared_credentials() {
         &["opencode", "auth", "login"],
         &[
             ("FAKE_PODMAN_AUTH_EXPORT_INITIAL", "[]"),
-            ("FAKE_PODMAN_AUTH_EXPORT", FINAL),
+            ("FAKE_PODMAN_AUTH_EXPORT", CREDENTIAL_FINAL),
         ],
     );
     assert_ok(&output);
@@ -1390,19 +1382,21 @@ fn one_off_auth_login_uses_private_scratch_data_dir_and_shared_credentials() {
     );
     assert_eq!(
         fs::read_to_string(env.credentials_file()).unwrap(),
-        format!("{FINAL}\n")
+        format!("{CREDENTIAL_FINAL}\n")
     );
     assert_eq!(session::list_count(&env.state), 0);
 }
 
 #[test]
 fn corrupt_shared_credentials_warn_and_are_not_overwritten() {
-    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
-
     let env = FakeEnv::new();
     let project = env.project("app");
     env.write_shared_credentials("not json\n");
-    let output = env.skybox_env(&project, &[], &[("FAKE_PODMAN_AUTH_EXPORT", FINAL)]);
+    let output = env.skybox_env(
+        &project,
+        &[],
+        &[("FAKE_PODMAN_AUTH_EXPORT", CREDENTIAL_FINAL)],
+    );
     assert_ok(&output);
     let error = stderr(&output);
     assert!(
