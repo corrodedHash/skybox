@@ -189,10 +189,12 @@ the Arch-only package revision.
 - **PRs do not bump versions.** Use conventional commit subjects (`feat:`,
   `fix:`, `feat!:`) and leave `[workspace.package].version` and `pkgrel`
   untouched. After merges land on `main`, `mise run release` runs `cog bump
-  --auto` (configured in `cog.toml`): it derives the next SemVer version from
-  commits since the last `vX.Y.Z` tag, updates `Cargo.toml` and `Cargo.lock`,
-  commits the bump, and creates the `vX.Y.Z` tag. Push the commit and tag with
-  `git push --follow-tags`. The commit message is the release note.
+  --auto --annotated 'Release v{{ version }}'` (configured in `cog.toml`): it
+  derives the next SemVer version from commits since the last `vX.Y.Z` tag,
+  updates `Cargo.toml` and `Cargo.lock`, commits the bump, and creates the
+  annotated `vX.Y.Z` tag. Push the commit and tag with `git push --follow-tags`.
+  Tags are unsigned — unfortunately cocogitto 7.0.0 cannot sign tags. The commit
+  message is the release note.
 - **Packaging stays manual.** The version bump does not touch
   `packaging/PKGBUILD`; reset `pkgrel` to 1 for a new product version and
   refresh `sha256sums` by hand. A **packaging-only change** (dependencies,

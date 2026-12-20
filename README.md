@@ -1012,13 +1012,19 @@ mise run release
 git push --follow-tags
 ```
 
-`mise run release` runs `cog bump --auto` with cocogitto configured by
-`cog.toml`. It updates `[workspace.package].version` in `Cargo.toml`, refreshes
-`Cargo.lock`, commits the bump, and creates the `vX.Y.Z` tag. A breaking commit
-(`fix!:`, `feat!:`, or a `BREAKING CHANGE:` footer) bumps the major version; a
-`feat:` bumps minor; a `fix:` bumps patch. The first run needs a baseline tag
-for the version already shipped: with 2.2.0 in `Cargo.toml`, create
-`git tag v2.2.0 7aa75f3` once before bumping.
+`mise run release` runs `cog bump --auto --annotated 'Release v{{ version }}'` with
+cocogitto configured by `cog.toml`. It updates `[workspace.package].version` in
+`Cargo.toml`, refreshes `Cargo.lock`, commits the bump, and creates the annotated
+`vX.Y.Z` tag (so `git push --follow-tags` pushes it). A breaking commit (`fix!:`,
+`feat!:`, or a `BREAKING CHANGE:` footer) bumps the major version; a `feat:`
+bumps minor; a `fix:` bumps patch. The first run needs a baseline tag for the
+version already shipped: with 2.2.0 in `Cargo.toml`, create
+`git tag -a v2.2.0 7aa75f3 -m "Release v2.2.0"` once before bumping.
+
+Release tags are annotated but **not signed**: unfortunately cocogitto 7.0.0
+creates tags via libgit2 and has no tag-signing support, so signed release tags
+are not available in this local flow (signing would need a manual re-tag step
+before pushing).
 
 Packaging is separate and manual: `cog bump` does not touch `packaging/PKGBUILD`.
 Reset `pkgrel` to 1 for a new product version and refresh `sha256sums` by hand.
