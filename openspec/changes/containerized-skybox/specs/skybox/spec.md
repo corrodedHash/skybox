@@ -42,6 +42,10 @@ The system SHALL provide `skybox opencode <args>` as the explicit CLI for agent-
 - **WHEN** the user runs `skybox opencode auth login`, `skybox opencode mcp add ...`, or another agent-side command
 - **THEN** the command runs inside the agent container context with the session home and shared agent configuration paths, and reads or writes the agent's shared configuration and credentials rather than the human's host home.
 
+#### Scenario: Credential commands share OpenCode V2 credentials
+- **WHEN** the user runs `skybox opencode auth login`, `auth logout`, `auth import`, or `auth switch` in a known or unknown project directory
+- **THEN** the command reconciles the session or one-off credential database with the shared V2 snapshot before it runs and, after success, exports the resulting credentials back to the shared snapshot. A one-off container uses a private scratch data directory with `HOME=/home/agent` and the shared mounts, so credentials persist in the shared layer instead of being discarded with the container.
+
 #### Scenario: Agent-side CLI works with the service stopped
 - **WHEN** the user runs `skybox opencode --help` while no session container is running
 - **THEN** the command still runs in a container context without requiring a running chat session container.

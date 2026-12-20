@@ -230,19 +230,64 @@ location.
 Keep `$XDG_DATA_HOME/skybox/agent/` as a shared per-user layer separate from
 per-session state. It holds OpenCode configuration and MCP registration (for
 example under `config/opencode/`, mounted over the container's
-`$HOME/.config/opencode/`), provider authentication (the auth file OpenCode
-expects), and a global `AGENTS.md` applied to every session. The launcher
-mounts the shared config/auth paths into each session at the paths OpenCode
-expects, while per-session histories, caches, and worktrees remain in the
-session `home/`/`worktrees/` tree. Project `AGENTS.md` files stay in each
-project tree. `skybox opencode` edits this shared layer; `skybox opencode` does
-not require a running session container.
+`$HOME/.config/opencode/`), legacy OpenCode V1 provider auth
+(`opencode/auth.json`), the OpenCode V2 credential snapshot
+(`opencode/credentials/credentials.json`), and a global `AGENTS.md` applied to
+every session. The launcher mounts the shared config/auth paths into each
+session at the paths OpenCode expects, while per-session histories, caches,
+databases, and worktrees remain in the session `home/`/`worktrees/` tree.
+Project `AGENTS.md` files stay in each project tree. `skybox opencode` edits
+this shared layer; `skybox opencode` does not require a running session
+container.
 
 Prefer mounting the global `AGENTS.md` read-only into sessions so a session
-cannot silently rewrite instructions for future projects; config and auth stay
-writable so login and MCP registration persist. The implementation verifies
-the exact global instruction/auth paths against the OpenCode version in the
-built-in image and keeps the layout documented.
+cannot silently rewrite instructions for future projects; config and legacy
+auth stay writable so MCP registration and V1 migration persist. The
+implementation verifies the exact global instruction/auth paths against the
+OpenCode version in the built-in image and keeps the layout documented.
+
+OpenCode V2 (2.6.x in the built-in image) keeps provider credentials in its
+per-session SQLite database (`$XDG_DATA_HOME/opencode/opencode.db`, table
+`credential`), not in `auth.json`; `auth.json` is read only by a one-time
+database migration. Sharing just the auth file therefore made a login appear to
+vanish. The shared V2 snapshot is the JSON array printed by
+`opencode auth export`, mounted read-only through its directory at
+`<session-home>/.local/share/opencode/credentials`. The directory mount (not a
+single-file mount) is deliberate: the launcher atomically replaces the
+snapshot on the host, and a directory bind mount sees the replacement in
+already-running containers, whereas a single-file bind mount stays pinned to
+the old inode.
+
+The launcher synchronizes credentials around invocations that can read or
+change them: the `skybox` chat launch (before the TUI, after it exits) and
+`skybox opencode auth login|logout|import|switch` (after success). When the
+snapshot exists, the session database is reconciled to it first: session
+credentials absent from or different from the snapshot are removed with
+`opencode auth logout <integrationID> <credentialID>`, then missing snapshot
+entries are imported with `opencode auth import <snapshot>`. This is needed
+because `auth import` only adds missing ids and skips existing ones, so
+import-only syncing would keep logged-out, switched, or refreshed credentials
+stale in other sessions. After a successful chat or credential-changing
+command the session's `auth export` is written back to the snapshot atomically
+(private `0600`, sibling temp file plus rename).
+
+A missing snapshot means first use or upgrade from 2.0.0: the launcher leaves
+existing per-session credentials alone and seeds the snapshot after the next
+chat or credential-changing command. A present snapshot, including `[]`, is
+authoritative, so logging out of the last account propagates instead of being
+resurrected from another session. A corrupt snapshot produces a warning and is
+not overwritten by an un-reconciled session. Synchronization failures are
+best-effort warnings: the invocation still runs, but the launcher skips the
+post-export so it cannot replace a good snapshot with un-reconciled state.
+
+For a one-off `skybox opencode auth ...` container outside a known session, the
+V2 database would otherwise live only in the disposable container. The
+launcher creates a private scratch `~/.local/share/opencode` directory under
+`$XDG_RUNTIME_DIR/skybox/auth-<pid>`, mounts it at
+`/home/agent/.local/share/opencode`, and runs the pre-sync, command, and
+post-export as separate argv-only `podman run --rm` invocations sharing that
+mount; the directory is removed afterwards. A known session uses its session
+home instead, so its database persists per session. No `sh -c` wrapper is used.
 
 **Alternatives considered:**
 
@@ -251,14 +296,28 @@ built-in image and keeps the layout documented.
 - **Mount the human's real `~/.config/opencode` or host home.** Exposes host
   home/credentials and lets containerized config affect host OpenCode
   unexpectedly; rejected.
-- **Share the whole OpenCode data directory across sessions.** Mixes session
-  histories and caches between projects and breaks the per-session state rule;
-  rejected. Only auth/config/global instructions are shared.
+- **Share the whole OpenCode data directory or database across sessions.**
+  Mixes session histories and caches between projects, breaks the per-session
+  state rule, and risks SQLite contention; rejected. Only the credential
+  snapshot, config, legacy auth, and global instructions are shared.
+- **Repurpose `auth.json` as the V2 store.** OpenCode V2 imports it only once
+  per database and then uses SQLite; writing exported credentials there would
+  not be read again; rejected.
+- **Mount the snapshot as a single file.** Host-side atomic replacement leaves
+  running containers bound to the old inode, so updates would not appear until
+  container recreation; rejected in favour of a read-only directory mount.
+- **Import-only additive sync.** `auth import` skips existing credential ids,
+  so logouts, account switches, and refreshed values would not propagate;
+  rejected in favour of logout-then-import reconciliation.
+- **Wrap import/command/export in one `sh -c` one-off container.** Violates the
+  argv-only/no-shell norm and complicates quoting; rejected in favour of
+  separate invocations sharing a scratch data mount.
 - **Put agent config in the project tree.** Leaks credentials into projects
   and shares them with VCS; rejected.
 
-**Reopen if:** OpenCode introduces per-project config isolation, requires a
-different auth store, or the shared layer needs per-image config variants.
+**Reopen if:** OpenCode introduces per-project config isolation, a supported
+shared credential store, a different auth store/export format, or stops
+accepting the exported array for `auth import`.
 
 ### 5. Images, tooling, and configuration
 
@@ -565,18 +624,23 @@ remove or weaken the decisions above.
   `HOME` is required.
 - **Directory layout:**
   - Data: `<data-home>/skybox/sessions/<id>/{home,worktrees}`; session
-    `home/.config/opencode`, `home/.local/share/opencode/auth.json` mount-target
-    placeholders are created too.
-  - Shared agent: `<data-home>/skybox/agent/{config/opencode,opencode/auth.json}`.
+    `home/.config/opencode`, `home/.local/share/opencode/auth.json` and
+    `home/.local/share/opencode/credentials` mount-target placeholders are
+    created too.
+  - Shared agent:
+    `<data-home>/skybox/agent/{config/opencode,opencode/auth.json,opencode/credentials}`;
+    the `credentials/credentials.json` snapshot is created on the first
+    credential export (absence means "not initialized yet").
   - Host-only state: `<state-home>/skybox/sessions/<id>/` with `record.json`,
     `origins/<export-name>`, `audit.log`, `bridge.log`, `bridge.pid`.
   - Runtime: `<runtime-home>/skybox/sessions/<id>/bridge.sock`.
   - User config: `<config-home>/skybox/config.json`.
-- **Privacy/robustness:** private dirs are `0700`, record/auth/AGENTS/origin/pid/
-  log/socket files are `0600`; `ensure_private_dir`/`ensure_private_file` reject
-  symlinks and foreign-owned leaves; `record.json` is written atomically via
-  `record.json.tmp` + rename; listing skips directories without a record but
-  refuses corrupt records or a `session_id`/directory mismatch.
+- **Privacy/robustness:** private dirs are `0700`, record/auth/AGENTS/origin/
+  pid/log/socket files and the V2 credential snapshot are `0600`;
+  `ensure_private_dir`/`ensure_private_file` reject symlinks and foreign-owned
+  leaves; `record.json` and the credential snapshot are written atomically via
+  a sibling temp file plus rename; listing skips directories without a record
+  but refuses corrupt records or a `session_id`/directory mismatch.
 - **Record JSON (version 1):**
   `{"version":1,"session_id":string,"projects":[absolute strings, non-empty],"exports":[{"name":string,"path":absolute string,"source":absolute string}, ... non-empty],"image_override":null|non-empty string,"container_name":non-empty string,"bridge":null|{"socket":string,"pid_file":string}}`.
   The launcher reads the existing record before launch (missing means new;
@@ -595,29 +659,43 @@ remove or weaken the decisions above.
 ### Shared agent layer
 
 - `AgentLayer::initialize` creates the shared dirs/files if missing, never
-  overwrites existing files, and rejects symlinked target files:
+  overwrites existing files, and rejects symlinked target files/directories:
   `config/opencode/opencode.json` defaults to
   `{"mcp":{"servers":{"skybox":{"type":"local","command":["/usr/local/bin/skybox-mcp"]}}}}`,
-  `opencode/auth.json` defaults to `{}`, and `config/opencode/AGENTS.md` starts
+  `opencode/auth.json` defaults to `{}`, `opencode/credentials/` is created
+  (snapshot absent until first export), and `config/opencode/AGENTS.md` starts
   with a short global-instructions placeholder.
 - Mounts: shared `config/opencode/` → `<session-home>/.config/opencode` (`rw`),
   shared `opencode/auth.json` → `<session-home>/.local/share/opencode/auth.json`
-  (`rw`), shared `config/opencode/AGENTS.md` →
+  (`rw`), shared `opencode/credentials/` →
+  `<session-home>/.local/share/opencode/credentials` (`ro`), shared
+  `config/opencode/AGENTS.md` →
   `<session-home>/.config/opencode/AGENTS.md` (`ro`). Session histories,
-  caches, and user-local installs stay under `<session-home>`; project
-  `AGENTS.md` stays in the project tree.
+  caches, databases, and user-local installs stay under `<session-home>`;
+  project `AGENTS.md` stays in the project tree.
+- Credential sync: before the chat TUI and before `skybox opencode auth …`
+  commands, the launcher reconciles the session database with the shared V2
+  snapshot (logout stale/changed ids, import missing shared entries) and after
+  a successful chat or credential-changing command exports back to the
+  snapshot through a sibling temp file and rename. Sync failures warn and skip
+  the post-export; corrupt snapshots warn and are preserved.
 - `skybox opencode <args>` initializes the same shared layer. If the current
   directory belongs to a known session whose matching container is running, it
-  execute-replaces itself with `podman exec --interactive [--tty] --workdir
-  <current-canonical-path> <container> opencode <args>`. Otherwise it executes
-  `podman run --rm --interactive [--tty]` with `opencode <args>`
-  (`opencode --help` when no args): a known project
+  runs `podman exec --interactive [--tty] --workdir <current-canonical-path>
+  <container> opencode <args>` (as a child instead of `exec` when credential
+  sync runs, so it can export afterwards; non-auth commands still replace the
+  process). Otherwise it runs `podman run --rm --interactive [--tty]` with
+  `opencode <args>` (`opencode --help` when no args): a known project
   (canonical cwd equal to or under the deepest recorded project) gets session
   home, project/session path-identical mounts, runtime dir read-only, and the
-  exports descriptor; otherwise only the shared config/auth/global-`AGENTS.md`
-  mounts are used with `HOME=/home/agent`, `PWD=/home/agent`, and an empty
-  exports descriptor. No host `opencode` or `sudo` is used, and no session
-  record is created or modified.
+  exports descriptor; otherwise only the shared config/auth/credentials/
+  global-`AGENTS.md` mounts are used with `HOME=/home/agent`, `PWD=/home/agent`,
+  and an empty exports descriptor. For credential-affecting commands outside a
+  known session, a private scratch `~/.local/share/opencode` directory under
+  `$XDG_RUNTIME_DIR/skybox/auth-<pid>` is mounted at
+  `/home/agent/.local/share/opencode` for the pre-sync, command, and
+  post-export invocations and removed afterwards. No host `opencode` or `sudo`
+  is used, and no session record is created or modified.
 
 ### Container runtime, argv, and labels
 
@@ -635,10 +713,10 @@ remove or weaken the decisions above.
   `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`, and `SKYBOX_EXPORTS=<JSON
   descriptor>`.
 - Volumes: project path-identical `rw`, session data path-identical `rw`,
-  shared config/auth/AGENTS as above, runtime dir → `/run/skybox:ro`. There is
-  no host home, SSH, credential, `/usr`, toolchain, or state-directory mount,
-  no `--uidmap`/`:idmap`, and no rootful mode. Tests assert both required flags
-  and forbidden mounts.
+  shared config/auth/credentials/AGENTS as above, runtime dir →
+  `/run/skybox:ro`. There is no host home, SSH, host credential, `/usr`,
+  toolchain, or state-directory mount, no `--uidmap`/`:idmap`, and no rootful
+  mode. Tests assert both required flags and forbidden mounts.
 - Lifecycle: `ensure_container` inspects the named container first via
   `podman container exists` (distinguishing missing from Podman errors), then
   compares its labels (including the `skybox.image_ref` and `skybox.config`
@@ -660,7 +738,7 @@ remove or weaken the decisions above.
   are `--rm --interactive [--tty]`, have no `--name`, and run `opencode ...`.
   `skybox list` prints `PROJECT  SESSION  IMAGE  STATE` where state comes from
   `podman inspect` (`running`/`stopped`, `stopped` if Podman is absent);
-  `skybox --version` prints `skybox <CARGO_PKG_VERSION>` (2.0.0 in this
+  `skybox --version` prints `skybox <CARGO_PKG_VERSION>` (2.1.0 in this
   release).
 
 ### Configuration and images
@@ -680,14 +758,15 @@ remove or weaken the decisions above.
   `/usr/share/skybox/images`, overridable by `SKYBOX_IMAGES_DIR` (development
   sets it explicitly; no checkout path is compiled in); both files must exist.
   Local containerfile/built-in tags are `localhost/skybox/<name>:<version>`
-  (`localhost/skybox/default:2.0.0` here); prebuilt references are pulled if
+  (`localhost/skybox/default:2.1.0` here); prebuilt references are pulled if
   absent. Lazy preparation is `podman image exists` → `podman build --tag
   --file <cfile> <context>` or `podman pull <ref>`; a failure prints a
   diagnostic, exits non-zero, and leaves project/session state untouched.
   Built-in image contents are Arch + OpenCode + `skybox-mcp` + git/OpenSSH/gh/
   ripgrep with no baked credentials; mount-target placeholders for
-  `$HOME/.config/opencode` (including `AGENTS.md`) and
-  `$HOME/.local/share/opencode/auth.json` are created in the image.
+  `$HOME/.config/opencode` (including `AGENTS.md`),
+  `$HOME/.local/share/opencode/auth.json`, and
+  `$HOME/.local/share/opencode/credentials` are created in the image.
 - Overrides: `--image <name>` is validated before preflight/state, stored as
   `record.image_override`, and reused on later launches (sticky in v1; to return
   to project selection, set `image_override` to `null` or delete/recreate the
@@ -796,7 +875,7 @@ remove or weaken the decisions above.
 
 ### Packaging and release target
 
-- Product version is bumped to **2.0.0** (root `Cargo.toml`; `pkgrel` 1, D17).
+- Product version is bumped to **2.1.0** (root `Cargo.toml`; `pkgrel` 1, D17).
   Built-in/user containerfile local tags use that version.
 - `packaging/PKGBUILD` adds `podman`, `shadow`, `libcap`, `git`, and
   `util-linux` (`setsid`) to `depends`, drops host `opencode`/`curl` where no
@@ -833,7 +912,11 @@ remove or weaken the decisions above.
   selection/override/recreation and prebuilt pull, stale `skybox.image_ref`/
   `skybox.config` label recreation, invalid config and failed build/pull
   leaving state untouched, list/unmount/delete/`--unmount`, running container
-  exec vs stopped/standalone one-off `skybox opencode`, opt-in bridge lifecycle
+  exec vs stopped/standalone one-off `skybox opencode`, shared V2 credential
+  snapshot reconciliation/export (chat launch import and post-export, stale
+  logout plus import on auth commands, empty-snapshot authority, corrupt
+  snapshot preservation, one-off scratch data dir import/login/export and
+  cleanup), opt-in bridge lifecycle
   (including session delete), protected-project-path refusal, CLI
   help/version/argument rejection, built-in Containerfile install-target
   validation, and preflight failures. Bridge tests also reject empty/invalid

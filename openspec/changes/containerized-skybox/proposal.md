@@ -36,7 +36,11 @@ capability bridge as the only holder of GitHub authority.
   on this model; `--unmount` stays refused.
 - Add shared agent configuration and a global `AGENTS.md` applied to every
   session, separate from per-session histories, caches, and worktrees; project
-  `AGENTS.md` stays in the project tree.
+  `AGENTS.md` stays in the project tree. OpenCode V2 stores credentials in its
+  per-session SQLite database, so keep a shared `auth export` credential
+  snapshot, reconcile sessions with it before chat/auth invocations, and
+  export changes back afterwards so logins, logouts, and account switches are
+  shared without sharing session histories or databases.
 - Add built-in container image definitions and user-defined image/Containerfile
   registration in skybox configuration; images are selectable per project tree
   and overridable per session. Toolchains live in images; user-local installs

@@ -1,6 +1,14 @@
-//! Shared per-user agent layer: OpenCode config/MCP registration, provider
-//! auth and a global `AGENTS.md`, mounted into every session while session
-//! histories/caches/worktrees stay per-session.
+//! Shared per-user agent layer: OpenCode config/MCP registration, the
+//! `opencode auth export` credential snapshot, legacy V1 auth and a global
+//! `AGENTS.md`, mounted into every session while session histories, caches,
+//! worktrees and user-local installs stay per-session.
+//!
+//! OpenCode V2 keeps provider credentials in its per-session sqlite database
+//! (`$XDG_DATA_HOME/opencode/opencode.db`), not in `auth.json`. The launcher
+//! imports the shared snapshot before agent invocations that can read
+//! credentials and exports the session's credentials back after they change,
+//! so logins are shared across sessions while each session keeps its own
+//! database.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,9 +30,19 @@ pub struct AgentLayer {
     /// `$XDG_DATA_HOME/skybox/agent/config/opencode/AGENTS.md` -> mounted
     /// read-only at `$HOME/.config/opencode/AGENTS.md`.
     pub agents_md: PathBuf,
-    /// `$XDG_DATA_HOME/skybox/agent/opencode/auth.json` ->
-    /// `$HOME/.local/share/opencode/auth.json`.
+    /// `$XDG_DATA_HOME/skybox/agent/opencode/auth.json` -> mounted at
+    /// `$HOME/.local/share/opencode/auth.json`; legacy OpenCode V1 provider
+    /// auth that OpenCode's one-time database migration reads.
     pub auth_file: PathBuf,
+    /// `$XDG_DATA_HOME/skybox/agent/opencode/credentials` mounted read-only
+    /// at `$HOME/.local/share/opencode/credentials`. Mounting the directory
+    /// (not the single file) keeps host-side atomic replacement of the
+    /// snapshot visible inside already-running session containers.
+    pub credentials_dir: PathBuf,
+    /// `$XDG_DATA_HOME/skybox/agent/opencode/credentials/credentials.json`;
+    /// the shared OpenCode V2 `auth export` snapshot. Created on the first
+    /// credential export (absence means "not initialized yet").
+    pub credentials_file: PathBuf,
 }
 
 impl AgentLayer {
@@ -33,11 +51,15 @@ impl AgentLayer {
         let config_dir = dir.join("config/opencode");
         let agents_md = config_dir.join("AGENTS.md");
         let auth_file = dir.join("opencode/auth.json");
+        let credentials_dir = dir.join("opencode/credentials");
+        let credentials_file = credentials_dir.join("credentials.json");
         Self {
             dir,
             config_dir,
             agents_md,
             auth_file,
+            credentials_dir,
+            credentials_file,
         }
     }
 
@@ -49,7 +71,6 @@ impl AgentLayer {
         ensure_private_dir(&self.dir.join("config"))?;
         ensure_private_dir(&self.config_dir)?;
         ensure_private_dir(&self.dir.join("opencode"))?;
-        ensure_private_dir(&self.config_dir)?;
 
         let opencode_json = self.config_dir.join("opencode.json");
         let default_config = json!({
@@ -73,6 +94,7 @@ impl AgentLayer {
              Edit this file on the host; it is mounted read-only into every skybox session.\n",
         )?;
         ensure_private_file(&self.auth_file, "{}\n")?;
+        ensure_private_dir(&self.credentials_dir)?;
 
         // Reject symlinked files even when they already exist.
         for path in [&opencode_json, &self.agents_md, &self.auth_file] {
@@ -80,6 +102,32 @@ impl AgentLayer {
                 .map_err(|error| format!("could not stat {}: {error}", path.display()))?;
             if metadata.file_type().is_symlink() {
                 return Err(format!("{} must not be a symlink", path.display()));
+            }
+        }
+        // The V2 credential snapshot starts absent: absence means it has not
+        // been initialized yet, so existing per-session credentials can seed
+        // it, while a present snapshot (including `[]`) is authoritative.
+        match fs::symlink_metadata(&self.credentials_file) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "{} must not be a symlink",
+                        self.credentials_file.display()
+                    ));
+                }
+                if !metadata.is_file() {
+                    return Err(format!(
+                        "{} is not a regular file",
+                        self.credentials_file.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not stat {}: {error}",
+                    self.credentials_file.display()
+                ));
             }
         }
         Ok(())
@@ -138,6 +186,15 @@ mod tests {
             CONTAINER_MCP_PATH
         );
         assert_eq!(fs::read_to_string(&layer.auth_file).unwrap().trim(), "{}");
+        assert!(!layer.credentials_file.exists());
+        assert_eq!(
+            fs::metadata(&layer.credentials_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
         assert!(fs::read_to_string(&layer.agents_md)
             .unwrap()
             .contains("Global agent instructions"));
@@ -152,6 +209,11 @@ mod tests {
         layer.initialize().unwrap();
         fs::write(layer.config_dir.join("opencode.json"), "{\"mine\":true}\n").unwrap();
         fs::write(&layer.auth_file, "{\"token\":\"x\"}\n").unwrap();
+        fs::write(
+            &layer.credentials_file,
+            "[{\"id\":\"cred_1\",\"integrationID\":\"anthropic\"}]\n",
+        )
+        .unwrap();
         fs::write(&layer.agents_md, "my instructions\n").unwrap();
         layer.initialize().unwrap();
         assert_eq!(
@@ -161,6 +223,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&layer.auth_file).unwrap(),
             "{\"token\":\"x\"}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&layer.credentials_file).unwrap(),
+            "[{\"id\":\"cred_1\",\"integrationID\":\"anthropic\"}]\n"
         );
         assert_eq!(
             fs::read_to_string(&layer.agents_md).unwrap(),
@@ -179,6 +245,22 @@ mod tests {
         symlink(&elsewhere, &layer.auth_file).unwrap();
         let error = layer.initialize().unwrap_err();
         assert!(error.contains("symlink"), "{error}");
+
+        fs::remove_file(&layer.auth_file).unwrap();
+        fs::write(&layer.auth_file, "{}\n").unwrap();
+        symlink(&elsewhere, &layer.credentials_file).unwrap();
+        let error = layer.initialize().unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(error.contains("credentials.json"), "{error}");
+
+        fs::remove_file(&layer.credentials_file).unwrap();
+        fs::remove_dir(&layer.credentials_dir).unwrap();
+        let elsewhere_dir = temp.path().join("elsewhere-dir");
+        fs::create_dir(&elsewhere_dir).unwrap();
+        symlink(&elsewhere_dir, &layer.credentials_dir).unwrap();
+        let error = layer.initialize().unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(error.contains("credentials"), "{error}");
     }
 
     #[test]

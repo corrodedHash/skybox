@@ -13,7 +13,9 @@ context: |
   at their canonical absolute host paths; session data lives under
   $XDG_DATA_HOME/skybox/sessions/<session-id>/{home,worktrees}, the shared agent
   layer under $XDG_DATA_HOME/skybox/agent/ (config/opencode writable,
-  opencode/auth.json writable, config/opencode/AGENTS.md read-only),
+  opencode/auth.json writable, opencode/credentials/ snapshot mounted read-only
+  at <session-home>/.local/share/opencode/credentials,
+  config/opencode/AGENTS.md read-only),
   host-only state under $XDG_STATE_HOME/skybox/sessions/<session-id>/ (record,
   origins, audit, bridge logs/pid; never mounted), and the bridge runtime
   socket under $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/bridge.sock

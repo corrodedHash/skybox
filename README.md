@@ -97,7 +97,7 @@ The built-in `default` image is Arch-based and includes OpenCode, `skybox-mcp`,
 The package installs under `/usr`:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
 ```
 
 - `/usr/bin/skybox`, `/usr/bin/skybox-bridge`, `/usr/bin/skybox-mcp`, and on
@@ -218,15 +218,16 @@ subdirectory of a known session project when resolving the current directory.
 | Purpose | Path | Notes |
 |---|---|---|
 | Session data | `$XDG_DATA_HOME/skybox/sessions/<session-id>/` (default `~/.local/share/skybox/sessions/<session-id>/`) | Mounted read-write at the identical absolute path. Contains `home/` (container `$HOME`: histories, caches, user-local installs) and `worktrees/` (git worktrees and scratch). |
-| Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted writable at `<session-home>/.config/opencode`, `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`, and `config/opencode/AGENTS.md` mounted read-only at `<session-home>/.config/opencode/AGENTS.md`. |
+| Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted writable at `<session-home>/.config/opencode`, `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`, `opencode/credentials/` mounted read-only at `<session-home>/.local/share/opencode/credentials` (contains the OpenCode V2 `auth export` snapshot), and `config/opencode/AGENTS.md` mounted read-only at `<session-home>/.config/opencode/AGENTS.md`. |
 | Host-only session state | `$XDG_STATE_HOME/skybox/sessions/<session-id>/` (default `~/.local/state/skybox/sessions/<session-id>/`) | **Never mounted.** Holds `record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`, and `bridge.pid` (mode `0700` directory; files `0600`). |
 | Runtime bridge dir | `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/` | Contains only `bridge.sock`; mounted read-only at `/run/skybox`. If `XDG_RUNTIME_DIR` is unset, falls back to `/run/user/<euid>` when that directory exists, then a per-user temp dir. |
 | User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image and project selection; validated before state changes. |
 
 The shared agent layer is intentionally separate from per-session state: login,
 OpenCode configuration/MCP registration, and global instructions are shared
-across projects, while histories, caches, and user-local installs stay in each
-session's `home/`. Project `AGENTS.md` files stay in the project tree.
+across projects, while histories, caches, `opencode.db`, and user-local
+installs stay in each session's `home/`. Project `AGENTS.md` files stay in the
+project tree.
 
 The host-only record is a JSON document owned by the launcher and read by the
 capability bridge. Its schema (`version` is currently `1`):
@@ -280,6 +281,7 @@ The complete bind-mount list is:
 | session data directory `<session-dir>` | same absolute path | `rw` |
 | shared `config/opencode/` | `<session-home>/.config/opencode` | `rw` |
 | shared `opencode/auth.json` | `<session-home>/.local/share/opencode/auth.json` | `rw` |
+| shared `opencode/credentials/` | `<session-home>/.local/share/opencode/credentials` | `ro` |
 | shared `config/opencode/AGENTS.md` | `<session-home>/.config/opencode/AGENTS.md` | `ro` |
 | session runtime dir `<runtime-dir>` | `/run/skybox` | `ro` |
 
@@ -326,10 +328,32 @@ overwritten and symlinks are rejected:
   }
   ```
 
-- `opencode/auth.json` — provider authentication, initially `{}`;
+- `opencode/auth.json` — legacy OpenCode V1 provider authentication, initially
+  `{}`. OpenCode V2 reads it only once when migrating a new session database;
+- `opencode/credentials/` — shared OpenCode V2 credential snapshot directory.
+  `credentials/credentials.json` is an `opencode auth export` JSON array
+  created on the first credential export and mounted read-only in containers;
+  the directory itself is mounted so host-side atomic snapshot updates are
+  visible in already-running containers;
 - `config/opencode/AGENTS.md` — global instructions for every session, mounted
   read-only inside containers. Edit it on the host. Project `AGENTS.md` files
   remain in their project trees.
+
+OpenCode V2 stores provider credentials in each session's SQLite database
+(`opencode.db`), not in `auth.json`. `skybox` therefore keeps the shared V2
+snapshot in sync: before opening the TUI with `skybox` and before
+`skybox opencode auth …` it reconciles the session database with the snapshot
+(`opencode auth logout` for session credentials missing from or different from
+the snapshot, then `opencode auth import` for missing shared entries); after a
+successful chat or `auth login`/`auth logout`/`auth import`/`auth switch` it
+exports the session credentials back to the snapshot atomically (mode `0600`).
+Logins, logouts, account switches, and refreshed credentials therefore
+propagate across sessions while histories, caches, and `opencode.db` stay
+per-session. A missing snapshot (fresh install, or upgrade from 2.0.0) is
+seeded from existing session credentials on the next chat or credential-changing
+command; an existing snapshot containing `[]` is authoritative and clears
+session credentials. A corrupt snapshot prints a warning and is not overwritten;
+the command still runs without syncing.
 
 Provider login (run from any directory; it does not require a running session
 container):
@@ -352,8 +376,14 @@ host `opencode` or `sudo`.
   project and session data path-identically, exposes the session runtime dir
   read-only, and passes the session exports descriptor.
 - From any other directory: the one-off container uses only the shared
-  config/auth/global `AGENTS.md` mounts with `HOME=/home/agent` and no
-  project/session mounts.
+  config/auth/credentials/global `AGENTS.md` mounts with `HOME=/home/agent`
+  and no project/session mounts.
+- For credential commands (`auth login`, `logout`, `import`, `switch`) outside
+  a known session, the one-off containers share a private scratch
+  `~/.local/share/opencode` directory under
+  `$XDG_RUNTIME_DIR/skybox/auth-<pid>` mounted at
+  `/home/agent/.local/share/opencode` so the temporary V2 credential database
+  survives the pre-sync, command, and post-export; it is removed afterwards.
 
 MCP registration is already in the default `opencode.json`; the equivalent
 explicit command is:
@@ -533,7 +563,7 @@ per-session override (`skybox --image <name>`)
   `/usr/share/skybox/images/default/` (including the `skybox-mcp` binary). It
   is Arch-based and ships OpenCode, `skybox-mcp`, `git`, OpenSSH, `gh`, and
   `ripgrep`. Local tag: `localhost/skybox/default:<version>` (currently
-  `localhost/skybox/default:2.0.0`).
+  `localhost/skybox/default:2.1.0`).
 - **User Containerfile image**: tagged
   `localhost/skybox/<name>:<version>`; built if that tag is absent. The
   Containerfile and context must be absolute paths that exist on the host.
@@ -541,7 +571,7 @@ per-session override (`skybox --image <name>`)
   `podman pull` if absent locally.
 
 Preparation is lazy on use. The tag includes the installed product version
-(2.0.0 in this release), so a product upgrade naturally builds a fresh image.
+(2.1.0 in this release), so a product upgrade naturally builds a fresh image.
 Build/pull output is shown; a failure refuses the session with a clear
 diagnostic **before** project or session state is created or modified. Images
 must not bake in host credentials; the built-in image contains none.
@@ -858,7 +888,11 @@ cp -a /var/lib/opencode-agent/home/.local/share/opencode/auth.json $"($data_home
 ```
 
 That copies the legacy config equivalent of `~/.config/opencode` and the legacy
-`auth.json` to the shared agent layer paths used by containers. It does not
+`auth.json` to the shared agent layer paths used by containers. OpenCode V2
+session databases under existing 2.0.0 session directories are not moved: the
+first chat or credential-changing `skybox opencode auth ...` command seeds the
+new shared `opencode/credentials/credentials.json` snapshot from that session's
+credentials; otherwise run `skybox opencode auth login` once. It does not
 migrate legacy scratch data in `/var/lib/opencode-agent/coding`; create new
 worktrees in session `worktrees/` instead.
 
@@ -938,7 +972,7 @@ change bumps `pkgrel`. `mise run release` does the bump and refreshes
 
 ```nu
 mise run release
-mise run release --pkgver 2.0.0
+mise run release --pkgver 2.1.0
 ```
 
 `mise run release` refreshes sums and increments `pkgrel`; with `--pkgver X.Y.Z`
@@ -952,7 +986,7 @@ symlink points at it. Committing and tagging stay manual — the commit message
 is the release note.
 
 Built-in and user Containerfile image tags include the installed version
-(`localhost/skybox/<name>:2.0.0` in this release), so a product bump naturally
+(`localhost/skybox/<name>:2.1.0` in this release), so a product bump naturally
 prepares a fresh image on next use. The separate `vm/` crate keeps its own tool
 version; it is not the product version. The version rules live in `AGENTS.md`
 ("Versioning & releases"); why the version lives in Cargo.toml is D4/D17 in
@@ -968,7 +1002,7 @@ Build and install on a fresh Arch box, then check the package and rootless
 preflight:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
 skybox --version
 sudo pacman -Ql opencode-skybox | rg 'skybox|images/default'
 podman info --format '{{.Host.Security.Rootless}}'

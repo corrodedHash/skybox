@@ -62,6 +62,7 @@ pub fn images_dir() -> PathBuf {
 pub struct SharedLayer {
     pub config_dir: PathBuf,
     pub auth_file: PathBuf,
+    pub credentials_dir: PathBuf,
     pub agents_md: PathBuf,
 }
 
@@ -80,6 +81,11 @@ pub struct ContainerSpec {
     pub home: PathBuf,
     pub workdir: PathBuf,
     pub shared: SharedLayer,
+    /// Host scratch directory mounted at `<home>/.local/share/opencode` for a
+    /// standalone `skybox opencode auth ...` one-off container, so its
+    /// OpenCode V2 credential database survives across the import, command,
+    /// and export invocations that share the scratch mount.
+    pub opencode_data_dir: Option<PathBuf>,
     /// Host per-session runtime directory mounted at `/run/skybox` read-only;
     /// it contains only the bridge socket.
     pub runtime_dir: Option<PathBuf>,
@@ -124,7 +130,9 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.workdir));
     hash_path(&mut hasher, Some(&spec.shared.config_dir));
     hash_path(&mut hasher, Some(&spec.shared.auth_file));
+    hash_path(&mut hasher, Some(&spec.shared.credentials_dir));
     hash_path(&mut hasher, Some(&spec.shared.agents_md));
+    hash_path(&mut hasher, spec.opencode_data_dir.as_deref());
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
     hex::encode(hasher.finalize())
@@ -230,8 +238,21 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
             format!("{}:{}:rw", session_dir.display(), session_dir.display()),
         );
     }
+    let container_opencode_data = spec.home.join(".local/share/opencode");
+    if let Some(data_dir) = &spec.opencode_data_dir {
+        push_pair(
+            &mut args,
+            "--volume",
+            format!(
+                "{}:{}:rw",
+                data_dir.display(),
+                container_opencode_data.display()
+            ),
+        );
+    }
     let container_config = spec.home.join(".config/opencode");
-    let container_auth = spec.home.join(".local/share/opencode/auth.json");
+    let container_auth = container_opencode_data.join("auth.json");
+    let container_credentials = container_opencode_data.join("credentials");
     push_pair(
         &mut args,
         "--volume",
@@ -248,6 +269,15 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
             "{}:{}:rw",
             spec.shared.auth_file.display(),
             container_auth.display()
+        ),
+    );
+    push_pair(
+        &mut args,
+        "--volume",
+        format!(
+            "{}:{}:ro",
+            spec.shared.credentials_dir.display(),
+            container_credentials.display()
         ),
     );
     push_pair(
@@ -709,6 +739,7 @@ mod tests {
             home: session_dir.join("home"),
             workdir: project.to_path_buf(),
             shared: shared.clone(),
+            opencode_data_dir: None,
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
             exports_descriptor: exports_descriptor(&exports).to_string(),
         }
@@ -735,6 +766,7 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
+            credentials_dir: temp.path().join("agent/opencode/credentials"),
             agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let spec = spec(&project, &session, &shared);
@@ -783,6 +815,14 @@ mod tests {
         assert!(volumes.contains(
             &format!(
                 "{}:{}:ro",
+                shared.credentials_dir.display(),
+                home.join(".local/share/opencode/credentials").display()
+            )
+            .as_str()
+        ));
+        assert!(volumes.contains(
+            &format!(
+                "{}:{}:ro",
                 shared.agents_md.display(),
                 home.join(".config/opencode/AGENTS.md").display()
             )
@@ -820,6 +860,7 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
+            credentials_dir: temp.path().join("agent/opencode/credentials"),
             agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let spec = spec(&project, &session, &shared);
@@ -843,7 +884,17 @@ mod tests {
                 );
             }
             assert!(!source.contains(".ssh"), "ssh mount {volume}");
-            assert!(!source.contains("credentials"), "credential mount {volume}");
+            if source.contains("credentials") {
+                assert_eq!(
+                    source,
+                    shared.credentials_dir.display().to_string(),
+                    "only the shared OpenCode credential snapshot may be mounted"
+                );
+                assert!(
+                    volume.ends_with(":ro"),
+                    "the shared credential snapshot must be read-only: {volume}"
+                );
+            }
         }
         for env in value_after(&args, "--env") {
             assert!(!env.starts_with(&format!("HOME={}", host_home.display())));
@@ -858,6 +909,7 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
+            credentials_dir: temp.path().join("agent/opencode/credentials"),
             agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let mut spec = spec(&project, &session, &shared);
@@ -887,6 +939,7 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
+            credentials_dir: temp.path().join("agent/opencode/credentials"),
             agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let spec = ContainerSpec {
@@ -899,6 +952,7 @@ mod tests {
             home: PathBuf::from("/home/agent"),
             workdir: PathBuf::from("/home/agent"),
             shared,
+            opencode_data_dir: None,
             runtime_dir: None,
             exports_descriptor: r#"{"exports":[]}"#.to_owned(),
         };
@@ -908,7 +962,7 @@ mod tests {
             &opencode_command(&[OsString::from("--help")]),
         ));
         let volumes = value_after(&args, "--volume");
-        assert_eq!(volumes.len(), 3, "{volumes:?}");
+        assert_eq!(volumes.len(), 4, "{volumes:?}");
         assert!(volumes.contains(
             &format!(
                 "{}:/home/agent/.config/opencode:rw",
@@ -923,7 +977,68 @@ mod tests {
             )
             .as_str()
         ));
+        assert!(volumes.contains(
+            &format!(
+                "{}:/home/agent/.local/share/opencode/credentials:ro",
+                spec.shared.credentials_dir.display()
+            )
+            .as_str()
+        ));
         assert!(!volumes.iter().any(|volume| volume.contains(":/run/skybox")));
+    }
+
+    #[test]
+    fn standalone_credential_sync_mounts_scratch_data_dir_before_shared_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = SharedLayer {
+            config_dir: temp.path().join("agent/config/opencode"),
+            auth_file: temp.path().join("agent/opencode/auth.json"),
+            credentials_dir: temp.path().join("agent/opencode/credentials"),
+            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
+        };
+        let scratch = temp.path().join("scratch/opencode");
+        let spec = ContainerSpec {
+            container_name: None,
+            session_id: None,
+            image_name: "default".to_owned(),
+            image_ref: "localhost/skybox/default:1.0.0".to_owned(),
+            project: None,
+            session_dir: None,
+            home: PathBuf::from("/home/agent"),
+            workdir: PathBuf::from("/home/agent"),
+            shared,
+            opencode_data_dir: Some(scratch.clone()),
+            runtime_dir: None,
+            exports_descriptor: r#"{"exports":[]}"#.to_owned(),
+        };
+        let args = strings(&run_args(
+            &spec,
+            RunKind::OneOff { tty: false },
+            &opencode_command(&[OsString::from("auth"), OsString::from("login")]),
+        ));
+        let volumes = value_after(&args, "--volume");
+        let scratch_mount = format!("{}:/home/agent/.local/share/opencode:rw", scratch.display());
+        let auth_mount = format!(
+            "{}:/home/agent/.local/share/opencode/auth.json:rw",
+            spec.shared.auth_file.display()
+        );
+        let credentials_mount = format!(
+            "{}:/home/agent/.local/share/opencode/credentials:ro",
+            spec.shared.credentials_dir.display()
+        );
+        let positions: Vec<usize> = [scratch_mount, auth_mount, credentials_mount]
+            .iter()
+            .map(|mount| {
+                volumes
+                    .iter()
+                    .position(|volume| volume == mount)
+                    .unwrap_or_else(|| panic!("missing mount {mount}: {volumes:?}"))
+            })
+            .collect();
+        assert!(positions[0] < positions[1] && positions[0] < positions[2]);
+        assert!(!volumes
+            .iter()
+            .any(|volume| volume.contains("/projects/") || volume.contains(":/run/skybox")));
     }
 
     #[test]

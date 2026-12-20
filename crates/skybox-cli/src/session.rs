@@ -131,6 +131,62 @@ pub fn ensure_private_file(path: &Path, initial: &str) -> Result<(), String> {
     }
 }
 
+/// Atomically replace a user-private file (0600) with `content`, refusing
+/// symlinks and foreign-owned targets. The temporary file is a sibling; the
+/// rename never follows a symlink at the target path because the target was
+/// checked to be absent or a regular file owned by the invoking user.
+pub fn replace_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    ensure_private_dir(parent)?;
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!("{} must not be a symlink", path.display()));
+        }
+        if !metadata.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(format!(
+                "{} is not owned by the invoking user",
+                path.display()
+            ));
+        }
+    }
+    let temporary = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file")
+    ));
+    if let Ok(metadata) = fs::symlink_metadata(&temporary) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!("{} must not be a symlink", temporary.display()));
+        }
+        let _ = fs::remove_file(&temporary);
+    }
+    let write = || -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("could not write {}: {error}", path.display()));
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("could not publish {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 fn path_to_string(path: &Path, label: &str) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)

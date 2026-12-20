@@ -26,6 +26,7 @@ RUN groupadd --gid 1000 agent \
         /home/agent/.local/share \
         /home/agent/.local/state \
         /home/agent/.local/share/opencode \
+        /home/agent/.local/share/opencode/credentials \
     && install -m 0600 -o agent -g agent /dev/null \
         /home/agent/.local/share/opencode/auth.json \
     && install -m 0600 -o agent -g agent /dev/null \

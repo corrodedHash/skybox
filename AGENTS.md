@@ -81,7 +81,12 @@ change's design says otherwise).
 - The shared agent layer is `$XDG_DATA_HOME/skybox/agent/`:
   `config/opencode/` (writable at `<session-home>/.config/opencode`),
   `opencode/auth.json` (writable at
-  `<session-home>/.local/share/opencode/auth.json`), and
+  `<session-home>/.local/share/opencode/auth.json`),
+  `opencode/credentials/` (OpenCode V2 `auth export` snapshot
+  `credentials/credentials.json`, directory mounted read-only at
+  `<session-home>/.local/share/opencode/credentials`; absent snapshot means
+  first use, present `[]` is authoritative; reconciled with logout+import
+  before chat/`auth` invocations and exported back after), and
   `config/opencode/AGENTS.md` (mounted read-only at
   `<session-home>/.config/opencode/AGENTS.md`); histories/caches/user-local
   installs stay per-session and project `AGENTS.md` stays in the project tree.
@@ -136,7 +141,7 @@ change's design says otherwise).
   override (`--image`, stored in the record and preserved across launches and
   recreations) > component-wise longest project path prefix > default. The
   built-in `default` image has local tag `localhost/skybox/<name>:<version>`
-  (`2.0.0` in this release), contains OpenCode + `skybox-mcp` (+ git/ssh/gh/
+  (`2.1.0` in this release), contains OpenCode + `skybox-mcp` (+ git/ssh/gh/
   ripgrep on Arch), and is built from installed
   `/usr/share/skybox/images/default/{Containerfile,skybox-mcp}`; user prebuilt
   or Containerfile+context images are supported; lazy build/pull failures refuse

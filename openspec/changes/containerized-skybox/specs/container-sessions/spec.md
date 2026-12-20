@@ -76,11 +76,25 @@ In v1 the system SHALL map each canonical project directory to one persistent lo
 
 ### Requirement: Shared agent configuration and global AGENTS.md
 
-The system SHALL keep a shared per-user agent layer under `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`), separate from per-session state, holding provider authentication, OpenCode configuration, MCP registration, and a global `AGENTS.md`. This layer SHALL be available to every session at the paths OpenCode expects; project `AGENTS.md` files remain in their project trees.
+The system SHALL keep a shared per-user agent layer under `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`), separate from per-session state, holding provider authentication (including a shared OpenCode V2 credential snapshot), OpenCode configuration, MCP registration, and a global `AGENTS.md`. This layer SHALL be available to every session at the paths OpenCode expects; project `AGENTS.md` files remain in their project trees.
+
+OpenCode V2 keeps provider credentials in its per-session SQLite database rather than `auth.json`. The launcher SHALL keep the shared V2 snapshot at `<agent>/opencode/credentials/credentials.json` (an `opencode auth export` JSON array) and mount its directory read-only at `<session-home>/.local/share/opencode/credentials`. Before an invocation that can read or change credentials (the `skybox` chat launch, or `skybox opencode auth …`), it SHALL reconcile the session database to the snapshot when the snapshot exists: session credentials absent from or different from the snapshot are removed with `opencode auth logout`, then missing snapshot entries are imported with `opencode auth import`. After a successful credential-changing invocation it SHALL export the session credentials back to the snapshot. A missing snapshot means first use or upgrade and SHALL be seeded from the session on the next chat or credential-changing command; a present empty snapshot (`[]`) is authoritative. A corrupt snapshot SHALL produce a warning and MUST NOT be overwritten by an un-reconciled session. Logins, logouts, account switches, and refreshed credentials therefore propagate across sessions, while histories, caches, and user-local installs stay per-session.
 
 #### Scenario: Shared login and config across sessions
 - **WHEN** the user runs `skybox opencode auth login` or `skybox opencode mcp add ...` for one project
 - **THEN** the credentials and MCP registration are stored in the shared agent layer and are visible to sessions for other projects.
+
+#### Scenario: V2 credentials are reconciled across sessions
+- **WHEN** a session's credential database differs from the shared V2 snapshot (a new login, logout, account switch, or refreshed credential)
+- **THEN** the launcher logs out session credentials that are absent from or different from the snapshot, imports missing snapshot credentials before the agent invocation, and exports the resulting session credentials back to the snapshot after a successful credential-changing invocation.
+
+#### Scenario: First use seeds the shared V2 snapshot
+- **WHEN** the shared V2 snapshot has never been written (first use or upgrade) and a session already has credentials
+- **THEN** the launcher leaves the session credentials in place and writes them to the shared snapshot after the chat or credential-changing command.
+
+#### Scenario: Empty V2 snapshot stays authoritative
+- **WHEN** the shared V2 snapshot exists and contains `[]` because the user logged out of every account
+- **THEN** credentials still present in a session are logged out before the next invocation and the snapshot is not repopulated unless the user logs in again.
 
 #### Scenario: Global AGENTS.md applies to all sessions
 - **WHEN** a shared global `AGENTS.md` exists in the shared agent layer

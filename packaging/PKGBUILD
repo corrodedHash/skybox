@@ -56,7 +56,7 @@ install=opencode-skybox.install
 # the source entry can name `images/default/Containerfile` while makepkg still
 # extracts it to $srcdir/Containerfile.
 source=('images/default/Containerfile')
-sha256sums=('82314fa63e939cb139eeac11a93b901db3a972da3af3a1bcb8b887592dcbd070')
+sha256sums=('d3739e0423296f5bf81ca2aab3180a62bac6ab0766de4423111d826ba128ea92')
 
 prepare() {
     rm -rf "$srcdir/skybox-$pkgver"

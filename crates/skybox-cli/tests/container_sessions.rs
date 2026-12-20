@@ -28,6 +28,19 @@ mkdir -p "$state"
   printf '=====\n'
 } >> "$state/argv.log"
 
+print_auth_export() {
+  count_file="$state/auth_export_count"
+  count=0
+  [ -f "$count_file" ] && count=$(cat "$count_file")
+  count=$((count + 1))
+  printf '%s\n' "$count" > "$count_file"
+  if [ "$count" -eq 1 ] && [ -n "${FAKE_PODMAN_AUTH_EXPORT_INITIAL:-}" ]; then
+    printf '%s\n' "$FAKE_PODMAN_AUTH_EXPORT_INITIAL"
+  else
+    printf '%s\n' "${FAKE_PODMAN_AUTH_EXPORT:-[]}"
+  fi
+}
+
 case "$1" in
   info)
     if [ "${FAKE_PODMAN_INFO_FAIL:-0}" = "1" ]; then echo "cannot clone: Operation not permitted" >&2; exit 1; fi
@@ -132,6 +145,13 @@ case "$1" in
       echo "$project" > "$dir/project"
       echo "$image_ref" > "$dir/ref"
     fi
+    if [ "$detach" = 0 ]; then
+      case " $* " in
+        *" auth export "*)
+          print_auth_export
+          ;;
+      esac
+    fi
     exit 0
     ;;
   start)
@@ -156,6 +176,11 @@ case "$1" in
     pwd > "$state/last-exec.cwd"
     ps -o pgid= -p "$PPID" | tr -d ' ' > "$state/last-exec.parent.pgid"
     ps -o pgid= -p "$$" | tr -d ' ' > "$state/last-exec.child.pgid"
+    case " $* " in
+      *" auth export "*)
+        print_auth_export
+        ;;
+    esac
     exit 0
     ;;
   *)
@@ -367,6 +392,37 @@ exit 0
         let (_, _, state, _) = self.session_dirs(project);
         serde_json::from_str(&fs::read_to_string(state.join("record.json")).unwrap()).unwrap()
     }
+
+    fn reset_auth_export_count(&self) {
+        let _ = fs::remove_file(self.fake.join("auth_export_count"));
+    }
+
+    fn credentials_file(&self) -> PathBuf {
+        self.agent.join("opencode/credentials/credentials.json")
+    }
+
+    fn opencode_commands_since(&self, before: usize) -> Vec<Vec<String>> {
+        self.podman_invocations()
+            .into_iter()
+            .skip(before)
+            .filter_map(|args| {
+                let position = args.iter().position(|arg| arg == "opencode")?;
+                Some(args[position + 1..].to_vec())
+            })
+            .collect()
+    }
+
+    fn write_shared_credentials(&self, content: &str) {
+        let dir = self.agent.join("opencode/credentials");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("credentials.json"), content).unwrap();
+        fs::set_permissions(
+            dir.join("credentials.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
 }
 
 fn chmod(path: &Path) {
@@ -455,6 +511,16 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
     assert!(env.agent.join("config/opencode/opencode.json").is_file());
     assert!(env.agent.join("config/opencode/AGENTS.md").is_file());
     assert!(env.agent.join("opencode/auth.json").is_file());
+    assert!(env.agent.join("opencode/credentials").is_dir());
+    assert_eq!(fs::read_to_string(env.credentials_file()).unwrap(), "[]\n");
+    assert_eq!(
+        fs::metadata(env.credentials_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
 
     let record = env.record(&project);
     assert_eq!(record["version"], 1);
@@ -522,8 +588,24 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
         assert_ne!(source, "/usr");
         assert!(!source.contains("/var/lib/opencode-agent"));
         assert!(!source.contains(".ssh"));
-        assert!(!source.contains("credentials"));
+        if source.contains("credentials") {
+            assert!(
+                volume.ends_with(":ro"),
+                "shared credential snapshot must be read-only: {volume}"
+            );
+            assert_eq!(
+                source,
+                env.agent.join("opencode/credentials").display().to_string()
+            );
+        }
     }
+    assert!(volumes.contains(
+        &format!(
+            "{}:{home_s}/.local/share/opencode/credentials:ro",
+            env.agent.join("opencode/credentials").display()
+        )
+        .as_str()
+    ));
     // The host-only record is never a mount source or target.
     let state_s = state_dir.display().to_string();
     assert!(!volumes.iter().any(|volume| volume.contains(&state_s)));
@@ -599,7 +681,8 @@ fn second_launch_attaches_reuses_running_and_restarts_stopped_container() {
     assert_eq!(
         invocations
             .iter()
-            .filter(|args| args.first().map(String::as_str) == Some("exec"))
+            .filter(|args| args.first().map(String::as_str) == Some("exec")
+                && args.contains(&"-it".to_owned()))
             .count(),
         2
     );
@@ -981,17 +1064,28 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
     assert!(run.contains(&"--rm".to_owned()));
     assert!(run.contains(&"--interactive".to_owned()));
     let volumes = value_after(run, "--volume");
-    assert_eq!(volumes.len(), 3, "{volumes:?}");
+    assert_eq!(volumes.len(), 4, "{volumes:?}");
     assert!(volumes.iter().all(|volume| !volume.contains("/projects/")));
     assert!(volumes.iter().any(|volume| volume.starts_with(&format!(
         "{}:/home/agent/",
         env.agent.join("config/opencode").display()
     ))));
+    assert!(volumes.contains(
+        &format!(
+            "{}:/home/agent/.local/share/opencode/credentials:ro",
+            env.agent.join("opencode/credentials").display()
+        )
+        .as_str()
+    ));
     let envs = value_after(run, "--env");
     assert!(envs.contains(&"HOME=/home/agent"));
     assert!(run.iter().any(|arg| arg == "opencode"));
     assert!(run.iter().any(|arg| arg == "--help"));
     assert!(!run.iter().any(|arg| arg == "sudo"));
+    assert!(
+        !env.credentials_file().exists(),
+        "non-auth commands must not create a credential snapshot"
+    );
     assert_eq!(session::list_count(&env.state), 0);
     assert!(
         !env.home.join(".config/opencode").exists(),
@@ -1052,6 +1146,275 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
         .iter()
         .any(|value| value.starts_with("SKYBOX_EXPORTS=")));
     assert_eq!(&run[run.len() - 3..], ["opencode", "mcp", "list"]);
+}
+
+#[test]
+fn chat_launch_reconciles_shared_credentials_before_tui_and_exports_after() {
+    const SHARED: &str = r#"[{"id":"cred_shared","integrationID":"anthropic","label":"shared","active":true,"value":{"type":"key","key":"shared-key"}}]"#;
+    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
+
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    assert_ok(&env.skybox(&project, &[]));
+    let (id, data_dir, _, _) = env.session_dirs(&project);
+    env.write_shared_credentials(&format!("{SHARED}\n"));
+    env.reset_auth_export_count();
+
+    let before = env.podman_invocations().len();
+    let output = env.skybox_env(
+        &project,
+        &[],
+        &[
+            ("FAKE_PODMAN_AUTH_EXPORT_INITIAL", "[]"),
+            ("FAKE_PODMAN_AUTH_EXPORT", FINAL),
+        ],
+    );
+    assert_ok(&output);
+
+    let import_path = data_dir
+        .join("home/.local/share/opencode/credentials/credentials.json")
+        .display()
+        .to_string();
+    let commands = env.opencode_commands_since(before);
+    assert_eq!(
+        commands,
+        vec![
+            vec!["auth".to_owned(), "export".to_owned()],
+            vec!["auth".to_owned(), "import".to_owned(), import_path.clone()],
+            Vec::new(),
+            vec!["auth".to_owned(), "export".to_owned()],
+        ]
+    );
+
+    let invocations = env.podman_invocations();
+    let new = &invocations[before..];
+    let import = new
+        .iter()
+        .find(|args| args.contains(&"import".to_owned()))
+        .expect("auth import invocation");
+    assert_eq!(
+        import,
+        &vec![
+            "exec".to_owned(),
+            "--interactive".to_owned(),
+            "--workdir".to_owned(),
+            project.display().to_string(),
+            format!("skybox-{id}"),
+            "opencode".to_owned(),
+            "auth".to_owned(),
+            "import".to_owned(),
+            import_path,
+        ]
+    );
+    let chat = new
+        .iter()
+        .find(|args| {
+            args.contains(&"opencode".to_owned())
+                && args.last().map(String::as_str) == Some("opencode")
+        })
+        .expect("chat invocation");
+    assert_eq!(chat.last().map(String::as_str), Some("opencode"));
+    assert_eq!(
+        fs::read_to_string(env.credentials_file()).unwrap(),
+        format!("{FINAL}\n")
+    );
+    assert_eq!(
+        fs::metadata(env.credentials_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn running_session_auth_command_reconciles_snapshot_and_exports_changes() {
+    const SHARED: &str = r#"[{"id":"cred_shared","integrationID":"anthropic","label":"shared","active":true,"value":{"type":"key","key":"shared-key"}}]"#;
+    const STALE: &str = r#"[{"id":"cred_stale","integrationID":"openai","label":"stale","active":true,"value":{"type":"key","key":"stale-key"}}]"#;
+    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
+
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    assert_ok(&env.skybox(&project, &[]));
+    let (_, data_dir, _, _) = env.session_dirs(&project);
+    env.write_shared_credentials(&format!("{SHARED}\n"));
+    env.reset_auth_export_count();
+
+    let before = env.podman_invocations().len();
+    let output = env.skybox_env(
+        &project,
+        &["opencode", "auth", "login"],
+        &[
+            ("FAKE_PODMAN_AUTH_EXPORT_INITIAL", STALE),
+            ("FAKE_PODMAN_AUTH_EXPORT", FINAL),
+        ],
+    );
+    assert_ok(&output);
+    let import_path = data_dir
+        .join("home/.local/share/opencode/credentials/credentials.json")
+        .display()
+        .to_string();
+    let commands = env.opencode_commands_since(before);
+    assert_eq!(
+        commands,
+        vec![
+            vec!["auth".to_owned(), "export".to_owned()],
+            vec![
+                "auth".to_owned(),
+                "logout".to_owned(),
+                "openai".to_owned(),
+                "cred_stale".to_owned(),
+            ],
+            vec!["auth".to_owned(), "import".to_owned(), import_path],
+            vec!["auth".to_owned(), "login".to_owned()],
+            vec!["auth".to_owned(), "export".to_owned()],
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(env.credentials_file()).unwrap(),
+        format!("{FINAL}\n")
+    );
+}
+
+#[test]
+fn empty_shared_snapshot_is_authoritative_for_session_credentials() {
+    const STALE: &str = r#"[{"id":"cred_stale","integrationID":"openai","label":"stale","active":true,"value":{"type":"key","key":"stale-key"}}]"#;
+
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    assert_ok(&env.skybox(&project, &[]));
+    assert_eq!(fs::read_to_string(env.credentials_file()).unwrap(), "[]\n");
+    env.reset_auth_export_count();
+
+    let before = env.podman_invocations().len();
+    let output = env.skybox_env(
+        &project,
+        &["opencode", "auth", "list"],
+        &[("FAKE_PODMAN_AUTH_EXPORT", STALE)],
+    );
+    assert_ok(&output);
+    let commands = env.opencode_commands_since(before);
+    assert_eq!(
+        commands,
+        vec![
+            vec!["auth".to_owned(), "export".to_owned()],
+            vec![
+                "auth".to_owned(),
+                "logout".to_owned(),
+                "openai".to_owned(),
+                "cred_stale".to_owned(),
+            ],
+            vec!["auth".to_owned(), "list".to_owned()],
+        ]
+    );
+    assert_eq!(fs::read_to_string(env.credentials_file()).unwrap(), "[]\n");
+}
+
+#[test]
+fn one_off_auth_login_uses_private_scratch_data_dir_and_shared_credentials() {
+    const SHARED: &str = r#"[{"id":"cred_shared","integrationID":"anthropic","label":"shared","active":true,"value":{"type":"key","key":"shared-key"}}]"#;
+    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
+
+    let env = FakeEnv::new();
+    let standalone = env.project("standalone");
+    env.write_shared_credentials(&format!("{SHARED}\n"));
+    env.reset_auth_export_count();
+
+    let before = env.podman_invocations().len();
+    let output = env.skybox_env(
+        &standalone,
+        &["opencode", "auth", "login"],
+        &[
+            ("FAKE_PODMAN_AUTH_EXPORT_INITIAL", "[]"),
+            ("FAKE_PODMAN_AUTH_EXPORT", FINAL),
+        ],
+    );
+    assert_ok(&output);
+    let invocations = env.podman_invocations();
+    let new = &invocations[before..];
+    let runs = run_invocations(new, false);
+    assert_eq!(runs.len(), 4);
+    assert_eq!(run_invocations(new, true).len(), 0);
+
+    let mut scratch_sources = Vec::new();
+    for invocation in runs {
+        assert!(invocation.contains(&"--rm".to_owned()));
+        let volumes = value_after(invocation, "--volume");
+        let suffix = ":/home/agent/.local/share/opencode:rw";
+        let scratch = volumes
+            .iter()
+            .find(|volume| volume.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing scratch mount: {volumes:?}"));
+        let source = scratch.strip_suffix(suffix).unwrap().to_owned();
+        let source_path = Path::new(&source);
+        assert!(source_path.starts_with(env.runtime.join("skybox")));
+        assert!(source_path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("auth-")));
+        scratch_sources.push(source);
+        assert!(volumes.contains(
+            &format!(
+                "{}:/home/agent/.local/share/opencode/credentials:ro",
+                env.agent.join("opencode/credentials").display()
+            )
+            .as_str()
+        ));
+        assert!(volumes.iter().all(|volume| !volume.contains("/projects/")));
+        let envs = value_after(invocation, "--env");
+        assert!(envs.contains(&"HOME=/home/agent"));
+    }
+    assert!(scratch_sources.windows(2).all(|pair| pair[0] == pair[1]));
+    let scratch_root = Path::new(&scratch_sources[0]).parent().unwrap();
+    assert!(
+        !scratch_root.exists(),
+        "scratch directory must be removed after the command"
+    );
+
+    let import_path = "/home/agent/.local/share/opencode/credentials/credentials.json";
+    let commands = env.opencode_commands_since(before);
+    assert_eq!(
+        commands,
+        vec![
+            vec!["auth".to_owned(), "export".to_owned()],
+            vec![
+                "auth".to_owned(),
+                "import".to_owned(),
+                import_path.to_owned()
+            ],
+            vec!["auth".to_owned(), "login".to_owned()],
+            vec!["auth".to_owned(), "export".to_owned()],
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(env.credentials_file()).unwrap(),
+        format!("{FINAL}\n")
+    );
+    assert_eq!(session::list_count(&env.state), 0);
+}
+
+#[test]
+fn corrupt_shared_credentials_warn_and_are_not_overwritten() {
+    const FINAL: &str = r#"[{"id":"cred_final","integrationID":"openai","label":"final","active":true,"value":{"type":"key","key":"final-key"}}]"#;
+
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    env.write_shared_credentials("not json\n");
+    let output = env.skybox_env(&project, &[], &[("FAKE_PODMAN_AUTH_EXPORT", FINAL)]);
+    assert_ok(&output);
+    let error = stderr(&output);
+    assert!(
+        error.contains("warning: could not sync shared OpenCode credentials"),
+        "{error}"
+    );
+    assert!(error.contains("not valid JSON"), "{error}");
+    assert_eq!(
+        fs::read_to_string(env.credentials_file()).unwrap(),
+        "not json\n"
+    );
+    assert_eq!(env.opencode_commands_since(0), vec![Vec::<String>::new()]);
 }
 
 #[test]
@@ -1122,6 +1485,7 @@ fn builtin_containerfile_uses_single_target_install_commands() {
         "/home/agent/.local/state",
         "/home/agent/.config/opencode",
         "/home/agent/.local/share/opencode",
+        "/home/agent/.local/share/opencode/credentials",
     ] {
         assert!(
             text.contains(directory),
