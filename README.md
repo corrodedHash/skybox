@@ -345,8 +345,9 @@ snapshot in sync: before opening the TUI with `skybox` and before
 `skybox opencode auth …` it reconciles the session database with the snapshot
 (`opencode auth logout` for session credentials missing from or different from
 the snapshot, then `opencode auth import` for missing shared entries); after a
-successful chat or `auth login`/`auth logout`/`auth import`/`auth switch` it
-exports the session credentials back to the snapshot atomically (mode `0600`).
+chat exits or after a successful `auth login`/`auth logout`/`auth import`/
+`auth switch` it exports the session credentials back to the snapshot atomically
+(mode `0600`).
 Logins, logouts, account switches, and refreshed credentials therefore
 propagate across sessions while histories, caches, and `opencode.db` stay
 per-session. A missing snapshot (fresh install, or upgrade from 2.0.0) is
