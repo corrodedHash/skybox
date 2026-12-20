@@ -27,8 +27,8 @@
 "cocogitto" = "7.0.0"
 
 [tasks.release]
-description = "Bump Cargo.toml/Cargo.lock and tag the next version from conventional commits"
-run = "cog bump --auto"
+description = "Bump Cargo.toml/Cargo.lock and create the annotated v-tag from conventional commits"
+run = "cog bump --auto --annotated 'Release v{% raw %}{{ version }}{% endraw %}'"
 
 [tasks.test]
 description = "Run the Rust workspace tests"
