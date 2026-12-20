@@ -184,16 +184,22 @@ change's design says otherwise).
 
 The root `Cargo.toml`'s `[workspace.package].version` is the single product
 version (D17); `packaging/PKGBUILD` derives `pkgver` from it, and `pkgrel` is
-the Arch-only package revision. The rule is Arch's:
+the Arch-only package revision.
 
-- **A behavior change bumps the product version** — new features, fixes, changed
-  defaults. Run `mise run release --pkgver X.Y.Z`, which updates `Cargo.toml`
-  and `Cargo.lock` and resets `pkgrel` to 1.
-- **A packaging-only change bumps `pkgrel`** — dependencies, build/install
-  hooks, checksum refresh, or an implementation-only rewrite. Run
-  `mise run release`. The Rust workspace is copied in `prepare()` and is not in
-  `source=()`; edits to the `.install` hook or built-in image definitions under
-  `packaging/images/` (including the
+- **PRs do not bump versions.** Use conventional commit subjects (`feat:`,
+  `fix:`, `feat!:`) and leave `[workspace.package].version` and `pkgrel`
+  untouched. After merges land on `main`, `mise run release` runs `cog bump
+  --auto` (configured in `cog.toml`): it derives the next SemVer version from
+  commits since the last `vX.Y.Z` tag, updates `Cargo.toml` and `Cargo.lock`,
+  commits the bump, and creates the `vX.Y.Z` tag. Push the commit and tag with
+  `git push --follow-tags`. The commit message is the release note.
+- **Packaging stays manual.** The version bump does not touch
+  `packaging/PKGBUILD`; reset `pkgrel` to 1 for a new product version and
+  refresh `sha256sums` by hand. A **packaging-only change** (dependencies,
+  build/install hooks, checksum refresh, or an implementation-only rewrite)
+  bumps `pkgrel` via `./scripts/packaging` or manually. The Rust workspace is
+  copied in `prepare()` and is not in `source=()`; edits to the `.install` hook
+  or built-in image definitions under `packaging/images/` (including the
   `packaging/Containerfile{,.base-arch-1}` symlinks) still need a revision,
   edits to files in `source=()` (such as the built-in `Containerfile`s) also
   invalidate `sha256sums`, and any change to shipped code needs a revision —
@@ -201,8 +207,6 @@ the Arch-only package revision. The rule is Arch's:
 - **Docs change nothing.** `README.md`, `AGENTS.md`, `openspec/` and `.agents/`
   are not in `source=()`, so a commit touching only them needs no revision at
   all.
-
-Committing and tagging stay manual; the commit message is the release note.
 
 ## Where things go
 

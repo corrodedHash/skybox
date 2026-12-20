@@ -191,9 +191,9 @@ default image selection in config.
    fake-Podman tests.
 2. Add pi descriptor, pi shared bootstrap, explicit `skybox pi`, and built-in
    pi image definition; update packaging and tests.
-3. Update README, AGENTS invariants, openspec config context; bump product
-   version 2.1.0 → 2.2.0 via `mise run release --pkgver 2.2.0` and refresh
-   packaging sums.
+3. Update README, AGENTS invariants, openspec config context; packaging sums
+   are refreshed manually, and the product version bump happens after merge via
+   `mise run release` (cocogitto derives it from conventional commits).
 4. Existing sessions need no migration (missing record override = OpenCode);
    first use of pi initializes `$XDG_DATA_HOME/skybox/agent/pi/`. Rollback to
    the previous package keeps session state and ignores the extra record

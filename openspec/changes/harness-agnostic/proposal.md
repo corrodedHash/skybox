@@ -80,7 +80,8 @@ OpenCode agent.
   `skybox-mcp`, `skybox-policy`, `skybox-egress`, `skybox-proto`, or `vm/`.
 - **Packaging:** add `packaging/images/pi/Containerfile` and install it with
   the existing default image definition; update `packaging/PKGBUILD` and
-  `sha256sums`; behavior change bumps the product version from 2.1.0 to 2.2.0.
+  `sha256sums`; do not bump the product version in the PR — after merge,
+  `mise run release` derives the next SemVer version from conventional commits.
 - **Docs/specs:** `README.md`, `AGENTS.md`, `openspec/config.yaml`, and the
   delta specs/design in this change. Tests cover both harnesses, config/record
   compatibility, mounts/fingerprints, forbidden mounts, and fake-Podman
