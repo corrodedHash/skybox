@@ -15,32 +15,19 @@
 //! }
 //! ```
 //!
-//! Every image name and path is validated before any session state or
-//! container is touched.
+//! Image definitions and strict conventional discovery under
+//! `$XDG_CONFIG_HOME/skybox/images/<name>/Containerfile` are handled by
+//! `images`; every image name and path is validated before any session state
+//! or container is touched.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::paths::Paths;
-
-pub const BUILTIN_DEFAULT: &str = "default";
-pub const BUILTIN_IMAGES: &[&str] = &[BUILTIN_DEFAULT];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImageDefinition {
-    /// Built-in image definition shipped by the package.
-    BuiltinDefault,
-    /// A prebuilt image reference pulled if absent.
-    Prebuilt { reference: String },
-    /// A user Containerfile built with the given context directory.
-    Containerfile {
-        containerfile: PathBuf,
-        context: PathBuf,
-    },
-}
+use crate::images::{self, ImageDefinition, BUILTIN_DEFAULT, BUILTIN_IMAGES};
+use crate::paths::{parse_absolute_path, Paths};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -60,14 +47,13 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load and validate the config file. A missing file means defaults.
+    /// Load and validate the config file. A missing file means default config,
+    /// but conventional image directories are still discovered.
     pub fn load(paths: &Paths) -> Result<Self, String> {
         let path = paths.config_file();
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}".to_owned(),
             Err(error) => {
                 return Err(format!(
                     "could not read skybox config {}: {error}",
@@ -75,12 +61,21 @@ impl Config {
                 ))
             }
         };
-        Self::parse(&text)
+        Self::parse_with_images_dir(&text, Some(&paths.user_images_dir()))
             .map_err(|error| format!("invalid skybox config {}: {error}", path.display()))
     }
 
-    /// Parse, validate and filesystem-check a config document.
+    /// Parse and validate a config document without conventional image
+    /// discovery (used by unit tests).
+    #[cfg(test)]
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with_images_dir(text, None)
+    }
+
+    fn parse_with_images_dir(
+        text: &str,
+        user_images_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
         let Some(object) = value.as_object() else {
@@ -92,21 +87,19 @@ impl Config {
             }
         }
 
-        let mut images = BTreeMap::new();
+        let mut images_map = BTreeMap::new();
         if let Some(images_value) = object.get("images") {
             let Some(images_object) = images_value.as_object() else {
                 return Err("`images` must be an object".to_owned());
             };
             for (name, spec) in images_object {
-                validate_image_name(name)?;
-                if BUILTIN_IMAGES.contains(&name.as_str()) {
-                    return Err(format!(
-                        "image `{name}` is reserved for a built-in image; choose another name"
-                    ));
-                }
-                let definition = parse_image_definition(name, spec)?;
-                images.insert(name.clone(), definition);
+                let definition = images::parse_configured_image(name, spec)?;
+                images_map.insert(name.clone(), definition);
             }
+        }
+
+        if let Some(images_dir) = user_images_dir {
+            images::discover_images(&mut images_map, images_dir)?;
         }
 
         let mut projects = Vec::new();
@@ -120,7 +113,7 @@ impl Config {
                         "project entry `{prefix}` must name an image string"
                     ));
                 };
-                validate_image_name(image)?;
+                images::validate_image_name(image)?;
                 let prefix = parse_absolute_path(prefix, "project path")?;
                 if projects
                     .iter()
@@ -138,7 +131,7 @@ impl Config {
         let default_image = match object.get("default_image") {
             None | Some(Value::Null) => BUILTIN_DEFAULT.to_owned(),
             Some(Value::String(name)) => {
-                validate_image_name(name)?;
+                images::validate_image_name(name)?;
                 name.clone()
             }
             Some(_) => return Err("`default_image` must be a string".to_owned()),
@@ -147,7 +140,7 @@ impl Config {
         let config = Self {
             default_image,
             projects,
-            images,
+            images: images_map,
         };
 
         config.validate_image_name(&config.default_image)?;
@@ -163,13 +156,13 @@ impl Config {
     }
 
     pub fn validate_image_name(&self, name: &str) -> Result<(), String> {
-        validate_image_name(name)?;
+        images::validate_image_name(name)?;
         if BUILTIN_IMAGES.contains(&name) || self.images.contains_key(name) {
             Ok(())
         } else {
             Err(format!(
-                "unknown image `{name}` — define it under `images` in {} or use a built-in image ({})",
-                "config.json",
+                "unknown image `{name}` — define it under `images` in config.json, create \
+                 $XDG_CONFIG_HOME/skybox/images/{name}/Containerfile, or use a built-in image ({})",
                 BUILTIN_IMAGES.join(", ")
             ))
         }
@@ -185,7 +178,7 @@ impl Config {
     /// Project-tree image selection: longest matching absolute path prefix;
     /// otherwise the configured default image.
     pub fn select_project_image(&self, project: &Path) -> String {
-        let project = normalize_existing(project);
+        let project = crate::paths::normalize_or_canonical(project);
         let mut best: Option<(usize, &str)> = None;
         for (prefix, image) in &self.projects {
             if skybox_policy::path_is_under(&project, prefix) {
@@ -214,159 +207,10 @@ impl Config {
     }
 }
 
-/// Local tag for built-in and user Containerfile images. Version-tagged so a
-/// product upgrade builds a fresh image.
-pub fn local_image_tag(name: &str, version: &str) -> String {
-    format!("localhost/skybox/{name}:{version}")
-}
-
-fn validate_image_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("image name must not be empty".to_owned());
-    }
-    if name.len() > 128 {
-        return Err("image name is too long".to_owned());
-    }
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return Err("image name must not be empty".to_owned());
-    };
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        return Err(format!(
-            "invalid image name `{name}`: must start with a lowercase letter or digit"
-        ));
-    }
-    if !bytes.all(|byte| {
-        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
-    }) {
-        return Err(format!(
-            "invalid image name `{name}`: use lowercase letters, digits, `.`, `_` or `-`"
-        ));
-    }
-    Ok(())
-}
-
-fn parse_image_definition(name: &str, spec: &Value) -> Result<ImageDefinition, String> {
-    if let Some(reference) = spec.as_str() {
-        return validate_reference(name, reference)
-            .map(|reference| ImageDefinition::Prebuilt { reference });
-    }
-    let Some(object) = spec.as_object() else {
-        return Err(format!(
-            "image `{name}` must be a string reference or an object with `image` or `containerfile` and `context`"
-        ));
-    };
-    for key in object.keys() {
-        if !matches!(key.as_str(), "image" | "containerfile" | "context") {
-            return Err(format!("image `{name}` has unknown field `{key}`"));
-        }
-    }
-    let has_image = object.contains_key("image");
-    let has_containerfile = object.contains_key("containerfile");
-    let has_context = object.contains_key("context");
-    if has_image && (has_containerfile || has_context) {
-        return Err(format!(
-            "image `{name}` must define either `image` or `containerfile` + `context`, not both"
-        ));
-    }
-    if has_image {
-        let Some(reference) = object.get("image").and_then(Value::as_str) else {
-            return Err(format!("image `{name}`: `image` must be a string"));
-        };
-        return validate_reference(name, reference)
-            .map(|reference| ImageDefinition::Prebuilt { reference });
-    }
-    if has_containerfile || has_context {
-        let Some(containerfile) = object.get("containerfile").and_then(Value::as_str) else {
-            return Err(format!(
-                "image `{name}`: `containerfile` and `context` must both be absolute paths"
-            ));
-        };
-        let Some(context) = object.get("context").and_then(Value::as_str) else {
-            return Err(format!(
-                "image `{name}`: `containerfile` and `context` must both be absolute paths"
-            ));
-        };
-        let containerfile =
-            parse_absolute_path(containerfile, &format!("image `{name}` containerfile"))?;
-        let context = parse_absolute_path(context, &format!("image `{name}` context"))?;
-        let file_meta = fs::metadata(&containerfile).map_err(|error| {
-            format!(
-                "image `{name}` containerfile {} is not readable: {error}",
-                containerfile.display()
-            )
-        })?;
-        if !file_meta.is_file() {
-            return Err(format!(
-                "image `{name}` containerfile {} is not a regular file",
-                containerfile.display()
-            ));
-        }
-        let context_meta = fs::metadata(&context).map_err(|error| {
-            format!(
-                "image `{name}` context {} is not accessible: {error}",
-                context.display()
-            )
-        })?;
-        if !context_meta.is_dir() {
-            return Err(format!(
-                "image `{name}` context {} is not a directory",
-                context.display()
-            ));
-        }
-        return Ok(ImageDefinition::Containerfile {
-            containerfile,
-            context,
-        });
-    }
-    Err(format!(
-        "image `{name}` must define either `image` or `containerfile` + `context`"
-    ))
-}
-
-fn validate_reference(name: &str, reference: &str) -> Result<String, String> {
-    let reference = reference.trim();
-    if reference.is_empty() {
-        return Err(format!("image `{name}` has an empty image reference"));
-    }
-    if reference.starts_with('-') {
-        return Err(format!(
-            "image `{name}` reference `{reference}` must not start with `-`"
-        ));
-    }
-    if reference
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err(format!(
-            "image `{name}` reference `{reference}` must not contain whitespace or control characters"
-        ));
-    }
-    Ok(reference.to_owned())
-}
-
-/// Absolute path without `.`/`..` tricks, canonicalized when it exists.
-fn parse_absolute_path(value: &str, label: &str) -> Result<PathBuf, String> {
-    let path = Path::new(value);
-    if value.is_empty() || !path.is_absolute() {
-        return Err(format!("{label} `{value}` must be an absolute path"));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(format!("{label} `{value}` must not contain `..`"));
-    }
-    Ok(normalize_existing(path))
-}
-
-fn normalize_existing(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| skybox_policy::normalize_path(path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::local_image_tag;
 
     fn write_file(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -523,6 +367,61 @@ mod tests {
             context.display()
         );
         assert!(Config::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn directory_discovery_coexists_with_config_and_resolves_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("config/skybox/images");
+        let rust_dir = root.join("rust");
+        fs::create_dir_all(&rust_dir).unwrap();
+        let containerfile = rust_dir.join("Containerfile");
+        write_file(
+            &containerfile,
+            "# skybox-base: arch-1\nARG SKYBOX_BASE\nFROM ${SKYBOX_BASE}\n",
+        );
+        write_file(&rust_dir.join("config.toml"), "x = 1\n");
+        let project = temp.path().join("work/rust");
+        fs::create_dir_all(&project).unwrap();
+        let text = format!(
+            r#"{{"projects":{{"{}":"rust"}},"images":{{"node":"docker.io/library/node:24"}}}}"#,
+            project.parent().unwrap().display()
+        );
+        let config = Config::parse_with_images_dir(&text, Some(&root)).unwrap();
+        assert_eq!(config.resolve_name(None, &project).unwrap(), "rust");
+        assert_eq!(
+            config.image_definition("rust").unwrap(),
+            ImageDefinition::Containerfile {
+                containerfile,
+                context: rust_dir,
+            }
+        );
+        assert_eq!(
+            config.image_definition("node").unwrap(),
+            ImageDefinition::Prebuilt {
+                reference: "docker.io/library/node:24".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn directory_discovery_rejects_conflict_with_config_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("rust")).unwrap();
+        write_file(&root.join("rust/Containerfile"), "FROM scratch\n");
+        let context = root.join("rust");
+        let error = Config::parse_with_images_dir(
+            &format!(
+                r#"{{"images":{{"rust":{{"containerfile":"{}","context":"{}"}}}}}}"#,
+                root.join("rust/Containerfile").display(),
+                context.display()
+            ),
+            Some(&root),
+        )
+        .unwrap_err();
+        assert!(error.contains("defined both"), "{error}");
     }
 
     #[test]

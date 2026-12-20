@@ -18,10 +18,9 @@ use sha2::{Digest, Sha256};
 use skybox_types::session::{BRIDGE_SOCKET_PATH, EXPORTS_ENV};
 
 use crate::agent::CONTAINER_MCP_PATH;
-use crate::config::{local_image_tag, Config, ImageDefinition, BUILTIN_DEFAULT};
+use crate::images::PreparedImage;
 use crate::preflight::resolve_podman_binary;
 
-pub const DEFAULT_IMAGES_DIR: &str = "/usr/share/skybox/images";
 pub const DEFAULT_SKYBOX_MCP: &str = "/usr/bin/skybox-mcp";
 
 pub fn podman_binary() -> Result<PathBuf, String> {
@@ -51,13 +50,6 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
         })
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable(candidate))
-}
-
-pub fn images_dir() -> PathBuf {
-    env::var_os("SKYBOX_IMAGES_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGES_DIR))
 }
 
 fn validate_skybox_mcp(path: &Path) -> Result<PathBuf, String> {
@@ -117,7 +109,8 @@ pub struct ContainerSpec {
     pub container_name: Option<String>,
     pub session_id: Option<String>,
     pub image_name: String,
-    pub image_ref: String,
+    /// Prepared image reference plus resolved local image identity.
+    pub image: PreparedImage,
     pub project: Option<PathBuf>,
     /// Path-identical per-session data directory mounted at the same path.
     pub session_dir: Option<PathBuf>,
@@ -162,7 +155,8 @@ fn hash_path(hasher: &mut Sha256, path: Option<&Path>) {
 pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     let mut hasher = Sha256::new();
     hash_field(&mut hasher, spec.image_name.as_bytes());
-    hash_field(&mut hasher, spec.image_ref.as_bytes());
+    hash_field(&mut hasher, spec.image.reference.as_bytes());
+    hash_field(&mut hasher, spec.image.id.as_bytes());
     hash_field(
         &mut hasher,
         spec.session_id.as_deref().unwrap_or("").as_bytes(),
@@ -221,7 +215,7 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
     push_pair(
         &mut args,
         "--label",
-        format!("skybox.image_ref={}", spec.image_ref),
+        format!("skybox.image_ref={}", spec.image.reference),
     );
     push_pair(
         &mut args,
@@ -324,7 +318,7 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
         );
     }
 
-    args.push(spec.image_ref.clone().into());
+    args.push(spec.image.reference.clone().into());
     args.extend(command.iter().cloned());
     args
 }
@@ -366,168 +360,8 @@ pub fn exec_command(
     command
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImagePlan {
-    LocalBuild {
-        tag: String,
-        containerfile: PathBuf,
-        context: PathBuf,
-    },
-    Prebuilt {
-        reference: String,
-    },
-}
-
-impl ImagePlan {
-    pub fn reference(&self) -> &str {
-        match self {
-            ImagePlan::LocalBuild { tag, .. } => tag,
-            ImagePlan::Prebuilt { reference } => reference,
-        }
-    }
-}
-
-/// Validate an image definition and compute local build inputs without
-/// touching Podman storage or session state.
-pub fn plan_image(
-    config: &Config,
-    name: &str,
-    images_dir: &Path,
-    version: &str,
-) -> Result<ImagePlan, String> {
-    config.validate_image_name(name)?;
-    match config
-        .image_definition(name)
-        .ok_or_else(|| format!("unknown image `{name}`"))?
-    {
-        ImageDefinition::BuiltinDefault => {
-            let context = images_dir.join(BUILTIN_DEFAULT);
-            let containerfile = context.join("Containerfile");
-            if !containerfile.is_file() {
-                return Err(format!(
-                    "built-in image definition {} is missing; reinstall opencode-skybox or set \
-                     SKYBOX_IMAGES_DIR",
-                    containerfile.display()
-                ));
-            }
-            Ok(ImagePlan::LocalBuild {
-                tag: local_image_tag(name, version),
-                containerfile,
-                context,
-            })
-        }
-        ImageDefinition::Containerfile {
-            containerfile,
-            context,
-        } => Ok(ImagePlan::LocalBuild {
-            tag: local_image_tag(name, version),
-            containerfile,
-            context,
-        }),
-        ImageDefinition::Prebuilt { reference } => Ok(ImagePlan::Prebuilt { reference }),
-    }
-}
-
 fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
-}
-
-pub fn image_exists(podman: &Path, reference: &str) -> Result<bool, String> {
-    let status = Command::new(podman)
-        .args(["image", "exists", reference])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|error| format!("could not run {}: {error}", podman.display()))?;
-    Ok(status.success())
-}
-
-/// Ensure the image exists locally, lazily building or pulling it. Any
-/// failure is fatal before session/project state is modified.
-pub fn prepare_image(
-    podman: &Path,
-    config: &Config,
-    name: &str,
-    images_dir: &Path,
-    version: &str,
-) -> Result<String, i32> {
-    let plan = plan_image(config, name, images_dir, version).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    match plan {
-        ImagePlan::LocalBuild {
-            tag,
-            containerfile,
-            context,
-        } => {
-            match image_exists(podman, &tag) {
-                Ok(true) => return Ok(tag),
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!("skybox: {error}");
-                    return Err(1);
-                }
-            }
-            eprintln!(
-                "skybox: building image `{name}` ({}) from {}",
-                tag,
-                containerfile.display()
-            );
-            let mut command = Command::new(podman);
-            command
-                .arg("build")
-                .arg("--tag")
-                .arg(&tag)
-                .arg("--file")
-                .arg(&containerfile)
-                .arg(&context);
-            match command.status() {
-                Ok(status) if status.success() => Ok(tag),
-                Ok(status) => {
-                    eprintln!(
-                        "skybox: image build failed for `{name}` (exit {}) — project and session \
-                         state were not changed",
-                        exit_code(status)
-                    );
-                    Err(exit_code(status).max(1))
-                }
-                Err(error) => {
-                    eprintln!("skybox: could not run podman build: {error}");
-                    Err(127)
-                }
-            }
-        }
-        ImagePlan::Prebuilt { reference } => {
-            match image_exists(podman, &reference) {
-                Ok(true) => return Ok(reference),
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!("skybox: {error}");
-                    return Err(1);
-                }
-            }
-            eprintln!("skybox: pulling image `{name}` ({reference})");
-            let mut command = Command::new(podman);
-            command.arg("pull").arg(&reference);
-            match command.status() {
-                Ok(status) if status.success() => Ok(reference),
-                Ok(status) => {
-                    eprintln!(
-                        "skybox: image pull failed for `{name}` (exit {}) — project and session \
-                         state were not changed",
-                        exit_code(status)
-                    );
-                    Err(exit_code(status).max(1))
-                }
-                Err(error) => {
-                    eprintln!("skybox: could not run podman pull: {error}");
-                    Err(127)
-                }
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -644,7 +478,7 @@ pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> 
                 && info.labels.get("skybox.image").map(String::as_str)
                     == Some(spec.image_name.as_str())
                 && info.labels.get("skybox.image_ref").map(String::as_str)
-                    == Some(spec.image_ref.as_str())
+                    == Some(spec.image.reference.as_str())
                 && info.labels.get("skybox.config").map(String::as_str)
                     == Some(fingerprint.as_str())
                 && info.labels.get("skybox.project").map(String::as_str) == Some(project.as_str());
@@ -738,7 +572,6 @@ pub fn chat_command(podman: &Path, container_name: &str) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
     use skybox_types::session::{exports_descriptor, ExportEntry};
 
     fn spec(project: &Path, session_dir: &Path, shared: &SharedLayer) -> ContainerSpec {
@@ -752,7 +585,10 @@ mod tests {
             container_name: Some("skybox-project-0123456789ab".to_owned()),
             session_id: Some("project-0123456789ab".to_owned()),
             image_name: "default".to_owned(),
-            image_ref: "localhost/skybox/default:1.2.3".to_owned(),
+            image: PreparedImage {
+                reference: "localhost/skybox/default:1.2.3".to_owned(),
+                id: "sha256:test".to_owned(),
+            },
             project: Some(project.to_path_buf()),
             session_dir: Some(session_dir.to_path_buf()),
             home: session_dir.join("home"),
@@ -950,7 +786,10 @@ mod tests {
             container_name: None,
             session_id: None,
             image_name: "default".to_owned(),
-            image_ref: "localhost/skybox/default:1.0.0".to_owned(),
+            image: PreparedImage {
+                reference: "localhost/skybox/default:1.0.0".to_owned(),
+                id: "sha256:test".to_owned(),
+            },
             project: None,
             session_dir: None,
             home: PathBuf::from("/home/agent"),
@@ -984,31 +823,6 @@ mod tests {
         assert!(volumes
             .contains(&format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display()).as_str()));
         assert!(!volumes.iter().any(|volume| volume.contains(":/run/skybox")));
-    }
-
-    #[test]
-    fn image_plan_uses_version_tag_and_requires_builtin_containerfile() {
-        let temp = tempfile::tempdir().unwrap();
-        let images = temp.path().join("images");
-        let default_dir = images.join("default");
-        fs::create_dir_all(&default_dir).unwrap();
-        fs::write(default_dir.join("Containerfile"), "FROM scratch\n").unwrap();
-
-        let config = Config::default();
-        assert_eq!(
-            plan_image(&config, "default", &images, "9.9.9").unwrap(),
-            ImagePlan::LocalBuild {
-                tag: "localhost/skybox/default:9.9.9".to_owned(),
-                containerfile: default_dir.join("Containerfile"),
-                context: default_dir.clone(),
-            }
-        );
-        let error = plan_image(&Config::default(), "missing", &images, "9.9.9").unwrap_err();
-        assert!(error.contains("unknown image"), "{error}");
-
-        fs::remove_file(default_dir.join("Containerfile")).unwrap();
-        let error = plan_image(&config, "default", &images, "9.9.9").unwrap_err();
-        assert!(error.contains("Containerfile"), "{error}");
     }
 
     #[test]
@@ -1053,35 +867,6 @@ mod tests {
         let mut changed = spec.clone();
         changed.mcp_binary = PathBuf::from("/usr/bin/other-skybox-mcp");
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
-    }
-
-    #[test]
-    fn image_plan_supports_user_containerfile_and_prebuilt() {
-        let temp = tempfile::tempdir().unwrap();
-        let context = temp.path().join("ctx");
-        fs::create_dir_all(&context).unwrap();
-        let containerfile = context.join("Containerfile");
-        fs::write(&containerfile, "FROM scratch\n").unwrap();
-        let text = format!(
-            r#"{{"images":{{"rust":{{"containerfile":"{}","context":"{}"}},"node":{{"image":"docker.io/library/node:24"}}}}}}"#,
-            containerfile.display(),
-            context.display()
-        );
-        let config = Config::parse(&text).unwrap();
-        assert_eq!(
-            plan_image(&config, "rust", temp.path(), "1.0.0").unwrap(),
-            ImagePlan::LocalBuild {
-                tag: "localhost/skybox/rust:1.0.0".to_owned(),
-                containerfile,
-                context,
-            }
-        );
-        assert_eq!(
-            plan_image(&config, "node", temp.path(), "1.0.0").unwrap(),
-            ImagePlan::Prebuilt {
-                reference: "docker.io/library/node:24".to_owned(),
-            }
-        );
     }
 
     #[test]

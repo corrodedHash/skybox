@@ -12,6 +12,7 @@
 mod agent;
 mod bridge;
 mod config;
+mod images;
 mod paths;
 mod podman;
 mod preflight;
@@ -24,6 +25,7 @@ use std::process::{Command, ExitStatus};
 
 use agent::AgentLayer;
 use config::Config;
+use images::PreparedImage;
 use paths::{canonical_project, session_id, validate_project_path, Paths};
 use podman::{ContainerSpec, SharedLayer};
 use session::{BridgeState, SessionRecord};
@@ -554,7 +556,7 @@ fn shared_layer(layer: &AgentLayer) -> SharedLayer {
 fn session_spec(
     record: &SessionRecord,
     image_name: &str,
-    image_ref: &str,
+    image: &PreparedImage,
     data_dir: &Path,
     runtime_dir: &Path,
     layer: &AgentLayer,
@@ -569,7 +571,7 @@ fn session_spec(
         container_name: Some(record.container_name.clone()),
         session_id: Some(record.session_id.clone()),
         image_name: image_name.to_owned(),
-        image_ref: image_ref.to_owned(),
+        image: image.clone(),
         project: Some(project.clone()),
         session_dir: Some(data_dir.to_path_buf()),
         home: data_dir.join("home"),
@@ -696,13 +698,13 @@ fn launch(flags: &Flags) -> Result<(), i32> {
     })?;
     let podman = podman_for_state_commands()?;
     let version = env!("CARGO_PKG_VERSION");
-    let images_dir = podman::images_dir();
+    let images_dir = images::images_dir();
     let mcp_binary = podman::skybox_mcp_binary().map_err(|error| {
         eprintln!("skybox: {error}");
         1
     })?;
-    let image_ref =
-        podman::prepare_image(&podman, &config, &effective_image, &images_dir, version)?;
+    let prepared_image =
+        images::prepare_image(&podman, &config, &effective_image, &images_dir, version)?;
 
     let (data_dir, _home, layer) = ensure_session_directories(&paths, &session_id, &project)
         .map_err(|error| {
@@ -738,7 +740,7 @@ fn launch(flags: &Flags) -> Result<(), i32> {
     let spec = session_spec(
         &record,
         &effective_image,
-        &image_ref,
+        &prepared_image,
         &data_dir,
         &runtime_dir,
         &layer,
@@ -845,7 +847,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     })?;
     let podman = podman_for_state_commands()?;
     let version = env!("CARGO_PKG_VERSION");
-    let images_dir = podman::images_dir();
+    let images_dir = images::images_dir();
     let mcp_binary = podman::skybox_mcp_binary().map_err(|error| {
         eprintln!("skybox: {error}");
         1
@@ -854,7 +856,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     let layer = AgentLayer::for_paths(&paths);
 
     if let Some(record) = &record_opt {
-        let expected_ref = podman::plan_image(&config, &effective_image, &images_dir, version)
+        let expected_ref = images::plan_image(&config, &effective_image, &images_dir, version)
             .ok()
             .map(|plan| plan.reference().to_owned());
         let running_matches = podman::inspect_container(&podman, &record.container_name)
@@ -888,8 +890,8 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         }
     }
 
-    let image_ref =
-        podman::prepare_image(&podman, &config, &effective_image, &images_dir, version)?;
+    let prepared_image =
+        images::prepare_image(&podman, &config, &effective_image, &images_dir, version)?;
 
     layer.initialize().map_err(|error| {
         eprintln!("skybox: {error}");
@@ -915,7 +917,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                 container_name: None,
                 session_id: Some(record.session_id.clone()),
                 image_name: effective_image,
-                image_ref,
+                image: prepared_image.clone(),
                 project: Some(project_mount),
                 session_dir: Some(data_dir.clone()),
                 home,
@@ -930,7 +932,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             container_name: None,
             session_id: None,
             image_name: effective_image,
-            image_ref,
+            image: prepared_image,
             project: None,
             session_dir: None,
             home: PathBuf::from("/home/agent"),
@@ -1117,6 +1119,7 @@ mod tests {
             include_str!("main.rs"),
             include_str!("paths.rs"),
             include_str!("config.rs"),
+            include_str!("images.rs"),
             include_str!("session.rs"),
             include_str!("preflight.rs"),
             include_str!("podman.rs"),

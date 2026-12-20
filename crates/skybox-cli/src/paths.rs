@@ -8,7 +8,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -100,6 +100,10 @@ impl Paths {
 
     pub fn config_file(&self) -> PathBuf {
         self.config_home.join("skybox/config.json")
+    }
+
+    pub fn user_images_dir(&self) -> PathBuf {
+        self.config_home.join("skybox/images")
     }
 }
 
@@ -196,6 +200,21 @@ pub fn container_name(session_id: &str) -> String {
 /// Canonicalize when the path exists, otherwise lexically normalize it.
 pub fn normalize_or_canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| skybox_policy::normalize_path(path))
+}
+
+/// Absolute path without `.`/`..` tricks, canonicalized when it exists.
+pub fn parse_absolute_path(value: &str, label: &str) -> Result<PathBuf, String> {
+    let path = Path::new(value);
+    if value.is_empty() || !path.is_absolute() {
+        return Err(format!("{label} `{value}` must be an absolute path"));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!("{label} `{value}` must not contain `..`"));
+    }
+    Ok(normalize_or_canonical(path))
 }
 
 pub fn validate_session_id(session_id: &str) -> bool {
@@ -308,6 +327,7 @@ mod tests {
         assert_eq!(paths.config_home, home.join(".config"));
         assert_eq!(paths.runtime_home, temp.path().join("skybox-runtime-1000"));
         assert_eq!(paths.config_file(), home.join(".config/skybox/config.json"));
+        assert_eq!(paths.user_images_dir(), home.join(".config/skybox/images"));
         assert_eq!(paths.agent_dir(), home.join(".local/share/skybox/agent"));
     }
 

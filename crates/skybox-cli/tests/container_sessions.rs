@@ -36,11 +36,20 @@ case "$1" in
     exit 0
     ;;
   image)
-    ref="$3"
-    key=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '_')
-    if [ "$2" = "exists" ]; then
-      [ -f "$state/images/$key" ] && exit 0 || exit 1
-    fi
+    case "$2" in
+      exists)
+        ref="$3"
+        key=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '_')
+        [ -f "$state/images/$key" ] && exit 0 || exit 1
+        ;;
+      inspect)
+        ref="$5"
+        key=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '_')
+        [ -f "$state/images/$key" ] || exit 1
+        cat "$state/images/$key"
+        exit 0
+        ;;
+    esac
     exit 1
     ;;
   build)
@@ -50,13 +59,13 @@ case "$1" in
     while [ $# -gt 0 ]; do
       case "$1" in
         --tag) ref="$2"; shift 2;;
-        --file) shift 2;;
+        --file|--build-arg) shift 2;;
         *) shift;;
       esac
     done
     key=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '_')
     mkdir -p "$state/images"
-    touch "$state/images/$key"
+    echo "${FAKE_PODMAN_IMAGE_ID:-sha256:fake-image}" > "$state/images/$key"
     exit 0
     ;;
   pull)
@@ -64,7 +73,7 @@ case "$1" in
     ref="$2"
     key=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '_')
     mkdir -p "$state/images"
-    touch "$state/images/$key"
+    echo "${FAKE_PODMAN_IMAGE_ID:-sha256:fake-image}" > "$state/images/$key"
     exit 0
     ;;
   container)
@@ -238,9 +247,17 @@ exit 0
         fs::write(&skybox_mcp, "#!/bin/sh\nexit 0\n").unwrap();
         chmod(&skybox_mcp);
 
-        let images = root.join("images/default");
-        fs::create_dir_all(&images).unwrap();
-        fs::write(images.join("Containerfile"), "FROM scratch\n").unwrap();
+        let images = root.join("images");
+        let base = images.join("bases/arch-1");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("Containerfile"), "FROM scratch\n").unwrap();
+        let default = images.join("default");
+        fs::create_dir_all(&default).unwrap();
+        fs::write(
+            default.join("Containerfile"),
+            "# skybox-base: arch-1\nARG SKYBOX_BASE\nFROM ${SKYBOX_BASE}\n",
+        )
+        .unwrap();
 
         fs::write(root.join("subuid"), "testuser:100000:65536\n").unwrap();
         fs::write(root.join("subgid"), "testuser:100000:65536\n").unwrap();
@@ -858,6 +875,77 @@ fn image_selection_override_and_recreation_preserve_state() {
 }
 
 #[test]
+fn discovered_image_extends_base_profile_and_changed_image_recreates_container() {
+    let env = FakeEnv::new();
+    let image_dir = env.config.join("skybox/images/rust");
+    fs::create_dir_all(&image_dir).unwrap();
+    let containerfile = image_dir.join("Containerfile");
+    fs::write(
+        &containerfile,
+        "# skybox-base: arch-1\nARG SKYBOX_BASE\nFROM ${SKYBOX_BASE}\n",
+    )
+    .unwrap();
+    let project = env.project("rust-app");
+    assert_ok(&env.skybox(&project, &["--image", "rust"]));
+    let (_, data_dir, _, _) = env.session_dirs(&project);
+    let marker = data_dir.join("home/history");
+    fs::write(&marker, "keep").unwrap();
+
+    let version = env!("CARGO_PKG_VERSION");
+    let base_ref = format!("localhost/skybox-base/arch-1:{version}");
+    let rust_ref = format!("localhost/skybox/rust:{version}");
+    let invocations = env.podman_invocations();
+    let builds: Vec<&Vec<String>> = invocations
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("build"))
+        .collect();
+    assert_eq!(builds.len(), 2, "{builds:?}");
+    assert!(
+        builds[0].contains(&base_ref),
+        "base profile must build first: {:?}",
+        builds[0]
+    );
+    let rust_build = builds
+        .iter()
+        .find(|args| args.contains(&rust_ref))
+        .expect("rust image build");
+    assert!(
+        rust_build.contains(&format!("SKYBOX_BASE={base_ref}")),
+        "base build arg missing: {rust_build:?}"
+    );
+    assert!(rust_build.contains(&containerfile.display().to_string()));
+    let image_dir_s = image_dir.display().to_string();
+    assert_eq!(
+        rust_build.last().map(String::as_str),
+        Some(image_dir_s.as_str()),
+        "discovered image directory must be the build context"
+    );
+
+    // A second launch still invokes local builds but keeps the matching
+    // container because the resolved image identity is unchanged.
+    assert_ok(&env.skybox(&project, &[]));
+    let invocations = env.podman_invocations();
+    assert_eq!(
+        invocations
+            .iter()
+            .filter(|args| args.first().map(String::as_str) == Some("build"))
+            .count(),
+        4,
+        "each launch builds base + image via Podman's cache"
+    );
+    assert_eq!(run_invocations(&invocations, true).len(), 1);
+
+    // A rebuilt image identity recreates the container and preserves state.
+    assert_ok(&env.skybox_env(&project, &[], &[("FAKE_PODMAN_IMAGE_ID", "sha256:rebuilt")]));
+    let invocations = env.podman_invocations();
+    assert_eq!(run_invocations(&invocations, true).len(), 2);
+    assert!(invocations
+        .iter()
+        .any(|args| args.first().map(String::as_str) == Some("rm")));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+}
+
+#[test]
 fn invalid_config_and_failed_image_build_leave_state_untouched() {
     let env = FakeEnv::new();
     let project = env.project("app");
@@ -1102,37 +1190,41 @@ fn cli_help_version_and_argument_rejection() {
 }
 
 #[test]
-fn builtin_containerfile_uses_single_target_install_commands() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/images/default/Containerfile");
-    let text = fs::read_to_string(&path).unwrap();
-    let mut logical = String::new();
-    let mut commands = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_end();
-        if let Some(prefix) = trimmed.strip_suffix('\\') {
-            logical.push_str(prefix);
-            logical.push(' ');
-        } else {
-            logical.push_str(trimmed);
-            let joined = logical.trim().to_owned();
-            if !joined.is_empty() && !joined.starts_with('#') {
-                commands.push(joined);
-            }
-            logical.clear();
-        }
-    }
-    for command in &commands {
-        for segment in command.split("&&") {
-            if let Some((_, after_null)) = segment.split_once("/dev/null") {
-                let targets: Vec<&str> = after_null.split_whitespace().collect();
-                assert_eq!(
-                    targets.len(),
-                    1,
-                    "install /dev/null must name exactly one target: {segment}"
-                );
+fn builtin_containerfiles_split_base_profile_and_default_extensions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/images");
+    let base_text = fs::read_to_string(root.join("bases/arch-1/Containerfile")).unwrap();
+    let default_text = fs::read_to_string(root.join("default/Containerfile")).unwrap();
+    for text in [&base_text, &default_text] {
+        let mut logical = String::new();
+        let mut commands = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim_end();
+            if let Some(prefix) = trimmed.strip_suffix('\\') {
+                logical.push_str(prefix);
+                logical.push(' ');
+            } else {
+                logical.push_str(trimmed);
+                let joined = logical.trim().to_owned();
+                if !joined.is_empty() && !joined.starts_with('#') {
+                    commands.push(joined);
+                }
+                logical.clear();
             }
         }
+        for command in &commands {
+            for segment in command.split("&&") {
+                if let Some((_, after_null)) = segment.split_once("/dev/null") {
+                    let targets: Vec<&str> = after_null.split_whitespace().collect();
+                    assert_eq!(
+                        targets.len(),
+                        1,
+                        "install /dev/null must name exactly one target: {segment}"
+                    );
+                }
+            }
+        }
+        assert!(!text.contains("COPY skybox-mcp"));
+        assert!(!text.to_ascii_lowercase().contains("copy "));
     }
     for directory in [
         "/home/agent/.config",
@@ -1143,14 +1235,19 @@ fn builtin_containerfile_uses_single_target_install_commands() {
         "/home/agent/.local/share/opencode",
     ] {
         assert!(
-            text.contains(directory),
-            "Containerfile must create and own {directory} for one-off opencode containers"
+            base_text.contains(directory),
+            "base profile must create and own {directory} for one-off opencode containers"
         );
     }
-    assert!(!text.contains("COPY skybox-mcp"));
-    assert!(!text.to_ascii_lowercase().contains("copy "));
-    assert!(text.contains("USER agent"));
-    assert!(text.contains("CMD [\"sleep\", \"infinity\"]"));
+    assert!(base_text.contains("opencode"));
+    assert!(!base_text.contains("USER agent"));
+    assert!(default_text.contains("# skybox-base: arch-1"));
+    assert!(default_text.contains("ARG SKYBOX_BASE"));
+    assert!(default_text.contains("FROM ${SKYBOX_BASE}"));
+    assert!(default_text.contains("github-cli"));
+    assert!(default_text.contains("ripgrep"));
+    assert!(default_text.contains("USER agent"));
+    assert!(default_text.contains("CMD [\"sleep\", \"infinity\"]"));
 }
 
 #[test]

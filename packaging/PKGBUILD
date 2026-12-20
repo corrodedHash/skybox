@@ -5,7 +5,7 @@
 # the only holder of GitHub authority, and ship the disposable test VM
 # (`skybox vm`).
 #
-# The built-in image definitions are installed under
+# The built-in base-profile and default image definitions are installed under
 # /usr/share/skybox/images/ and built lazily on first use; the launcher mounts
 # the packaged /usr/bin/skybox-mcp read-only into every container instead of
 # baking it into image build contexts. There is no systemd service, sidecar,
@@ -16,8 +16,8 @@
 # separate `vm/` crate (x86_64 only). Neither tree can be listed in `source=()`:
 # makepkg flattens local entries to their basenames, so a crate tree of
 # `lib.rs` files would collide. `prepare()` copies both from the repository
-# root instead; the remaining source is the built-in image Containerfile next
-# to this PKGBUILD.
+# root instead; the remaining sources are the built-in image Containerfiles
+# next to this PKGBUILD.
 
 pkgname=opencode-skybox
 # The product version lives in the root Cargo.toml; do not duplicate it here.
@@ -53,11 +53,11 @@ if [[ $CARCH == x86_64 ]]; then
 fi
 install=opencode-skybox.install
 # makepkg resolves local sources by basename in $startdir; the root-level
-# `Containerfile` symlink points at the canonical built-in image definition so
-# the source entry can name `images/default/Containerfile` while makepkg still
-# extracts it to $srcdir/Containerfile.
-source=('images/default/Containerfile')
-sha256sums=('9a6be6aa1d35e453d62a18bac43505962331ed47e81f15897c111e13233a74bc')
+# `Containerfile` and `Containerfile.base-arch-1` symlinks point at the
+# canonical image definitions so each source entry extracts under its own
+# basename in $srcdir.
+source=('images/default/Containerfile' 'Containerfile.base-arch-1::images/bases/arch-1/Containerfile')
+sha256sums=('39ed2d8089c9bc7611d23e8747d22ad5a79e433ec402bc4021f34ab468328528' 'c6c235e7d34222ac618c984053d2c46b2ef67c44c4afa98871a908949aa0f894')
 
 prepare() {
     rm -rf "$srcdir/skybox-$pkgver"
@@ -114,4 +114,6 @@ package() {
     fi
     install -Dm644 "$srcdir/Containerfile" \
         "$pkgdir/usr/share/skybox/images/default/Containerfile"
+    install -Dm644 "$srcdir/Containerfile.base-arch-1" \
+        "$pkgdir/usr/share/skybox/images/bases/arch-1/Containerfile"
 }
