@@ -1,0 +1,35 @@
+# Built-in skybox base profile `arch-1`: Arch Linux with OpenCode and the
+# invariant agent user/mount-target scaffolding. Leaves the build-time user as
+# root so user Containerfiles can install toolchains before the launcher
+# supplies its own runtime user. The credential-free MCP shim is not baked
+# here; the launcher bind-mounts the packaged /usr/bin/skybox-mcp read-only at
+# /usr/local/bin/skybox-mcp in every container.
+# The base image is fully qualified because Arch Linux registries have no
+# default search registries.
+FROM docker.io/library/archlinux:base
+
+RUN pacman -Syu --noconfirm --needed \
+        ca-certificates \
+        git \
+        openssh \
+        opencode \
+        shadow \
+    && rm -rf /var/cache/pacman/pkg/*
+
+# Non-root agent user mapped to the invoking host user by
+# `--userns=keep-id:uid=1000,gid=1000`. The shared config/auth mount targets
+# must exist in the image for standalone `skybox opencode` one-off containers.
+RUN groupadd --gid 1000 agent \
+    && useradd --uid 1000 --gid agent --create-home --home-dir /home/agent \
+        --shell /bin/bash agent \
+    && install -d -m 0700 -o agent -g agent \
+        /home/agent/.config \
+        /home/agent/.config/opencode \
+        /home/agent/.local \
+        /home/agent/.local/share \
+        /home/agent/.local/state \
+        /home/agent/.local/share/opencode \
+    && install -m 0600 -o agent -g agent /dev/null \
+        /home/agent/.local/share/opencode/auth.json \
+    && install -m 0600 -o agent -g agent /dev/null \
+        /home/agent/.config/opencode/AGENTS.md

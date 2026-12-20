@@ -26,7 +26,7 @@ Read `openspec/changes/archive/0000-baseline/decisions.md` and
 `openspec/changes/containerized-skybox/design.md` before touching
 `crates/skybox-cli`, `crates/skybox-bridge`, `crates/skybox-mcp`,
 `crates/skybox-policy`, `packaging/PKGBUILD`,
-`packaging/opencode-skybox.install`, or `packaging/images/default/`.
+`packaging/opencode-skybox.install`, or `packaging/images/`.
 The containerized change supersedes D1/D3/D5/D13 and narrows D6/D12/D16/D19/D20/D23;
 its design records the accepted `keep-id` fail-open trade-off and why option C
 (`--uidmap` + `:idmap`) is deferred. D2 (no W^X denial), the VM rules, the
@@ -134,19 +134,26 @@ change's design says otherwise).
   cwd/subdirectory/id/project path/unambiguous basename; unknown/ambiguous
   targets refuse non-zero without changes.
 - Images are resolved from `$XDG_CONFIG_HOME/skybox/config.json` (`default_image`,
-  `projects`, `images`); validate before state changes; precedence is session
-  override (`--image`, stored in the record and preserved across launches and
-  recreations) > component-wise longest project path prefix > default. The
-  built-in `default` image has local tag `localhost/skybox/<name>:<version>`
-  (`2.1.0` in this release), contains OpenCode (+ git/ssh/gh/ripgrep on Arch),
-  and is built from installed `/usr/share/skybox/images/default/Containerfile`;
-  `skybox-mcp` is not baked into images or required in user Containerfile
-  contexts: the launcher validates the statically linked host
-  `/usr/bin/skybox-mcp` (`SKYBOX_MCP` dev/test override) and mounts it read-only
-  at `/usr/local/bin/skybox-mcp` in every persistent and one-off container.
-  User prebuilt or Containerfile+context images are supported without including
-  `skybox-mcp`; lazy build/pull failures refuse the session before project/
-  session state changes; no baked credentials.
+  `projects`, `images`) plus strict directory discovery under
+  `$XDG_CONFIG_HOME/skybox/images/<name>/Containerfile` (directory is context;
+  duplicate/conflicting or stray entries refused); validate before state
+  changes; precedence is session override (`--image`, stored in the record and
+  preserved across launches and recreations) > component-wise longest project
+  path prefix > default. Local Containerfile images always invoke `podman build`
+  (Podman layer cache detects definition/context/base changes) and their image
+  ID participates in container recreation, while prebuilt images are pulled
+  only when absent. A leading `# skybox-base: <profile>` comment selects a
+  shipped base profile (`arch-1`), prepared first and injected as
+  `SKYBOX_BASE` via `ARG SKYBOX_BASE`/`FROM ${SKYBOX_BASE}`; no directive means
+  standalone. Base profiles carry the invariant agent user/mount-target
+  scaffolding and OpenCode; the built-in `default` extends `arch-1` with
+  `github-cli`/`ripgrep`. `skybox-mcp` is not baked into base/default/user
+  images or required in user Containerfile contexts: the launcher validates the
+  statically linked host `/usr/bin/skybox-mcp` (`SKYBOX_MCP` dev/test override)
+  and mounts it read-only at `/usr/local/bin/skybox-mcp` in every persistent and
+  one-off container. Local tags are `localhost/skybox/<name>:<version>` and
+  `localhost/skybox-base/<profile>:<version>` (`2.2.0` in this release); no
+  baked credentials; failures refuse before project/session state changes.
 - No host toolchain mounts and no runtime system package installation (non-root,
   capabilities dropped); toolchains belong in images and user-local installs in
   session `home/` persist across container removal/recreation. The single-file
@@ -157,13 +164,13 @@ change's design says otherwise).
   `skybox-mcp` and `skybox-policy` stay free of egress and `Command`/network I/O.
   → D14
 - The product version lives in the root `Cargo.toml`; `packaging/PKGBUILD`
-  derives `pkgver` from it and owns only `pkgrel`. The package installs built-in
-  image definitions at `/usr/share/skybox/images/default/Containerfile` and
-  `/usr/bin/skybox-mcp` as a static executable; its `.install` cleanup removes
-  old service/account/group/password/sidecar scaffolding on
-  upgrade without deleting legacy `/var/lib/opencode-agent` (manual migration/
-  cleanup instructions printed) and keeps VM data around on removal. → D17,
-  D6 adapted
+  derives `pkgver` from it and owns only `pkgrel`. The package installs
+  base-profile and default image definitions under
+  `/usr/share/skybox/images/{bases/<profile>,default}/` and `/usr/bin/skybox-mcp`
+  as a static executable; its `.install` cleanup removes old
+  service/account/group/password/sidecar scaffolding on upgrade without deleting
+  legacy `/var/lib/opencode-agent` (manual migration/cleanup instructions
+  printed) and keeps VM data around on removal. → D17, D6 adapted
 - Each `vm/` guest is a disposable test box, **not** the skybox boundary: no host
   mounts, no host credentials, one key per run, and `skybox vm up`/`down` stay
   human-run (the sandbox has no `/dev/kvm`). Runs are independent — own key,
@@ -185,12 +192,12 @@ the Arch-only package revision. The rule is Arch's:
 - **A packaging-only change bumps `pkgrel`** — dependencies, build/install
   hooks, checksum refresh, or an implementation-only rewrite. Run
   `mise run release`. The Rust workspace is copied in `prepare()` and is not in
-  `source=()`; edits to the `.install` hook or built-in image
-  definition under `packaging/images/default/` (including its
-  `packaging/Containerfile` symlink) still need a revision, edits to files in
-  `source=()` (such as the built-in `Containerfile`) also invalidate
-  `sha256sums`, and any change to shipped code needs a revision — never re-cut
-  an existing `pkgrel` silently.
+  `source=()`; edits to the `.install` hook or built-in image definitions under
+  `packaging/images/` (including the
+  `packaging/Containerfile{,.base-arch-1}` symlinks) still need a revision,
+  edits to files in `source=()` (such as the built-in `Containerfile`s) also
+  invalidate `sha256sums`, and any change to shipped code needs a revision —
+  never re-cut an existing `pkgrel` silently.
 - **Docs change nothing.** `README.md`, `AGENTS.md`, `openspec/` and `.agents/`
   are not in `source=()`, so a commit touching only them needs no revision at
   all.

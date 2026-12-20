@@ -86,10 +86,12 @@ fix (missing `podman`, rootful Podman, missing subuid/subgid ranges, missing or
 unprivileged `newuidmap`/`newgidmap`, or disabled/unverifiable unprivileged user
 namespaces).
 
-The built-in `default` image is Arch-based and includes OpenCode, `git`,
-OpenSSH, `gh`, and `ripgrep`; the credential-free `skybox-mcp` shim is not
-baked into images but bind-mounted read-only from `/usr/bin/skybox-mcp` into
-every container. Toolchains belong in images; see
+The built-in `default` image is Arch-based (base profile `arch-1`) and includes
+OpenCode, `git`, OpenSSH, `gh`, and `ripgrep`; the credential-free `skybox-mcp`
+shim is not baked into images but bind-mounted read-only from
+`/usr/bin/skybox-mcp` into every container. Custom images can extend the
+`arch-1` base profile instead of repeating the agent recipe, or be defined as
+conventional image directories; toolchains belong in images. See
 [Images, configuration, and tooling](#images-configuration-and-tooling).
 
 ---
@@ -99,15 +101,17 @@ every container. Toolchains belong in images; see
 The package installs under `/usr`:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.2.0-1-x86_64.pkg.tar.zst
 ```
 
 - `/usr/bin/skybox`, `/usr/bin/skybox-bridge`, a statically linked
   `/usr/bin/skybox-mcp`, and on x86_64 `/usr/bin/skybox-vm`.
-- Built-in image definition at
-  `/usr/share/skybox/images/default/Containerfile`. No `skybox-mcp` copy is
-  installed in the image context: the launcher mounts `/usr/bin/skybox-mcp`
-  read-only at `/usr/local/bin/skybox-mcp` in every container.
+- Built-in base-profile definition at
+  `/usr/share/skybox/images/bases/arch-1/Containerfile` and the default image
+  definition at `/usr/share/skybox/images/default/Containerfile`. No
+  `skybox-mcp` copy is installed in any image context: the launcher mounts
+  `/usr/bin/skybox-mcp` read-only at `/usr/local/bin/skybox-mcp` in every
+  container.
 - It depends on `podman`, `shadow`, `libcap`, and `git` (with optional
   `github-cli`/`openssh` and VM optdepends). There is **no** system service,
   system account, group, password file, tmpfiles rule, coding root, or
@@ -138,9 +142,10 @@ On the first launch, `skybox`:
 1. validates `$XDG_CONFIG_HOME/skybox/config.json` (default
    `~/.config/skybox/config.json`) and resolves the session image;
 2. runs the rootless Podman preflight;
-3. prepares the image (lazily building the built-in `default` image or pulling a
-   registered prebuilt image) — a failure refuses the session without changing
-   project or session state;
+3. prepares the selected image (invoking `podman build` for local built-in,
+   base-profile, and user Containerfile images, or pulling a registered prebuilt
+   image when absent) — a failure refuses the session without changing project
+   or session state;
 4. creates the host-only session record and per-session XDG directories, and
    initializes the shared agent layer;
 5. starts or reuses the detached session container
@@ -523,6 +528,27 @@ paths containing `..`, non-file/unreadable `containerfile`, non-directory
 `context`, invalid image references (empty, leading `-`, whitespace/control
 characters), and duplicate project prefixes.
 
+In addition to `config.json` `images`, user images are discovered under
+`$XDG_CONFIG_HOME/skybox/images/` (default `~/.config/skybox/images/`). Each
+immediate directory is an image named after the directory, with
+`<name>/Containerfile` as its definition and the directory itself as its build
+context:
+
+```text
+~/.config/skybox/images/
+  rust/
+    Containerfile
+    config.toml
+```
+
+Discovery is strict: when the images directory exists, every entry in it must
+be a directory with a valid, non-reserved image name containing a readable
+regular `Containerfile`. Stray files, invalid directory names, and directories
+without a `Containerfile` are configuration errors. A name defined both in
+`config.json` `images` and as a discovered directory is rejected rather than
+overridden. `config.json` may omit `images` entirely and reference discovered
+names from `default_image`/`projects`.
+
 `projects` matching is **component-wise longest absolute path prefix**: a rule
 for `/src` matches `/src/app` but not `/src-other`, and a longer `/src/app/sub`
 rule overrides `/src`. Image resolution precedence is:
@@ -535,16 +561,36 @@ per-session override (`skybox --image <name>`)
 
 ### Built-in and user images
 
-- **Built-in `default`**: builds from the installed
-  `/usr/share/skybox/images/default/Containerfile` with context
-  `/usr/share/skybox/images/default/`. It is Arch-based and ships OpenCode,
-  `git`, OpenSSH, `gh`, and `ripgrep`; it does **not** contain `skybox-mcp`.
-  Local tag: `localhost/skybox/default:<version>` (currently
-  `localhost/skybox/default:2.1.0`).
-- **User Containerfile image**: tagged
-  `localhost/skybox/<name>:<version>`; built if that tag is absent. The
-  Containerfile and context must be absolute paths that exist on the host.
-  Containerfiles do **not** need to copy `skybox-mcp` into their context.
+- **Base profile `arch-1`**: installed at
+  `/usr/share/skybox/images/bases/arch-1/Containerfile`, built with local tag
+  `localhost/skybox-base/arch-1:<version>`. It is Arch-based and carries the
+  invariant agent recipe: `git`, OpenSSH, OpenCode, uid/gid 1000 agent user,
+  and the `/home/agent` config/auth placeholders for standalone
+  `skybox opencode` containers. It leaves the build-time user as root so
+  extending Containerfiles can install toolchains, and it does not bake
+  `skybox-mcp`.
+- **Built-in `default`**: extends `arch-1` and adds `github-cli` and `ripgrep`.
+  Its definition is `/usr/share/skybox/images/default/Containerfile`; local tag
+  `localhost/skybox/default:<version>` (currently
+  `localhost/skybox/default:2.2.0`). It does **not** contain `skybox-mcp`.
+- **User Containerfile image**: either registered in `config.json` `images`
+  with absolute `containerfile` + `context`, or discovered at
+  `$XDG_CONFIG_HOME/skybox/images/<name>/Containerfile` with the directory as
+  context. Tagged `localhost/skybox/<name>:<version>`. Containerfiles do
+  **not** need to copy `skybox-mcp` into their context. To reuse the agent base,
+  declare its profile in the leading comment block and consume `SKYBOX_BASE`:
+
+  ```dockerfile
+  # skybox-base: arch-1
+  ARG SKYBOX_BASE
+  FROM ${SKYBOX_BASE}
+  RUN pacman -S --noconfirm --needed rustup
+  ```
+
+  Skybox prepares the `arch-1` base image first and passes
+  `--build-arg SKYBOX_BASE=localhost/skybox-base/arch-1:<version>`. A
+  Containerfile without a `# skybox-base:` directive is built standalone with
+  its own `FROM`, with no base preparation or injected build arg.
 - **User prebuilt image**: its reference is used directly and is pulled with
   `podman pull` if absent locally. It does not need `skybox-mcp` baked in.
 - **Runtime `skybox-mcp` shim**: every persistent session container and every
@@ -556,19 +602,25 @@ per-session override (`skybox --image <name>`)
   image libcs; no other host `/usr` path is mounted, and it is not a toolchain.
   A copy inside an image at that path would be shadowed by the mount.
 
-Preparation is lazy on use. The tag includes the installed product version
-(2.1.0 in this release), so a product upgrade naturally builds a fresh image.
-Build/pull output is shown; a failure refuses the session with a clear
+Preparation is lazy on use. Every local Containerfile image (built-in, base
+profile, and user-defined) invokes `podman build` on each launch rather than
+skipping because its tag exists; Podman's layer cache reuses unchanged layers
+and detects changed Containerfiles, build context files, and base image
+contents. Local tags include the installed product version (2.2.0 in this
+release), so a product upgrade also prepares fresh images. If a rebuilt image
+has different content, an existing session container is recreated with the new
+image while preserving session state. Prebuilt images are pulled only when
+absent. Build/pull output is shown; a failure refuses the session with a clear
 diagnostic **before** project or session state is created or modified. Images
-must not bake in host credentials; the built-in image contains none.
+must not bake in host credentials; the built-in images contain none.
 
 ### Tooling rules
 
 - **No host toolchain mounts.** Host `/usr` directories, cargo, node, mise,
   language tool directories, and host homes are not mounted. Each image is
-  self-contained; register a user image or Containerfile if you need another
-  toolchain. The only host `/usr` mount is the validated single read-only
-  `skybox-mcp` shim file described above.
+  self-contained; register or discover a user image or Containerfile if you
+  need another toolchain. The only host `/usr` mount is the validated single
+  read-only `skybox-mcp` shim file described above.
 - **No runtime system package installation.** The agent is non-root with all
   capabilities dropped, so installing system packages inside a running session
   is not possible (for example `pacman -S` fails). Package tools into the image
@@ -957,7 +1009,7 @@ change bumps `pkgrel`. `mise run release` does the bump and refreshes
 
 ```nu
 mise run release
-mise run release --pkgver 2.1.0
+mise run release --pkgver 2.2.0
 ```
 
 `mise run release` refreshes sums and increments `pkgrel`; with `--pkgver X.Y.Z`
@@ -965,17 +1017,20 @@ it rewrites the workspace version in `Cargo.toml`, refreshes `Cargo.lock`, and
 resets `pkgrel` to 1. The task body is `scripts/release`, which uses
 `updpkgsums` so checksums stay positionally matched to `source=()`; it updates
 `packaging/PKGBUILD` only after makepkg succeeds. `source=()` names the
-canonical `images/default/Containerfile`; because makepkg resolves local sources
-by basename in the packaging directory, the tracked `packaging/Containerfile`
-symlink points at it. Committing and tagging stay manual — the commit message
-is the release note.
+canonical `images/default/Containerfile` and
+`Containerfile.base-arch-1::images/bases/arch-1/Containerfile`; because makepkg
+resolves local sources by basename in the packaging directory, the tracked
+`packaging/Containerfile` and `packaging/Containerfile.base-arch-1` symlinks
+point at them. Committing and tagging stay manual — the commit message is the
+release note.
 
-Built-in and user Containerfile image tags include the installed version
-(`localhost/skybox/<name>:2.1.0` in this release), so a product bump naturally
-prepares a fresh image on next use. The separate `vm/` crate keeps its own tool
-version; it is not the product version. The version rules live in `AGENTS.md`
-("Versioning & releases"); why the version lives in Cargo.toml is D4/D17 in
-`openspec/changes/archive/0000-baseline/decisions.md`.
+Built-in, base-profile, and user Containerfile image tags include the installed
+version (`localhost/skybox/<name>:2.2.0` and
+`localhost/skybox-base/arch-1:2.2.0` in this release), so a product bump
+naturally prepares a fresh image on next use. The separate `vm/` crate keeps its
+own tool version; it is not the product version. The version rules live in
+`AGENTS.md` ("Versioning & releases"); why the version lives in Cargo.toml is
+D4/D17 in `openspec/changes/archive/0000-baseline/decisions.md`.
 
 ---
 
@@ -987,9 +1042,9 @@ Build and install on a fresh Arch box, then check the package and rootless
 preflight:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.2.0-1-x86_64.pkg.tar.zst
 skybox --version
-sudo pacman -Ql opencode-skybox | rg 'skybox|images/default'
+sudo pacman -Ql opencode-skybox | rg 'skybox|images/(default|bases)'
 podman info --format '{{.Host.Security.Rootless}}'
 ```
 
@@ -1124,6 +1179,7 @@ with `with-env { SKYBOX_VM: './vm/target/release/vm' } { skybox vm up }`.
 | `openspec/changes/` | open changes (unimplemented specs) and archived history |
 | `openspec/changes/containerized-skybox/` | containerized session/image/bridge design, delta specs, and implementation decisions |
 | `openspec/changes/runtime-skybox-mcp-mount/` | runtime `skybox-mcp` bind-mount design, delta specs, and verification tasks |
+| `openspec/changes/image-discovery-base-profiles/` | conventional image discovery and base-profile extension design, delta specs, and verification tasks |
 | `openspec/changes/archive/0000-baseline/` | historical `Dn` decision records, architecture map, and security assessment |
 | `AGENTS.md` | conventions and invariants for anyone (or anything) changing this repo |
 

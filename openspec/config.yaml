@@ -20,14 +20,20 @@ context: |
   (mounted read-only at /run/skybox, socket only). Read AGENTS.md and the specs
   before planning changes.
 
-  Hard invariants: images come from $XDG_CONFIG_HOME/skybox/config.json with
-  session override > longest component-wise project prefix > default; built-in
-  default image ships OpenCode (git/ssh/gh/ripgrep on Arch) but does not bake
-  skybox-mcp; the launcher validates and bind-mounts the static host
-  /usr/bin/skybox-mcp read-only at /usr/local/bin/skybox-mcp into every
-  persistent and one-off container (the only host /usr path mount), with no
-  host toolchain directory mounts, no baked credentials, no runtime system
-  package installs. Capability calls go through
+  Hard invariants: images come from $XDG_CONFIG_HOME/skybox/config.json or
+  strict directory discovery under $XDG_CONFIG_HOME/skybox/images/<name>/
+  (Containerfile with directory as context, coexisting with config `images`,
+  duplicates rejected), with session override > longest component-wise project
+  prefix > default; local Containerfile builds always invoke Podman (relying on
+  its layer cache), track the resolved image identity for container recreation,
+  and extend a shipped base profile (`# skybox-base: arch-1`) when declared;
+  the built-in default image extends arch-1 and ships OpenCode
+  (git/ssh/gh/ripgrep on Arch); base profiles carry the agent user/mount-target
+  scaffolding and OpenCode; none of them bake skybox-mcp; the launcher validates
+  and bind-mounts the static host /usr/bin/skybox-mcp read-only at
+  /usr/local/bin/skybox-mcp into every persistent and one-off container (the
+  only host /usr path mount), with no host toolchain directory mounts, no baked
+  credentials, no runtime system package installs. Capability calls go through
   skybox-bridge only, with fixed validated verbs, argv-only execution, the
   host-only recorded export allowlist re-read every call, the host-recorded
   remote.origin.url snapshot checked every call, and socket-only exposure; the
