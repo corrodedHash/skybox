@@ -107,6 +107,14 @@ pub fn is_pull_request_url(url: &str) -> bool {
     pull_request_url_end(url) == Some(url.len())
 }
 
+/// The number at the end of a valid pull-request URL.
+pub fn pull_request_number(url: &str) -> Option<u64> {
+    if !is_pull_request_url(url) {
+        return None;
+    }
+    url.rsplit('/').next()?.parse().ok()
+}
+
 /// The full-match equivalent of
 /// `https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+`.
 pub fn is_issue_url(url: &str) -> bool {
@@ -190,6 +198,22 @@ mod tests {
         ] {
             assert!(!is_pull_request_url(url), "{url} was accepted");
         }
+    }
+
+    #[test]
+    fn reads_the_number_from_a_pull_request_url() {
+        assert_eq!(
+            pull_request_number("https://github.com/owner/repo/pull/7"),
+            Some(7)
+        );
+        assert_eq!(
+            pull_request_number("https://github.com/owner/repo/pull/7/files"),
+            None
+        );
+        assert_eq!(
+            pull_request_number("https://github.com/owner/repo/issues/7"),
+            None
+        );
     }
 
     #[test]

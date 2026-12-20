@@ -1915,6 +1915,8 @@ fn bridge_is_opt_in_session_scoped_and_unmount_stops_it() {
     assert!(args.contains(&format!("{}/bridge.sock", runtime_dir.display())));
     assert!(args.contains(&"--state-dir".to_owned()));
     assert!(args.contains(&state_dir.display().to_string()));
+    assert!(args.contains(&"--provenance-dir".to_owned()));
+    assert!(args.contains(&env.state.join("skybox").display().to_string()));
     assert!(!args.iter().any(|arg| arg.contains("allow-uid")
         || arg.contains("allow-gid")
         || arg.contains("projects-root")));

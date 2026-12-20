@@ -25,3 +25,4 @@ skybox-types = { path = "crates/skybox-types" }
 skybox-proto = { path = "crates/skybox-proto" }
 skybox-policy = { path = "crates/skybox-policy" }
 skybox-egress = { path = "crates/skybox-egress" }
+skybox-state = { path = "crates/skybox-state" }
