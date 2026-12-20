@@ -234,10 +234,13 @@ exit 0
         fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
         chmod(&bridge);
 
+        let skybox_mcp = bin.join("skybox-mcp");
+        fs::write(&skybox_mcp, "#!/bin/sh\nexit 0\n").unwrap();
+        chmod(&skybox_mcp);
+
         let images = root.join("images/default");
         fs::create_dir_all(&images).unwrap();
         fs::write(images.join("Containerfile"), "FROM scratch\n").unwrap();
-        fs::write(images.join("skybox-mcp"), "fake-mcp-binary").unwrap();
 
         fs::write(root.join("subuid"), "testuser:100000:65536\n").unwrap();
         fs::write(root.join("subgid"), "testuser:100000:65536\n").unwrap();
@@ -293,6 +296,10 @@ exit 0
             (
                 "SKYBOX_BRIDGE".to_owned(),
                 self.bin.join("skybox-bridge").display().to_string(),
+            ),
+            (
+                "SKYBOX_MCP".to_owned(),
+                self.bin.join("skybox-mcp").display().to_string(),
             ),
             (
                 "SKYBOX_SUBUID_PATH".to_owned(),
@@ -514,11 +521,19 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
         .as_str()
     ));
     assert!(volumes.contains(&format!("{}:/run/skybox:ro", runtime_dir.display()).as_str()));
+    let mcp_s = env.bin.join("skybox-mcp").display().to_string();
+    assert!(volumes.contains(&format!("{mcp_s}:/usr/local/bin/skybox-mcp:ro").as_str()));
 
-    // No host home, credential, toolchain, or old coding-root mount.
+    // No host home, credential, toolchain, or old coding-root mount. The
+    // packaged shim is the only host `/usr` path mounted into the container.
     for volume in &volumes {
         let source = volume.split(':').next().unwrap_or_default();
         assert!(!source.starts_with(&format!("{}/", env.home.display())));
+        assert!(
+            source == mcp_s.as_str()
+                || (!source.starts_with("/usr") && !source.starts_with("/etc")),
+            "unexpected host path mount {volume}"
+        );
         assert_ne!(source, "/usr");
         assert!(!source.contains("/var/lib/opencode-agent"));
         assert!(!source.contains(".ssh"));
@@ -981,8 +996,10 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
     assert!(run.contains(&"--rm".to_owned()));
     assert!(run.contains(&"--interactive".to_owned()));
     let volumes = value_after(run, "--volume");
-    assert_eq!(volumes.len(), 3, "{volumes:?}");
+    assert_eq!(volumes.len(), 4, "{volumes:?}");
     assert!(volumes.iter().all(|volume| !volume.contains("/projects/")));
+    let mcp_s = env.bin.join("skybox-mcp").display().to_string();
+    assert!(volumes.contains(&format!("{mcp_s}:/usr/local/bin/skybox-mcp:ro").as_str()));
     assert!(volumes.iter().any(|volume| volume.starts_with(&format!(
         "{}:/home/agent/",
         env.agent.join("config/opencode").display()
@@ -1044,6 +1061,8 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
     assert!(volumes
         .iter()
         .any(|volume| volume == &format!("{}:/run/skybox:ro", runtime_dir.display())));
+    let mcp_s = env.bin.join("skybox-mcp").display().to_string();
+    assert!(volumes.contains(&format!("{mcp_s}:/usr/local/bin/skybox-mcp:ro").as_str()));
     let envs = value_after(run, "--env");
     assert!(envs
         .iter()
@@ -1128,7 +1147,8 @@ fn builtin_containerfile_uses_single_target_install_commands() {
             "Containerfile must create and own {directory} for one-off opencode containers"
         );
     }
-    assert!(text.contains("COPY skybox-mcp /usr/local/bin/skybox-mcp"));
+    assert!(!text.contains("COPY skybox-mcp"));
+    assert!(!text.to_ascii_lowercase().contains("copy "));
     assert!(text.contains("USER agent"));
     assert!(text.contains("CMD [\"sleep\", \"infinity\"]"));
 }
@@ -1287,6 +1307,61 @@ fn bridge_is_opt_in_session_scoped_and_unmount_stops_it() {
         "unmount removes the session runtime socket dir"
     );
     assert!(state_dir.exists(), "unmount keeps host-only state");
+}
+
+#[test]
+fn missing_or_invalid_mcp_binary_refuses_before_state_or_container_changes() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let missing = env.temp.path().join("missing-skybox-mcp");
+    let output = env.skybox_env(&project, &[], &[("SKYBOX_MCP", missing.to_str().unwrap())]);
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(error.contains("skybox-mcp"), "{error}");
+    let (_, data_dir, state_dir, _) = env.session_dirs(&project);
+    assert!(!data_dir.exists());
+    assert!(!state_dir.exists());
+    let invocations = env.podman_invocations();
+    assert!(
+        invocations.iter().all(|args| !matches!(
+            args.first().map(String::as_str),
+            Some("build") | Some("pull") | Some("run")
+        )),
+        "{invocations:?}"
+    );
+
+    let non_executable = env.temp.path().join("non-executable-skybox-mcp");
+    fs::write(&non_executable, "not executable").unwrap();
+    let output = env.skybox_env(
+        &project,
+        &[],
+        &[("SKYBOX_MCP", non_executable.to_str().unwrap())],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("not executable"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!data_dir.exists());
+    assert!(!state_dir.exists());
+
+    let standalone = env.project("standalone");
+    let output = env.skybox_env(
+        &standalone,
+        &["opencode", "--help"],
+        &[("SKYBOX_MCP", missing.to_str().unwrap())],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("skybox-mcp"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!env
+        .podman_invocations()
+        .iter()
+        .any(|args| args.first().map(String::as_str) == Some("run")));
 }
 
 #[test]

@@ -45,8 +45,10 @@ change's design says otherwise).
 
 - The boundary is rootless Podman namespaces + explicit bind mounts + the
   human-owned bridge, **not** systemd/OS-user hardening. Generate the mount list
-  in one place and never add host home, SSH, credential, `/usr`, or toolchain
-  mounts. → D1 superseded
+  in one place and never add host home, SSH, credential, `/usr` directory, or
+  toolchain mounts. The sole host `/usr` mount is the validated single
+  read-only `/usr/bin/skybox-mcp` file at `/usr/local/bin/skybox-mcp`. → D1
+  superseded
 - Run rootless Podman only: one persistent container per session with
   `--userns=keep-id:uid=1000,gid=1000`, `--cap-drop=all`,
   `--security-opt=no-new-privileges`, `--pids-limit=2048`, and a private tmpfs
@@ -136,23 +138,29 @@ change's design says otherwise).
   override (`--image`, stored in the record and preserved across launches and
   recreations) > component-wise longest project path prefix > default. The
   built-in `default` image has local tag `localhost/skybox/<name>:<version>`
-  (`2.0.0` in this release), contains OpenCode + `skybox-mcp` (+ git/ssh/gh/
-  ripgrep on Arch), and is built from installed
-  `/usr/share/skybox/images/default/{Containerfile,skybox-mcp}`; user prebuilt
-  or Containerfile+context images are supported; lazy build/pull failures refuse
-  the session before project/session state changes; no baked credentials.
+  (`2.1.0` in this release), contains OpenCode (+ git/ssh/gh/ripgrep on Arch),
+  and is built from installed `/usr/share/skybox/images/default/Containerfile`;
+  `skybox-mcp` is not baked into images or required in user Containerfile
+  contexts: the launcher validates the statically linked host
+  `/usr/bin/skybox-mcp` (`SKYBOX_MCP` dev/test override) and mounts it read-only
+  at `/usr/local/bin/skybox-mcp` in every persistent and one-off container.
+  User prebuilt or Containerfile+context images are supported without including
+  `skybox-mcp`; lazy build/pull failures refuse the session before project/
+  session state changes; no baked credentials.
 - No host toolchain mounts and no runtime system package installation (non-root,
   capabilities dropped); toolchains belong in images and user-local installs in
-  session `home/` persist across container removal/recreation.
+  session `home/` persist across container removal/recreation. The single-file
+  read-only `skybox-mcp` shim mount is launcher plumbing, not a host toolchain.
 - Remote egress lives only in `skybox-egress`, and only `skybox-bridge` may
   depend on it. `skybox` (the CLI) may run local host commands (`podman`, `git`,
   etc.) but must not depend on the egress crate or an HTTP/TLS stack;
   `skybox-mcp` and `skybox-policy` stay free of egress and `Command`/network I/O.
   → D14
 - The product version lives in the root `Cargo.toml`; `packaging/PKGBUILD`
-  derives `pkgver` from it and owns only `pkgrel`. The package installs image
-  definitions/context under `/usr/share/skybox/images/default/`; its `.install`
-  cleanup removes old service/account/group/password/sidecar scaffolding on
+  derives `pkgver` from it and owns only `pkgrel`. The package installs built-in
+  image definitions at `/usr/share/skybox/images/default/Containerfile` and
+  `/usr/bin/skybox-mcp` as a static executable; its `.install` cleanup removes
+  old service/account/group/password/sidecar scaffolding on
   upgrade without deleting legacy `/var/lib/opencode-agent` (manual migration/
   cleanup instructions printed) and keeps VM data around on removal. → D17,
   D6 adapted
@@ -178,7 +186,7 @@ the Arch-only package revision. The rule is Arch's:
   hooks, checksum refresh, or an implementation-only rewrite. Run
   `mise run release`. The Rust workspace is copied in `prepare()` and is not in
   `source=()`; edits to the `.install` hook or built-in image
-  definition/context under `packaging/images/default/` (including its
+  definition under `packaging/images/default/` (including its
   `packaging/Containerfile` symlink) still need a revision, edits to files in
   `source=()` (such as the built-in `Containerfile`) also invalidate
   `sha256sums`, and any change to shipped code needs a revision — never re-cut
@@ -201,7 +209,7 @@ Each path has one job. Adding a second kind of content is what makes docs rot.
 | `openspec/specs/` | current behavior contract (requirements and scenarios) | syncing/archiving changes |
 | `openspec/changes/<id>/` | proposal, delta specs, design, and tasks for work in flight | editing, then archiving |
 | `openspec/changes/archive/` | completed changes and the baseline decision/architecture history | archiving |
-| `packaging/` | Arch package metadata, install cleanup hook, and built-in image definitions/context | editing with packaging/release updates |
+| `packaging/` | Arch package metadata, install cleanup hook, and built-in image definitions | editing with packaging/release updates |
 
 Open questions and in-flight work are open changes under `openspec/changes/`
 (for example `acceptance-pass`, `github-pr-access`) until decided. A decided

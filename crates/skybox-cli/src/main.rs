@@ -558,6 +558,7 @@ fn session_spec(
     data_dir: &Path,
     runtime_dir: &Path,
     layer: &AgentLayer,
+    mcp_binary: &Path,
 ) -> ContainerSpec {
     let project = record
         .projects
@@ -574,6 +575,7 @@ fn session_spec(
         home: data_dir.join("home"),
         workdir: project,
         shared: shared_layer(layer),
+        mcp_binary: mcp_binary.to_path_buf(),
         runtime_dir: Some(runtime_dir.to_path_buf()),
         exports_descriptor: descriptor_for(record),
     }
@@ -695,6 +697,10 @@ fn launch(flags: &Flags) -> Result<(), i32> {
     let podman = podman_for_state_commands()?;
     let version = env!("CARGO_PKG_VERSION");
     let images_dir = podman::images_dir();
+    let mcp_binary = podman::skybox_mcp_binary().map_err(|error| {
+        eprintln!("skybox: {error}");
+        1
+    })?;
     let image_ref =
         podman::prepare_image(&podman, &config, &effective_image, &images_dir, version)?;
 
@@ -736,6 +742,7 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         &data_dir,
         &runtime_dir,
         &layer,
+        &mcp_binary,
     );
     podman::ensure_container(&podman, &spec)?;
 
@@ -839,6 +846,10 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     let podman = podman_for_state_commands()?;
     let version = env!("CARGO_PKG_VERSION");
     let images_dir = podman::images_dir();
+    let mcp_binary = podman::skybox_mcp_binary().map_err(|error| {
+        eprintln!("skybox: {error}");
+        1
+    })?;
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let layer = AgentLayer::for_paths(&paths);
 
@@ -910,6 +921,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                 home,
                 workdir: project.clone(),
                 shared: shared_layer(&layer),
+                mcp_binary: mcp_binary.clone(),
                 runtime_dir: Some(runtime_dir),
                 exports_descriptor: descriptor_for(&record),
             }
@@ -924,6 +936,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             home: PathBuf::from("/home/agent"),
             workdir: PathBuf::from("/home/agent"),
             shared: shared_layer(&layer),
+            mcp_binary,
             runtime_dir: None,
             exports_descriptor: exports_descriptor(&[]).to_string(),
         },

@@ -5,10 +5,11 @@
 # the only holder of GitHub authority, and ship the disposable test VM
 # (`skybox vm`).
 #
-# The built-in image definitions and their build context (`skybox-mcp`) are
-# installed under /usr/share/skybox/images/ and built lazily on first use.
-# There is no systemd service, sidecar, temporary system account, group, or
-# password.
+# The built-in image definitions are installed under
+# /usr/share/skybox/images/ and built lazily on first use; the launcher mounts
+# the packaged /usr/bin/skybox-mcp read-only into every container instead of
+# baking it into image build contexts. There is no systemd service, sidecar,
+# temporary system account, group, or password.
 #
 # The three workspace binaries (`skybox`, `skybox-mcp`, `skybox-bridge`) come
 # from the Rust workspace at the repository root; `skybox-vm` comes from the
@@ -56,7 +57,7 @@ install=opencode-skybox.install
 # the source entry can name `images/default/Containerfile` while makepkg still
 # extracts it to $srcdir/Containerfile.
 source=('images/default/Containerfile')
-sha256sums=('82314fa63e939cb139eeac11a93b901db3a972da3af3a1bcb8b887592dcbd070')
+sha256sums=('9a6be6aa1d35e453d62a18bac43505962331ed47e81f15897c111e13233a74bc')
 
 prepare() {
     rm -rf "$srcdir/skybox-$pkgver"
@@ -84,6 +85,15 @@ build() {
     # developer's user-level cargo config (e.g. a shared target-dir).
     CARGO_TARGET_DIR="$srcdir/skybox-$pkgver/target" \
         cargo build --release --locked --offline
+    # The MCP shim is bind-mounted from /usr/bin/skybox-mcp into arbitrary
+    # user images, so package it as a static executable independent of the
+    # image's libc. Build it into its own target dir to keep the workspace
+    # binaries unchanged.
+    local host
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    RUSTFLAGS='-C target-feature=+crt-static' \
+        CARGO_TARGET_DIR="$srcdir/skybox-$pkgver/target-mcp" \
+        cargo build --release --locked --offline -p skybox-mcp --target "$host"
     if [[ $CARCH == x86_64 ]]; then
         CARGO_TARGET_DIR="$srcdir/skybox-$pkgver/vm/target" \
             cargo build --release --locked --offline --manifest-path vm/Cargo.toml
@@ -92,8 +102,11 @@ build() {
 
 package() {
     local bin="$srcdir/skybox-$pkgver/target/release"
+    local host
+    host=$(rustc -vV | sed -n 's/^host: //p')
     install -Dm755 "$bin/skybox" "$pkgdir/usr/bin/skybox"
-    install -Dm755 "$bin/skybox-mcp" "$pkgdir/usr/bin/skybox-mcp"
+    install -Dm755 "$srcdir/skybox-$pkgver/target-mcp/$host/release/skybox-mcp" \
+        "$pkgdir/usr/bin/skybox-mcp"
     install -Dm755 "$bin/skybox-bridge" "$pkgdir/usr/bin/skybox-bridge"
     if [[ $CARCH == x86_64 ]]; then
         install -Dm755 "$srcdir/skybox-$pkgver/vm/target/release/vm" \
@@ -101,6 +114,4 @@ package() {
     fi
     install -Dm644 "$srcdir/Containerfile" \
         "$pkgdir/usr/share/skybox/images/default/Containerfile"
-    install -Dm755 "$bin/skybox-mcp" \
-        "$pkgdir/usr/share/skybox/images/default/skybox-mcp"
 }

@@ -86,8 +86,10 @@ fix (missing `podman`, rootful Podman, missing subuid/subgid ranges, missing or
 unprivileged `newuidmap`/`newgidmap`, or disabled/unverifiable unprivileged user
 namespaces).
 
-The built-in `default` image is Arch-based and includes OpenCode, `skybox-mcp`,
-`git`, OpenSSH, `gh`, and `ripgrep`. Toolchains belong in images; see
+The built-in `default` image is Arch-based and includes OpenCode, `git`,
+OpenSSH, `gh`, and `ripgrep`; the credential-free `skybox-mcp` shim is not
+baked into images but bind-mounted read-only from `/usr/bin/skybox-mcp` into
+every container. Toolchains belong in images; see
 [Images, configuration, and tooling](#images-configuration-and-tooling).
 
 ---
@@ -97,14 +99,15 @@ The built-in `default` image is Arch-based and includes OpenCode, `skybox-mcp`,
 The package installs under `/usr`:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
 ```
 
-- `/usr/bin/skybox`, `/usr/bin/skybox-bridge`, `/usr/bin/skybox-mcp`, and on
-  x86_64 `/usr/bin/skybox-vm`.
-- Built-in image definition and build context at
-  `/usr/share/skybox/images/default/Containerfile` and
-  `/usr/share/skybox/images/default/skybox-mcp`.
+- `/usr/bin/skybox`, `/usr/bin/skybox-bridge`, a statically linked
+  `/usr/bin/skybox-mcp`, and on x86_64 `/usr/bin/skybox-vm`.
+- Built-in image definition at
+  `/usr/share/skybox/images/default/Containerfile`. No `skybox-mcp` copy is
+  installed in the image context: the launcher mounts `/usr/bin/skybox-mcp`
+  read-only at `/usr/local/bin/skybox-mcp` in every container.
 - It depends on `podman`, `shadow`, `libcap`, and `git` (with optional
   `github-cli`/`openssh` and VM optdepends). There is **no** system service,
   system account, group, password file, tmpfiles rule, coding root, or
@@ -281,13 +284,17 @@ The complete bind-mount list is:
 | shared `config/opencode/` | `<session-home>/.config/opencode` | `rw` |
 | shared `opencode/auth.json` | `<session-home>/.local/share/opencode/auth.json` | `rw` |
 | shared `config/opencode/AGENTS.md` | `<session-home>/.config/opencode/AGENTS.md` | `ro` |
+| `/usr/bin/skybox-mcp` | `/usr/local/bin/skybox-mcp` | `ro` |
 | session runtime dir `<runtime-dir>` | `/run/skybox` | `ro` |
 
 The container gets `HOME=<session-dir>/home`, `PWD=<project>`, XDG bases inside
 the session home, `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`, and
 `SKYBOX_EXPORTS=<launcher descriptor JSON>`. It gets **no** host home, SSH keys,
-credentials, `/usr`, cargo/node/mise, or other host toolchain mounts. Container
-networking/egress is open (there is no egress filter).
+credentials, `/usr` directory, cargo/node/mise, or other host toolchain mounts.
+The single file `/usr/bin/skybox-mcp` is the only host `/usr` path mounted: it
+is validated as a regular executable before image/state changes and mounted
+read-only at `/usr/local/bin/skybox-mcp` for persistent and one-off containers
+alike. Container networking/egress is open (there is no egress filter).
 
 The persistent container runs `sleep infinity` detached. The chat command is a
 child of `skybox`:
@@ -352,8 +359,8 @@ host `opencode` or `sudo`.
   project and session data path-identically, exposes the session runtime dir
   read-only, and passes the session exports descriptor.
 - From any other directory: the one-off container uses only the shared
-  config/auth/global `AGENTS.md` mounts with `HOME=/home/agent` and no
-  project/session mounts.
+  config/auth/global `AGENTS.md` mounts, the read-only `skybox-mcp` shim mount,
+  `HOME=/home/agent`, and no project/session mounts.
 
 MCP registration is already in the default `opencode.json`; the equivalent
 explicit command is:
@@ -457,8 +464,8 @@ running, it executes inside that container with
 it runs a one-off
 `podman run --rm --interactive [--tty]` container (using the session
 home/project/session/runtime mounts and exports descriptor for a known project,
-or the shared config/auth/global-`AGENTS.md` mounts only from any other
-directory). It works with every session container stopped, creates or modifies
+or the shared config/auth/global-`AGENTS.md` mounts plus the `/usr/bin/skybox-mcp`
+shim mount only from any other directory). It works with every session container stopped, creates or modifies
 no session record, and never runs host `opencode` or `sudo`. Arguments after
 `opencode` are passed to OpenCode unchanged.
 
@@ -530,27 +537,38 @@ per-session override (`skybox --image <name>`)
 
 - **Built-in `default`**: builds from the installed
   `/usr/share/skybox/images/default/Containerfile` with context
-  `/usr/share/skybox/images/default/` (including the `skybox-mcp` binary). It
-  is Arch-based and ships OpenCode, `skybox-mcp`, `git`, OpenSSH, `gh`, and
-  `ripgrep`. Local tag: `localhost/skybox/default:<version>` (currently
-  `localhost/skybox/default:2.0.0`).
+  `/usr/share/skybox/images/default/`. It is Arch-based and ships OpenCode,
+  `git`, OpenSSH, `gh`, and `ripgrep`; it does **not** contain `skybox-mcp`.
+  Local tag: `localhost/skybox/default:<version>` (currently
+  `localhost/skybox/default:2.1.0`).
 - **User Containerfile image**: tagged
   `localhost/skybox/<name>:<version>`; built if that tag is absent. The
   Containerfile and context must be absolute paths that exist on the host.
+  Containerfiles do **not** need to copy `skybox-mcp` into their context.
 - **User prebuilt image**: its reference is used directly and is pulled with
-  `podman pull` if absent locally.
+  `podman pull` if absent locally. It does not need `skybox-mcp` baked in.
+- **Runtime `skybox-mcp` shim**: every persistent session container and every
+  one-off `skybox opencode` container gets a read-only single-file bind mount
+  from the installed `/usr/bin/skybox-mcp` to `/usr/local/bin/skybox-mcp`.
+  The launcher validates that the host file is a regular executable and refuses
+  before image preparation or state changes if it is missing, non-executable,
+  or a symlink. The packaged binary is statically linked so it works across
+  image libcs; no other host `/usr` path is mounted, and it is not a toolchain.
+  A copy inside an image at that path would be shadowed by the mount.
 
 Preparation is lazy on use. The tag includes the installed product version
-(2.0.0 in this release), so a product upgrade naturally builds a fresh image.
+(2.1.0 in this release), so a product upgrade naturally builds a fresh image.
 Build/pull output is shown; a failure refuses the session with a clear
 diagnostic **before** project or session state is created or modified. Images
 must not bake in host credentials; the built-in image contains none.
 
 ### Tooling rules
 
-- **No host toolchain mounts.** Host `/usr`, cargo, node, mise, language tool
-  directories, and host homes are not mounted. Each image is self-contained;
-  register a user image or Containerfile if you need another toolchain.
+- **No host toolchain mounts.** Host `/usr` directories, cargo, node, mise,
+  language tool directories, and host homes are not mounted. Each image is
+  self-contained; register a user image or Containerfile if you need another
+  toolchain. The only host `/usr` mount is the validated single read-only
+  `skybox-mcp` shim file described above.
 - **No runtime system package installation.** The agent is non-root with all
   capabilities dropped, so installing system packages inside a running session
   is not possible (for example `pacman -S` fails). Package tools into the image
@@ -568,7 +586,8 @@ must not bake in host credentials; the built-in image contains none.
 
 An exported project is editable inside the container but has no GitHub or SSH
 authority. `skybox --bridge` starts a **human-owned** `skybox-bridge` on the
-host, and the in-container `skybox-mcp` shim can reach it through a session
+host, and the in-container `skybox-mcp` shim (mounted read-only from the host
+package at `/usr/local/bin/skybox-mcp`) can reach it through a session
 socket for four fixed verbs:
 
 ```text
@@ -938,7 +957,7 @@ change bumps `pkgrel`. `mise run release` does the bump and refreshes
 
 ```nu
 mise run release
-mise run release --pkgver 2.0.0
+mise run release --pkgver 2.1.0
 ```
 
 `mise run release` refreshes sums and increments `pkgrel`; with `--pkgver X.Y.Z`
@@ -952,7 +971,7 @@ symlink points at it. Committing and tagging stay manual — the commit message
 is the release note.
 
 Built-in and user Containerfile image tags include the installed version
-(`localhost/skybox/<name>:2.0.0` in this release), so a product bump naturally
+(`localhost/skybox/<name>:2.1.0` in this release), so a product bump naturally
 prepares a fresh image on next use. The separate `vm/` crate keeps its own tool
 version; it is not the product version. The version rules live in `AGENTS.md`
 ("Versioning & releases"); why the version lives in Cargo.toml is D4/D17 in
@@ -968,7 +987,7 @@ Build and install on a fresh Arch box, then check the package and rootless
 preflight:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
 skybox --version
 sudo pacman -Ql opencode-skybox | rg 'skybox|images/default'
 podman info --format '{{.Host.Security.Rootless}}'
@@ -992,9 +1011,14 @@ podman inspect --format '{{json .Config.Labels}}' skybox-my-app-0123456789ab
 podman inspect --format '{{json .Mounts}}' skybox-my-app-0123456789ab
 podman exec skybox-my-app-0123456789ab pwd
 podman exec skybox-my-app-0123456789ab sh -lc 'echo $HOME; ls -A "$HOME"'
+podman exec skybox-my-app-0123456789ab test -x /usr/local/bin/skybox-mcp
 podman exec skybox-my-app-0123456789ab touch /home/you/projects/my-app/probe
 stat -c '%u:%g %n' /home/you/projects/my-app/probe
 ```
+
+The mounts should show `/usr/bin/skybox-mcp` at
+`/usr/local/bin/skybox-mcp` read-only and no host `/usr` directory or toolchain
+mounts; `file /usr/bin/skybox-mcp` should report a statically linked executable.
 
 Check session paths, shared layer, and bridge exposure:
 
@@ -1037,6 +1061,11 @@ mise run check-egress
 - `mise run check-egress` — asserts D14: only `skybox-bridge` links
   `skybox-egress`; `skybox-mcp` and `skybox-policy` contain no process/network
   I/O, and `skybox-cli` has no remote egress stack.
+
+The fake-Podman suite supplies a fake executable through the `SKYBOX_MCP`
+developer/test override (default `/usr/bin/skybox-mcp`). The default test
+fixture creates it in the fake `bin/` directory alongside `podman` and
+`skybox-bridge`; it is not user configuration.
 
 Live Podman and VM acceptance requires a real host with working unprivileged
 user namespaces, subuid/subgid, and (for VMs) `/dev/kvm`; it is recorded in the
@@ -1094,6 +1123,7 @@ with `with-env { SKYBOX_VM: './vm/target/release/vm' } { skybox vm up }`.
 | `openspec/specs/` | current behavior contract (requirements and scenarios) |
 | `openspec/changes/` | open changes (unimplemented specs) and archived history |
 | `openspec/changes/containerized-skybox/` | containerized session/image/bridge design, delta specs, and implementation decisions |
+| `openspec/changes/runtime-skybox-mcp-mount/` | runtime `skybox-mcp` bind-mount design, delta specs, and verification tasks |
 | `openspec/changes/archive/0000-baseline/` | historical `Dn` decision records, architecture map, and security assessment |
 | `AGENTS.md` | conventions and invariants for anyone (or anything) changing this repo |
 
