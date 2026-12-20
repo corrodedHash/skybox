@@ -99,7 +99,7 @@ fn preflight(down: &mut Down) -> Result<()> {
     if !have("virsh") {
         fail(
             &cfg,
-            "virsh not found — sudo pacman -S --needed libvirt".to_string(),
+            "virsh not found — install libvirt (provides virsh)".to_string(),
         )?;
     }
     if !cfg.dry_run {

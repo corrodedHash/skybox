@@ -126,18 +126,30 @@ fn preflight(up: &mut Up) -> Result<()> {
     }
 
     for (program, hint) in [
-        ("virsh", "sudo pacman -S --needed libvirt"),
-        ("qemu-system-x86_64", "sudo pacman -S --needed qemu-base"),
-        ("qemu-img", "sudo pacman -S --needed qemu-img"),
-        ("cloud-localds", "sudo pacman -S --needed cloud-image-utils"),
+        ("virsh", "install libvirt (provides virsh)"),
+        (
+            "qemu-system-x86_64",
+            "install QEMU (provides qemu-system-x86_64)",
+        ),
+        ("qemu-img", "install QEMU (provides qemu-img)"),
+        (
+            "cloud-localds",
+            "install cloud-image-utils (provides cloud-localds)",
+        ),
         (
             "passt",
-            "sudo pacman -S --needed passt (libvirt forwards ports only with the passt backend)",
+            "install passt (libvirt forwards ports only with the passt backend)",
         ),
-        ("virt-xml-validate", "it ships with libvirt"),
-        ("ssh", "ssh not found"),
-        ("ssh-keygen", "ssh-keygen not found"),
-        ("ssh-keyscan", "ssh-keyscan not found"),
+        (
+            "virt-xml-validate",
+            "install libvirt (provides virt-xml-validate)",
+        ),
+        ("ssh", "install an SSH client (provides ssh)"),
+        ("ssh-keygen", "install an SSH client (provides ssh-keygen)"),
+        (
+            "ssh-keyscan",
+            "install an SSH client (provides ssh-keyscan)",
+        ),
     ] {
         if !have(program) {
             fail(&cfg, format!("{program} not found — {hint}"))?;
