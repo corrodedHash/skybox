@@ -28,11 +28,15 @@ OpenCode agent.
   commands come from the selected harness descriptor. Include the harness
   identity and its mounts/environment in the container fingerprint so switching
   harness recreates the session container while preserving state.
-- Keep the explicit agent-side CLI pattern generic: `skybox <harness> <args>`
-  runs that harness's CLI in a container context (reusing a matching running
-  session container or using a one-off container), including existing
-  `skybox opencode <args>` and new `skybox pi <args>`. Plain `skybox` launches
-  the effective harness chat client and still rejects implicit harness flags.
+- Keep the explicit agent-side CLI pattern generic: `skybox agent <harness>
+  <args>` runs that harness's CLI in a container context (reusing a matching
+  running session container or using a one-off container), including
+  `skybox agent opencode ...` and `skybox agent pi ...`; existing
+  `skybox opencode <args>` remains a compatibility alias for
+  `skybox agent opencode <args>`. Reuse of a running session container checks
+  the session's harness label so an explicit CLI never runs the wrong harness
+  in another harness's container. Plain `skybox` launches the effective harness
+  chat client and still rejects implicit harness flags.
 - Add pi support: shared layer under `$XDG_DATA_HOME/skybox/agent/pi/` mounted
   writable at `<session-home>/.pi/agent` (with global `AGENTS.md` read-only),
   bootstrap `mcp.json` registering `skybox` as the `/usr/local/bin/skybox-mcp`

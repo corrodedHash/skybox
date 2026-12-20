@@ -1,6 +1,6 @@
 # opencode-skybox
 
-Run OpenCode and its MCP children in one **rootless Podman container per project
+Run an agent harness (OpenCode by default, or pi) and its MCP children in one **rootless Podman container per project
 session**, with only the project and per-session state mounted and a
 human-owned capability bridge as the only holder of GitHub/SSH authority.
 
@@ -18,7 +18,7 @@ explicit.
 
 A coding agent reads files, runs shell commands, and writes files. Running it as
 your own host account would give it your SSH keys, browser profile, and every
-other project, and OpenCode permission rules are a guardrail rather than a
+other project, and harness permission rules are a guardrail rather than a
 boundary. The old model solved that with a dedicated OS account, a systemd
 service, and per-project idmapped bind mounts.
 
@@ -87,8 +87,9 @@ unprivileged `newuidmap`/`newgidmap`, or disabled/unverifiable unprivileged user
 namespaces).
 
 The built-in `default` image is Arch-based and includes OpenCode, `git`,
-OpenSSH, `gh`, and `ripgrep`; the credential-free `skybox-mcp` shim is not
-baked into images but bind-mounted read-only from `/usr/bin/skybox-mcp` into
+OpenSSH, `gh`, and `ripgrep`; the built-in `pi` image is Arch-based with
+Node.js/npm and a pinned `pi` package. The credential-free `skybox-mcp` shim is
+not baked into images but bind-mounted read-only from `/usr/bin/skybox-mcp` into
 every container. Toolchains belong in images; see
 [Images, configuration, and tooling](#images-configuration-and-tooling).
 
@@ -99,13 +100,14 @@ every container. Toolchains belong in images; see
 The package installs under `/usr`:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.2.0-1-x86_64.pkg.tar.zst
 ```
 
 - `/usr/bin/skybox`, `/usr/bin/skybox-bridge`, a statically linked
   `/usr/bin/skybox-mcp`, and on x86_64 `/usr/bin/skybox-vm`.
-- Built-in image definition at
-  `/usr/share/skybox/images/default/Containerfile`. No `skybox-mcp` copy is
+- Built-in image definitions at
+  `/usr/share/skybox/images/default/Containerfile` (OpenCode) and
+  `/usr/share/skybox/images/pi/Containerfile` (pi). No `skybox-mcp` copy is
   installed in the image context: the launcher mounts `/usr/bin/skybox-mcp`
   read-only at `/usr/local/bin/skybox-mcp` in every container.
 - It depends on `podman`, `shadow`, `libcap`, and `git` (with optional
@@ -136,22 +138,23 @@ skybox
 On the first launch, `skybox`:
 
 1. validates `$XDG_CONFIG_HOME/skybox/config.json` (default
-   `~/.config/skybox/config.json`) and resolves the session image;
+   `~/.config/skybox/config.json`) and resolves the effective image and harness;
 2. runs the rootless Podman preflight;
-3. prepares the image (lazily building the built-in `default` image or pulling a
-   registered prebuilt image) — a failure refuses the session without changing
-   project or session state;
+3. prepares the image (lazily building the built-in `default`/`pi` image or
+   pulling a registered prebuilt image) — a failure refuses the session without
+   changing project or session state;
 4. creates the host-only session record and per-session XDG directories, and
-   initializes the shared agent layer;
+   initializes the selected harness's shared agent layer;
 5. starts or reuses the detached session container
    `skybox-<session-id>`, and
-6. runs the chat TUI as a child with
-   `podman exec -it skybox-<session-id> opencode`.
+6. runs the selected harness's chat client as a child with
+   `podman exec -it skybox-<session-id> <harness-binary>` (`opencode` by default,
+   or `pi`).
 
 `skybox` stays the terminal's foreground process-group leader with its working
 directory in the host project (so terminal features that track the foreground
-process cwd stay on the host path), while OpenCode runs inside the container at
-the path-identical project path.
+process cwd stay on the host path), while the harness runs inside the container
+at the path-identical project path.
 
 Use `skybox --help` for usage and `skybox --version` for the product version. A
 second terminal in the same project runs `skybox` and attaches to the same
@@ -159,25 +162,30 @@ running container. If the container was stopped, `skybox` starts it; if it was
 killed or removed (or the host rebooted), `skybox` recreates it from the same
 state.
 
-`skybox` accepts only its own leading flags and **never forwards OpenCode flags
+`skybox` accepts only its own leading flags and **never forwards harness flags
 implicitly**:
 
 ```text
-skybox [--bridge] [--image <name>]    start or attach this project's session
+skybox [--bridge] [--image <name>] [--harness <name>]
+                                       start or attach this project's session
 skybox list                            list sessions
 skybox unmount [project|id]            close a session, keep its state
 skybox session delete [project|id]     delete a session's container and state
-skybox opencode <...>                  run the agent-side OpenCode CLI
+skybox agent <harness> <...>           run an agent-side harness CLI
+skybox opencode <...>                  compatibility alias for agent opencode
 skybox vm <...>                        manage the disposable test VM
 ```
 
-For provider login, MCP registration, and other agent-side OpenCode commands,
-use the explicit agent-side CLI (it reuses a running session container or
-falls back to a one-off container; it never runs host `opencode` or `sudo`):
+For provider login, MCP registration, and other agent-side harness commands,
+use the explicit agent-side CLI (it reuses a matching running session container
+or falls back to a one-off container; it never runs a host harness binary or
+`sudo`):
 
 ```nu
-skybox opencode auth login
-skybox opencode mcp list
+skybox agent opencode auth login
+skybox agent opencode mcp list
+skybox agent pi auth login
+skybox agent pi --help
 ```
 
 See [Shared agent configuration and first-time setup](#shared-agent-configuration-and-first-time-setup).
@@ -221,15 +229,17 @@ subdirectory of a known session project when resolving the current directory.
 | Purpose | Path | Notes |
 |---|---|---|
 | Session data | `$XDG_DATA_HOME/skybox/sessions/<session-id>/` (default `~/.local/share/skybox/sessions/<session-id>/`) | Mounted read-write at the identical absolute path. Contains `home/` (container `$HOME`: histories, caches, user-local installs) and `worktrees/` (git worktrees and scratch). |
-| Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted writable at `<session-home>/.config/opencode`, `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`, and `config/opencode/AGENTS.md` mounted read-only at `<session-home>/.config/opencode/AGENTS.md`. |
+| Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | Per selected harness: OpenCode uses `config/opencode/` → `<session-home>/.config/opencode`, `opencode/auth.json` → `<session-home>/.local/share/opencode/auth.json`, and read-only `config/opencode/AGENTS.md` → `<session-home>/.config/opencode/AGENTS.md`. Pi uses `pi/` → `<session-home>/.pi/agent` (writable) with `mcp.json`, `auth.json`, and read-only `AGENTS.md` → `<session-home>/.pi/agent/AGENTS.md`. |
 | Host-only session state | `$XDG_STATE_HOME/skybox/sessions/<session-id>/` (default `~/.local/state/skybox/sessions/<session-id>/`) | **Never mounted.** Holds `record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`, and `bridge.pid` (mode `0700` directory; files `0600`). |
 | Runtime bridge dir | `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/` | Contains only `bridge.sock`; mounted read-only at `/run/skybox`. If `XDG_RUNTIME_DIR` is unset, falls back to `/run/user/<euid>` when that directory exists, then a per-user temp dir. |
-| User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image and project selection; validated before state changes. |
+| User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image and harness selection; validated before state changes. |
 
 The shared agent layer is intentionally separate from per-session state: login,
-OpenCode configuration/MCP registration, and global instructions are shared
-across projects, while histories, caches, and user-local installs stay in each
-session's `home/`. Project `AGENTS.md` files stay in the project tree.
+harness configuration/MCP registration, and global instructions are shared per
+harness across projects, while histories, caches, and user-local installs stay
+in each session's `home/`. Pi session storage is redirected per session with
+`PI_CODING_AGENT_SESSION_DIR=<session-home>/.local/share/pi/sessions`. Project
+`AGENTS.md` files stay in the project tree.
 
 The host-only record is a JSON document owned by the launcher and read by the
 capability bridge. Its schema (`version` is currently `1`):
@@ -247,10 +257,15 @@ capability bridge. Its schema (`version` is currently `1`):
     }
   ],
   "image_override": null,
+  "harness_override": null,
   "container_name": "skybox-my-app-0123456789ab",
   "bridge": null
 }
 ```
+
+`harness_override` is optional for legacy records: missing or `null` means the
+configured `default_harness` (or `opencode` when unset), and `--harness <name>`
+stores a sticky override in this field.
 
 When a session bridge is running, `bridge` is
 `{"socket": "<runtime-dir>/bridge.sock", "pid_file": "<state-dir>/bridge.pid"}`.
@@ -266,7 +281,8 @@ image, and canonical project path recorded as labels:
 
 - labels: `skybox.managed=true`, `skybox.session=<session-id>`,
   `skybox.image=<image-name>`, `skybox.image_ref=<effective-image-reference>`,
-  `skybox.config=<mount/env fingerprint>`, `skybox.project=<canonical-project-path>`;
+  `skybox.harness=<effective-harness>`, `skybox.config=<mount/env fingerprint>`,
+  `skybox.project=<canonical-project-path>`;
 - `--userns=keep-id:uid=1000,gid=1000` — image non-root uid/gid 1000 maps to
   your invoking user; container root maps to a subordinate uid;
 - `--user 1000:1000` — explicitly non-root even if a user image defaults to
@@ -281,16 +297,23 @@ The complete bind-mount list is:
 |---|---|---|
 | canonical project directory | same absolute path | `rw` |
 | session data directory `<session-dir>` | same absolute path | `rw` |
-| shared `config/opencode/` | `<session-home>/.config/opencode` | `rw` |
-| shared `opencode/auth.json` | `<session-home>/.local/share/opencode/auth.json` | `rw` |
-| shared `config/opencode/AGENTS.md` | `<session-home>/.config/opencode/AGENTS.md` | `ro` |
+| shared OpenCode `config/opencode/` | `<session-home>/.config/opencode` | `rw` |
+| shared OpenCode `opencode/auth.json` | `<session-home>/.local/share/opencode/auth.json` | `rw` |
+| shared OpenCode `config/opencode/AGENTS.md` | `<session-home>/.config/opencode/AGENTS.md` | `ro` |
+| shared pi `pi/` | `<session-home>/.pi/agent` | `rw` |
+| shared pi `pi/AGENTS.md` | `<session-home>/.pi/agent/AGENTS.md` | `ro` |
 | `/usr/bin/skybox-mcp` | `/usr/local/bin/skybox-mcp` | `ro` |
 | session runtime dir `<runtime-dir>` | `/run/skybox` | `ro` |
 
+Only the selected harness's shared mounts are present: the three OpenCode rows
+for `opencode`, or the two pi rows for `pi`.
+
 The container gets `HOME=<session-dir>/home`, `PWD=<project>`, XDG bases inside
-the session home, `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`, and
-`SKYBOX_EXPORTS=<launcher descriptor JSON>`. It gets **no** host home, SSH keys,
-credentials, `/usr` directory, cargo/node/mise, or other host toolchain mounts.
+the session home, `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`,
+`SKYBOX_EXPORTS=<launcher descriptor JSON>`, and descriptor-provided harness
+environment (for pi, `PI_CODING_AGENT_SESSION_DIR=<session-home>/.local/share/pi/sessions`).
+It gets **no** host home, SSH keys, credentials, `/usr` directory,
+cargo/node/mise, or other host toolchain mounts.
 The single file `/usr/bin/skybox-mcp` is the only host `/usr` path mounted: it
 is validated as a regular executable before image/state changes and mounted
 read-only at `/usr/local/bin/skybox-mcp` for persistent and one-off containers
@@ -300,14 +323,15 @@ The persistent container runs `sleep infinity` detached. The chat command is a
 child of `skybox`:
 
 ```text
-podman exec -it skybox-<session-id> opencode
+podman exec -it skybox-<session-id> <harness-binary>
 ```
 
 `skybox` keeps its own cwd in the host project and stays the foreground
 process-group leader while the TUI runs. On the next launch, a matching running
 container is reused; a matching stopped container is started; a container whose
-session/image/image_ref/config/project labels do not match (for example after an
-image change, XDG path change, or a manual `podman rm`) is removed and recreated.
+session/image/image_ref/harness/config/project labels do not match (for example
+after an image or harness change, XDG path change, or a manual `podman rm`) is
+removed and recreated.
 The container writable layer is
 disposable; the project, session data, and host-only state stay outside it.
 
@@ -316,6 +340,8 @@ disposable; the project, session data, and host-only state stay outside it.
 The first launch initializes the shared layer under
 `$XDG_DATA_HOME/skybox/agent/` if files are missing; existing files are never
 overwritten and symlinks are rejected:
+
+OpenCode uses the existing layout:
 
 - `config/opencode/opencode.json` — default OpenCode config registering the
   in-container `skybox` MCP server:
@@ -338,55 +364,85 @@ overwritten and symlinks are rejected:
   read-only inside containers. Edit it on the host. Project `AGENTS.md` files
   remain in their project trees.
 
+Pi uses `$XDG_DATA_HOME/skybox/agent/pi/` mounted writable at
+`<session-home>/.pi/agent`:
+
+- `pi/mcp.json` — default pi MCP config registering `skybox` as a stdio server
+  at `/usr/local/bin/skybox-mcp`:
+
+  ```json
+  {
+    "mcpServers": {
+      "skybox": {
+        "command": "/usr/local/bin/skybox-mcp"
+      }
+    }
+  }
+  ```
+
+- `pi/auth.json` — provider authentication, initially `{}`;
+- `pi/AGENTS.md` — global pi instructions, mounted read-only at
+  `<session-home>/.pi/agent/AGENTS.md`.
+
+Pi session files stay per-session under
+`<session-home>/.local/share/pi/sessions` via `PI_CODING_AGENT_SESSION_DIR`.
+The shared config directory is writable by the agent so logins, plugin/extension
+additions, and MCP edits persist across sessions; global `AGENTS.md` is mounted
+read-only so a session cannot silently rewrite instructions for future projects.
+Host `~/.config/opencode` and `~/.pi` are never mounted or read.
+
 Provider login (run from any directory; it does not require a running session
 container):
 
 ```nu
-skybox opencode auth login
+skybox agent opencode auth login
+skybox agent pi auth login
 ```
 
-`skybox opencode <args>` runs the agent-side OpenCode CLI (`opencode <args>`,
-or `opencode --help` with no args) using the effective image and the shared
-agent configuration. When the current directory belongs to a known session
-whose matching container is running, it runs `podman exec --interactive
-[--tty] --workdir <current-canonical-path> <container> opencode <args>` in
-that container. Otherwise it runs a one-off container (`podman run --rm
---interactive`, plus `--tty` when stdin/stdout are terminals). It never uses a
-host `opencode` or `sudo`.
+`skybox agent <harness> <args>` runs the named harness CLI (`<binary> <args>`,
+or `<binary> --help` with no args) using the effective image and that harness's
+shared agent configuration. `skybox opencode <args>` remains a compatibility
+alias for `skybox agent opencode <args>`. When the current directory belongs to
+a known session whose running container has the same `skybox.harness` label, it
+runs `podman exec --interactive [--tty] --workdir <current-canonical-path>
+<container> <binary> <args>` in that container. Otherwise it runs a one-off
+container (`podman run --rm --interactive`, plus `--tty` when stdin/stdout are
+terminals). It never reuses a container for a different harness, changes the
+session record, or uses a host harness binary or `sudo`.
 
 - From a known session project (including a subdirectory) with no matching
   running container: the one-off container uses the session home, mounts the
-  project and session data path-identically, exposes the session runtime dir
+  project and session data path-identically, mounts that harness's shared layer
+  (plus the read-only `skybox-mcp` shim), exposes the session runtime dir
   read-only, and passes the session exports descriptor.
-- From any other directory: the one-off container uses only the shared
-  config/auth/global `AGENTS.md` mounts, the read-only `skybox-mcp` shim mount,
-  `HOME=/home/agent`, and no project/session mounts.
+- From any other directory: the one-off container uses only the harness's
+  shared config/auth/global `AGENTS.md` mounts, the read-only `skybox-mcp` shim
+  mount, `HOME=/home/agent`, and no project/session mounts.
 
-MCP registration is already in the default `opencode.json`; the equivalent
-explicit command is:
+MCP registration is already in the default `opencode.json` / pi `mcp.json`; the
+equivalent explicit OpenCode commands are:
 
 ```nu
-skybox opencode mcp add skybox --global -- /usr/local/bin/skybox-mcp
-skybox opencode mcp list
+skybox agent opencode mcp add skybox --global -- /usr/local/bin/skybox-mcp
+skybox agent opencode mcp list
 ```
 
-If you want direct tool names rather than Code Mode, add `"codemode": false` to
-the `skybox` server entry in the shared `opencode.json`; `mcp add` cannot set
-that field. The shared config directory is writable by the agent so logins,
-plugin additions, and MCP edits persist across sessions; global `AGENTS.md` is
-mounted read-only so a session cannot silently rewrite instructions for future
-projects. Your human `~/.config/opencode` is never mounted or read.
+If you want direct tool names rather than Code Mode in OpenCode, add
+`"codemode": false` to the `skybox` server entry in the shared `opencode.json`;
+`mcp add` cannot set that field. For pi you can edit the shared writable
+`mcp.json` directly.
 
 ---
 
 ## CLI reference
 
 ```text
-skybox [--bridge] [--image <name>]
+skybox [--bridge] [--image <name>] [--harness <name>]
 skybox list
 skybox unmount [project|id]
 skybox session delete [project|id]
-skybox opencode <...>
+skybox agent <harness> <...>
+skybox opencode <...>                  # compatibility alias
 skybox vm <...>
 skybox --help | -h
 skybox --version | -V
@@ -395,11 +451,12 @@ skybox --version | -V
 ### Plain `skybox`
 
 Starts or attaches the current canonical project's session, optionally starting
-its capability bridge and using a per-session image override. `skybox --help` and
-`skybox --version` are skybox's own help and version (the latter prints
-`skybox <version>`). `--unmount` is retired and refused with the
+its capability bridge and using per-session image or harness overrides.
+`skybox --help` and `skybox --version` are skybox's own help and version (the
+latter prints `skybox <version>`). `--unmount` is retired and refused with the
 `skybox unmount [project]` hint (exit code 2). Unknown flags/subcommands are
-rejected with the `skybox opencode` hint rather than forwarded to OpenCode.
+rejected with the `skybox agent <harness>` hint rather than forwarded to a
+harness.
 
 - **`--bridge`** — opt in to the human-owned capability bridge for this session
   (one bridge/socket per session, persistent until `skybox unmount` or
@@ -414,13 +471,19 @@ rejected with the `skybox opencode` hint rather than forwarded to OpenCode.
   is sticky, use a different `--image` to change it; to return to project
   selection, edit `image_override` to `null` in the host-only `record.json` or
   delete and recreate the session.
+- **`--harness <name>`** (also `--harness=<name>`) — validate and store a sticky
+  per-session harness override (`opencode` or `pi`) in `record.json`. Precedence
+  is session override > configured `default_harness` > `opencode`. A harness
+  change recreates the container with the new shared mounts/environment/label
+  while preserving session state; invalid names are refused before preflight or
+  state changes.
 
 ### `skybox list`
 
 Prints known sessions from the host-only state records as columns:
 
 ```text
-PROJECT  SESSION  IMAGE  STATE
+PROJECT  SESSION  IMAGE  HARNESS  STATE
 ```
 
 `STATE` is `running` or `stopped` (or `stopped` if Podman is unavailable). With
@@ -454,20 +517,24 @@ directory. The project tree and other sessions are untouched. Target resolution
 and unknown/ambiguous refusal match `skybox unmount`. There is no automatic
 garbage collection in v1; state stays until explicit deletion.
 
-### `skybox opencode <args>`
+### `skybox agent <harness> <args>`
 
-Runs `opencode <args>` in a container context (see
+Runs `<harness> <args>` in a container context (see
 [Shared agent configuration and first-time setup](#shared-agent-configuration-and-first-time-setup)).
-If the current directory belongs to a known session whose matching container is
-running, it executes inside that container with
+`harness` is a built-in harness name (`opencode` or `pi`); `skybox opencode
+<args>` remains a compatibility alias for `skybox agent opencode <args>`. If
+the current directory belongs to a known session whose running container has the
+matching `skybox.harness` label, it executes inside that container with
 `podman exec --interactive [--tty] --workdir <current-canonical-path>`; otherwise
 it runs a one-off
 `podman run --rm --interactive [--tty]` container (using the session
 home/project/session/runtime mounts and exports descriptor for a known project,
-or the shared config/auth/global-`AGENTS.md` mounts plus the `/usr/bin/skybox-mcp`
-shim mount only from any other directory). It works with every session container stopped, creates or modifies
-no session record, and never runs host `opencode` or `sudo`. Arguments after
-`opencode` are passed to OpenCode unchanged.
+or the requested harness's shared config/auth/global-`AGENTS.md` mounts plus the
+`/usr/bin/skybox-mcp` shim mount only from any other directory). It works with
+every session container stopped or belonging to another harness, creates or
+modifies no session record, and never runs a host harness binary or `sudo`.
+Arguments after the harness name are passed to the harness CLI unchanged. An
+unknown harness is rejected before container or state changes.
 
 ### `skybox vm <args>`
 
@@ -491,6 +558,8 @@ JSON object with only these keys:
 
 - `default_image` — image name used when no project prefix matches (default
   `"default"`);
+- `default_harness` — built-in harness used when a session has no `--harness`
+  override (default `"opencode"`; built-ins are `opencode` and `pi`);
 - `projects` — map from an absolute project-tree path prefix to an image name;
 - `images` — user image names mapped to either a prebuilt image reference or a
   Containerfile plus build context. A string reference shorthand is also
@@ -499,6 +568,7 @@ JSON object with only these keys:
 ```json
 {
   "default_image": "default",
+  "default_harness": "opencode",
   "projects": {
     "/home/you/projects/rust-app": "rust",
     "/home/you/projects": "default"
@@ -516,12 +586,13 @@ JSON object with only these keys:
 ```
 
 Validation happens before any session state or container is touched. It rejects
-unknown fields, malformed or reserved image names (lowercase names using ASCII
-letters/digits plus `_`, `.`, `-`; `default` is reserved),
-unknown images referenced by `default_image`/`projects`, non-absolute paths or
-paths containing `..`, non-file/unreadable `containerfile`, non-directory
-`context`, invalid image references (empty, leading `-`, whitespace/control
-characters), and duplicate project prefixes.
+unknown fields, unknown `default_harness` names, malformed or reserved image
+names (lowercase names using ASCII letters/digits plus `_`, `.`, `-`; `default`
+and `pi` are reserved), unknown images referenced by
+`default_image`/`projects`, non-absolute paths or paths containing `..`,
+non-file/unreadable `containerfile`, non-directory `context`, invalid image
+references (empty, leading `-`, whitespace/control characters), and duplicate
+project prefixes.
 
 `projects` matching is **component-wise longest absolute path prefix**: a rule
 for `/src` matches `/src/app` but not `/src-other`, and a longer `/src/app/sub`
@@ -533,6 +604,17 @@ per-session override (`skybox --image <name>`)
   > `default_image` (default `"default"`)
 ```
 
+Harness resolution is separate and independent of images:
+
+```text
+per-session override (`skybox --harness <name>`)
+  > `default_harness` (default `"opencode"`)
+  > `opencode`
+```
+
+For a pi-default setup, pair `"default_harness": "pi"` with
+`"default_image": "pi"` (or use a project image prefix or `--image pi`).
+
 ### Built-in and user images
 
 - **Built-in `default`**: builds from the installed
@@ -540,7 +622,14 @@ per-session override (`skybox --image <name>`)
   `/usr/share/skybox/images/default/`. It is Arch-based and ships OpenCode,
   `git`, OpenSSH, `gh`, and `ripgrep`; it does **not** contain `skybox-mcp`.
   Local tag: `localhost/skybox/default:<version>` (currently
-  `localhost/skybox/default:2.1.0`).
+  `localhost/skybox/default:2.2.0`).
+- **Built-in `pi`**: builds from the installed
+  `/usr/share/skybox/images/pi/Containerfile` with context
+  `/usr/share/skybox/images/pi/`. It is Arch-based with Node.js/npm and a pinned
+  `@mariozechner/pi-coding-agent` package (binary `pi`), plus `git`, OpenSSH,
+  `gh`, and `ripgrep`; it does **not** contain `skybox-mcp` or host credentials.
+  Local tag: `localhost/skybox/pi:<version>` (currently
+  `localhost/skybox/pi:2.2.0`).
 - **User Containerfile image**: tagged
   `localhost/skybox/<name>:<version>`; built if that tag is absent. The
   Containerfile and context must be absolute paths that exist on the host.
@@ -548,7 +637,7 @@ per-session override (`skybox --image <name>`)
 - **User prebuilt image**: its reference is used directly and is pulled with
   `podman pull` if absent locally. It does not need `skybox-mcp` baked in.
 - **Runtime `skybox-mcp` shim**: every persistent session container and every
-  one-off `skybox opencode` container gets a read-only single-file bind mount
+  one-off `skybox agent` container gets a read-only single-file bind mount
   from the installed `/usr/bin/skybox-mcp` to `/usr/local/bin/skybox-mcp`.
   The launcher validates that the host file is a regular executable and refuses
   before image preparation or state changes if it is missing, non-executable,
@@ -556,11 +645,17 @@ per-session override (`skybox --image <name>`)
   image libcs; no other host `/usr` path is mounted, and it is not a toolchain.
   A copy inside an image at that path would be shadowed by the mount.
 
+Harness and image selection are orthogonal: selecting `--harness pi` does not
+change the image. The selected image must provide the selected harness binary;
+if launch or an explicit agent command gets a missing-binary failure from
+Podman, skybox prints a diagnostic naming the binary and suggesting the matching
+built-in image instead of falling back to a host binary.
+
 Preparation is lazy on use. The tag includes the installed product version
-(2.1.0 in this release), so a product upgrade naturally builds a fresh image.
+(2.2.0 in this release), so a product upgrade naturally builds a fresh image.
 Build/pull output is shown; a failure refuses the session with a clear
 diagnostic **before** project or session state is created or modified. Images
-must not bake in host credentials; the built-in image contains none.
+must not bake in host credentials; the built-in images contain none.
 
 ### Tooling rules
 
@@ -707,7 +802,7 @@ The launcher passes the session's exported project descriptor in the
 
 It lists the session's exported project(s), not session worktrees. It reads no
 bridge, needs no credential, serves no write verb (D20), and returns an empty
-list when no descriptor is present (for example in a standalone `skybox opencode`
+list when no descriptor is present (for example in a standalone `skybox agent`
 container). A malformed descriptor is reported as a resource error.
 
 ### Enable it
@@ -730,11 +825,12 @@ gh auth login
 git remote -v
 ```
 
-The default shared `opencode.json` already registers the `skybox` MCP server
-using `/usr/local/bin/skybox-mcp`. The equivalent explicit command is:
+The default shared `opencode.json` (and pi's shared `mcp.json`) already
+registers the `skybox` MCP server using `/usr/local/bin/skybox-mcp`. The
+equivalent explicit OpenCode command is:
 
 ```nu
-skybox opencode mcp add skybox --global -- /usr/local/bin/skybox-mcp
+skybox agent opencode mcp add skybox --global -- /usr/local/bin/skybox-mcp
 ```
 
 `mcp add` cannot set `codemode`; add `"codemode": false` to the entry in the
@@ -818,17 +914,18 @@ restart.
   the boundary, the agent already runs code from the project/session mounts, and
   W^X denial breaks V8/WASM, `hk`, and `gdb`. Rationale and evidence: D2 in
   `openspec/changes/archive/0000-baseline/decisions.md`.
-- **Egress is open.** The container has normal network access for OpenCode model
+- **Egress is open.** The container has normal network access for harness model
   calls and image builds; there is no egress filtering. A prompt-injected agent
   can send anything it can read (including project/session contents and provider
   credentials in the shared auth file) to any reachable destination. Use
   per-session/provider scoping if that matters.
 - **The shared agent layer is agent-writable by design.** Config and provider
-  auth must stay writable so `skybox opencode auth login` and MCP registration
-  persist; global `AGENTS.md` is mounted read-only to prevent a session from
-  silently rewriting instructions for future projects. This layer lives under
-  your XDG data directory and is never read as host OpenCode config, so it is
-  not a host execution path; do not put host credentials in it.
+  auth must stay writable so `skybox agent <harness> auth login` and MCP
+  registration persist; global `AGENTS.md` is mounted read-only to prevent a
+  session from silently rewriting instructions for future projects. This layer
+  lives under your XDG data directory and is never read as host OpenCode/pi
+  config, so it is not a host execution path; do not put host credentials in it.
+  Pi histories/sessions stay per-session via `PI_CODING_AGENT_SESSION_DIR`.
 - **No host tooling / no runtime system installs.** Toolchains come from images;
   the non-root capability-dropped container cannot install system packages at
   runtime. User-local installs live in session `home/` and persist, but are not
@@ -957,21 +1054,23 @@ change bumps `pkgrel`. `mise run release` does the bump and refreshes
 
 ```nu
 mise run release
-mise run release --pkgver 2.1.0
+mise run release --pkgver 2.2.0
 ```
 
 `mise run release` refreshes sums and increments `pkgrel`; with `--pkgver X.Y.Z`
 it rewrites the workspace version in `Cargo.toml`, refreshes `Cargo.lock`, and
 resets `pkgrel` to 1. The task body is `scripts/release`, which uses
 `updpkgsums` so checksums stay positionally matched to `source=()`; it updates
-`packaging/PKGBUILD` only after makepkg succeeds. `source=()` names the
-canonical `images/default/Containerfile`; because makepkg resolves local sources
-by basename in the packaging directory, the tracked `packaging/Containerfile`
-symlink points at it. Committing and tagging stay manual — the commit message
-is the release note.
+`packaging/PKGBUILD` only after makepkg succeeds. `source=()` names
+`images/default/Containerfile` and `Containerfile.pi`; makepkg resolves local
+sources by basename in the packaging directory, so the tracked
+`packaging/Containerfile` and `packaging/Containerfile.pi` symlinks point at
+the canonical default and pi definitions respectively and extract to distinct
+names in `$srcdir`. Committing and tagging stay manual — the commit message is
+the release note.
 
 Built-in and user Containerfile image tags include the installed version
-(`localhost/skybox/<name>:2.1.0` in this release), so a product bump naturally
+(`localhost/skybox/<name>:2.2.0` in this release), so a product bump naturally
 prepares a fresh image on next use. The separate `vm/` crate keeps its own tool
 version; it is not the product version. The version rules live in `AGENTS.md`
 ("Versioning & releases"); why the version lives in Cargo.toml is D4/D17 in
@@ -987,9 +1086,9 @@ Build and install on a fresh Arch box, then check the package and rootless
 preflight:
 
 ```nu
-sudo pacman -U ./opencode-skybox-2.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./opencode-skybox-2.2.0-1-x86_64.pkg.tar.zst
 skybox --version
-sudo pacman -Ql opencode-skybox | rg 'skybox|images/default'
+sudo pacman -Ql opencode-skybox | rg 'skybox|images/'
 podman info --format '{{.Host.Security.Rootless}}'
 ```
 

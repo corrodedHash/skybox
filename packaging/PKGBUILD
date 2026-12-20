@@ -1,6 +1,7 @@
 # Maintainer: Lukas Wölfer <lukas.woelfer@rwth-aachen.de>
 #
-# opencode-skybox — run OpenCode in rootless Podman session containers with the
+# opencode-skybox — run agent harnesses (OpenCode by default, or pi) in rootless
+# Podman session containers with the
 # `skybox` command (/usr/bin/skybox), keep the human-owned capability bridge as
 # the only holder of GitHub authority, and ship the disposable test VM
 # (`skybox vm`).
@@ -16,8 +17,10 @@
 # separate `vm/` crate (x86_64 only). Neither tree can be listed in `source=()`:
 # makepkg flattens local entries to their basenames, so a crate tree of
 # `lib.rs` files would collide. `prepare()` copies both from the repository
-# root instead; the remaining source is the built-in image Containerfile next
-# to this PKGBUILD.
+# root instead; the remaining sources are the built-in image Containerfiles
+# next to this PKGBUILD. Local `source=()` entries are flattened by basename,
+# so the pi definition is named `Containerfile.pi` here to avoid colliding with
+# `images/default/Containerfile` in `$srcdir`.
 
 pkgname=opencode-skybox
 # The product version lives in the root Cargo.toml; do not duplicate it here.
@@ -30,7 +33,7 @@ pkgver=$(awk -F'"' '
 ' "$startdir/../Cargo.toml")
 : "${pkgver:?cannot read [workspace.package].version from ../Cargo.toml}"
 pkgrel=1
-pkgdesc="OpenCode in rootless Podman session containers with the skybox CLI, a human-owned capability bridge, and a disposable test VM"
+pkgdesc="OpenCode and pi agent harnesses in rootless Podman session containers with the skybox CLI, a human-owned capability bridge, and a disposable test VM"
 arch=('x86_64' 'aarch64')
 url='https://github.com/corrodedHash/configs'
 license=('MIT')
@@ -52,12 +55,14 @@ if [[ $CARCH == x86_64 ]]; then
     )
 fi
 install=opencode-skybox.install
-# makepkg resolves local sources by basename in $startdir; the root-level
-# `Containerfile` symlink points at the canonical built-in image definition so
-# the source entry can name `images/default/Containerfile` while makepkg still
-# extracts it to $srcdir/Containerfile.
-source=('images/default/Containerfile')
-sha256sums=('9a6be6aa1d35e453d62a18bac43505962331ed47e81f15897c111e13233a74bc')
+# makepkg resolves local sources by basename in $startdir; `Containerfile.pi`
+# is a packaging-level symlink to the canonical pi image definition so the two
+# built-in Containerfiles extract to distinct files in $srcdir.
+source=('images/default/Containerfile' 'Containerfile.pi')
+sha256sums=(
+    '9a6be6aa1d35e453d62a18bac43505962331ed47e81f15897c111e13233a74bc'
+    'aa10a79b6fe0000c2a7b57757e4413457de3b42970c117c64e075caf9d3342ef'
+)
 
 prepare() {
     rm -rf "$srcdir/skybox-$pkgver"
@@ -114,4 +119,6 @@ package() {
     fi
     install -Dm644 "$srcdir/Containerfile" \
         "$pkgdir/usr/share/skybox/images/default/Containerfile"
+    install -Dm644 "$srcdir/Containerfile.pi" \
+        "$pkgdir/usr/share/skybox/images/pi/Containerfile"
 }

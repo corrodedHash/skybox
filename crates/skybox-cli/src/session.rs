@@ -37,12 +37,18 @@ pub struct SessionRecord {
     pub projects: Vec<PathBuf>,
     pub exports: Vec<ExportRecord>,
     pub image_override: Option<String>,
+    pub harness_override: Option<String>,
     pub container_name: String,
     pub bridge: Option<BridgeState>,
 }
 
 impl SessionRecord {
-    pub fn new(session_id: &str, project: &Path, image_override: Option<String>) -> Self {
+    pub fn new(
+        session_id: &str,
+        project: &Path,
+        image_override: Option<String>,
+        harness_override: Option<String>,
+    ) -> Self {
         let name = export_name(project);
         Self {
             version: RECORD_VERSION,
@@ -54,6 +60,7 @@ impl SessionRecord {
                 source: project.to_path_buf(),
             }],
             image_override,
+            harness_override,
             container_name: container_name(session_id),
             bridge: None,
         }
@@ -175,6 +182,7 @@ fn record_to_json(record: &SessionRecord) -> Result<String, String> {
         "projects": projects,
         "exports": exports,
         "image_override": record.image_override,
+        "harness_override": record.harness_override,
         "container_name": record.container_name,
         "bridge": bridge,
     });
@@ -209,6 +217,12 @@ fn parse_record(text: &str) -> Result<SessionRecord, String> {
         Some(Value::String(name)) if !name.is_empty() => Some(name.clone()),
         Some(Value::String(_)) => return Err("empty `image_override`".to_owned()),
         Some(_) => return Err("`image_override` must be a string or null".to_owned()),
+    };
+    let harness_override = match object.get("harness_override") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.is_empty() => Some(name.clone()),
+        Some(Value::String(_)) => return Err("empty `harness_override`".to_owned()),
+        Some(_) => return Err("`harness_override` must be a string or null".to_owned()),
     };
 
     let Some(projects_value) = object.get("projects").and_then(Value::as_array) else {
@@ -267,6 +281,7 @@ fn parse_record(text: &str) -> Result<SessionRecord, String> {
         projects,
         exports,
         image_override,
+        harness_override,
         container_name,
         bridge,
     })
@@ -568,7 +583,8 @@ mod tests {
         let id = "app-0123456789ab";
         let state_dir = paths.session_state_dir(id);
         let data_dir = paths.session_data_dir(id);
-        let mut record = SessionRecord::new(id, &project, Some("rust".to_owned()));
+        let mut record =
+            SessionRecord::new(id, &project, Some("rust".to_owned()), Some("pi".to_owned()));
         record.bridge = Some(BridgeState {
             socket: paths.session_runtime_dir(id).join("bridge.sock"),
             pid_file: state_dir.join("bridge.pid"),
@@ -587,6 +603,7 @@ mod tests {
         assert_eq!(value["version"], 1);
         assert_eq!(value["session_id"], id);
         assert_eq!(value["image_override"], "rust");
+        assert_eq!(value["harness_override"], "pi");
         assert_eq!(
             value["bridge"]["socket"],
             paths
@@ -605,12 +622,47 @@ mod tests {
         let id = "app-0123456789ab";
         let state_dir = paths.session_state_dir(id);
         assert_eq!(read_record(&state_dir).unwrap(), None);
-        let mut record = SessionRecord::new(id, &project, None);
+        let mut record = SessionRecord::new(id, &project, None, None);
         write_record(&state_dir, &record).unwrap();
         record.image_override = Some("node".to_owned());
         record.bridge = None;
         write_record(&state_dir, &record).unwrap();
         assert_eq!(read_record(&state_dir).unwrap(), Some(record));
+    }
+
+    #[test]
+    fn legacy_record_without_harness_override_is_accepted_and_invalid_type_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&temp);
+        let project = project(&temp, "work/app");
+        let id = "app-0123456789ab";
+        let state_dir = paths.session_state_dir(id);
+        let legacy = format!(
+            r#"{{"version":1,"session_id":"{id}","projects":["{}"],"exports":[{{"name":"app","path":"{}","source":"{}"}}],"image_override":null,"container_name":"skybox-{id}","bridge":null}}"#,
+            project.display(),
+            project.display(),
+            project.display()
+        );
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(record_path(&state_dir), &legacy).unwrap();
+        let record = read_record(&state_dir).unwrap().unwrap();
+        assert_eq!(record.harness_override, None);
+
+        let invalid = legacy.replace(
+            "\"image_override\":null",
+            "\"image_override\":null,\"harness_override\":3",
+        );
+        fs::write(record_path(&state_dir), invalid).unwrap();
+        let error = read_record(&state_dir).unwrap_err();
+        assert!(error.contains("harness_override"), "{error}");
+
+        let empty = legacy.replace(
+            "\"image_override\":null",
+            "\"image_override\":null,\"harness_override\":\"\"",
+        );
+        fs::write(record_path(&state_dir), empty).unwrap();
+        let error = read_record(&state_dir).unwrap_err();
+        assert!(error.contains("empty `harness_override`"), "{error}");
     }
 
     #[test]
@@ -632,7 +684,7 @@ mod tests {
         assert!(read_record(&state_dir).unwrap_err().contains("symlink"));
 
         fs::remove_file(record_path(&state_dir)).unwrap();
-        let record = SessionRecord::new(id, &project, None);
+        let record = SessionRecord::new(id, &project, None, None);
         write_record(&state_dir, &record).unwrap();
         // Mismatched directory/session id is corrupt when listing.
         let other_dir = paths.session_state_dir("renamed-0123456789ab");
@@ -658,8 +710,8 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         let first_id = "rust-111111111111";
         let second_id = "rust-222222222222";
-        let first_record = SessionRecord::new(first_id, &first, None);
-        let second_record = SessionRecord::new(second_id, &second, None);
+        let first_record = SessionRecord::new(first_id, &first, None, None);
+        let second_record = SessionRecord::new(second_id, &second, None, None);
         let records = vec![first_record.clone(), second_record.clone()];
 
         assert_eq!(find_session(&records, None, &first).unwrap(), first_record);

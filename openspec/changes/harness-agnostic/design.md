@@ -10,8 +10,8 @@ container boundary, `Record` allowlist, bridge socket exposure, image
 preparation, session paths, and `skybox-mcp` stdio protocol are already
 harness-neutral.
 
-The in-flight `containerized-skybox` and `runtime-skybox-mcp-mount` changes
-still apply; this change builds on them. `skybox-mcp` stays the single
+This change builds on the landed `containerized-skybox` and
+`runtime-skybox-mcp-mount` changes (their code is in `main`). `skybox-mcp` stays the single
 credential-free MCP shim mounted read-only at `/usr/local/bin/skybox-mcp`.
 Pi documentation confirms its config directory defaults to `~/.pi/agent`,
 MCP servers are configured in `<agent-dir>/mcp.json` under `mcpServers`
@@ -130,28 +130,46 @@ keeping session state. Add label `skybox.harness=<name>` for observability.
 
 Chat launch stays `podman exec -it <container> <harness-binary>` as a child
 while `skybox` keeps host cwd and process-group leadership. One-off and
-`exec` paths take the descriptor's command builder instead of
-`opencode_command()`. Plain `skybox` continues rejecting implicit flags with a
-hint naming `skybox <harness>`; explicit dispatch checks whether the first
-argument is a built-in harness name, so `skybox opencode` and `skybox pi`
-share one code path.
+`exec` paths take the descriptor's command builder. Plain `skybox` continues
+rejecting implicit flags with a hint naming `skybox agent <harness>`.
+Explicit dispatch uses one generic command, `skybox agent <harness> <args>`,
+so new built-in harnesses do not grow the skybox subcommand namespace;
+`skybox opencode <args>` remains a compatibility alias for
+`skybox agent opencode <args>`. Reusing a running session container requires
+the `skybox.harness` label (and fingerprint/session/image checks) to match the
+requested harness; otherwise the explicit CLI runs a one-off container with
+the requested harness's mounts and leaves the session record/container
+untouched.
+
+**Missing harness binary:** chat launch, explicit running-container exec, and
+one-off container commands run the podman child and map exit status 126/127
+(Podman/runtime "executable not found") to a diagnostic naming the harness
+binary and suggesting its built-in image (`default` for opencode, `pi` for pi).
+There is no host-binary fallback. Other exit codes propagate unchanged.
 
 **Alternatives considered:** a container entrypoint that runs the harness
 directly (breaks the persistent sleep/reuse model and second-terminal attach);
 passing harness paths as ad-hoc `--env` args outside `ContainerSpec`
-(fingerprint misses changes; rejected). **Reopen if** harnesses need a
+(fingerprint misses changes; rejected); a separate `skybox <harness>`
+subcommand per harness (grows skybox's command namespace with every harness;
+rejected in favor of `skybox agent <harness>`). **Reopen if** harnesses need a
 different runtime topology than `exec` on a persistent container.
 
 ### 5. Built-in images and harness/image independence
 
 Keep built-in `default` as the Arch + OpenCode image. Add built-in `pi` image
 definition at `/usr/share/skybox/images/pi/Containerfile` installed by
-packaging: Arch base, Node.js/npm, pinned pi package installed globally,
+packaging: Arch base, Node.js/npm, pinned
+`@mariozechner/pi-coding-agent@0.73.1` installed globally (binary `pi`),
 non-root agent user, and mount-target placeholders `/home/agent/.pi/agent`,
 `/home/agent/.pi/agent/AGENTS.md`, and
 `/home/agent/.local/share/pi/sessions`; no baked credentials and no
 `skybox-mcp`. `BUILTIN_IMAGES`/validation reserves both `default` and `pi`;
 `default_image`/project prefixes/`--image` keep existing precedence.
+Packaging names the pi source `Containerfile.pi` via a packaging-level symlink
+because makepkg flattens local `source=()` entries to their basenames in
+`$srcdir`, which would otherwise collide with the default `Containerfile`;
+`sha256sums` lists both sources and `package()` installs both definitions.
 
 Harness and image stay orthogonal: selecting `--harness pi` does not silently
 change the image. If the selected image does not contain the harness binary,
@@ -189,7 +207,7 @@ default image selection in config.
 1. Land descriptor/registry, config/record fields, shared-layer and mount
    generalization with OpenCode behavior unchanged; run workspace and
    fake-Podman tests.
-2. Add pi descriptor, pi shared bootstrap, explicit `skybox pi`, and built-in
+2. Add pi descriptor, pi shared bootstrap, explicit `skybox agent pi`, and built-in
    pi image definition; update packaging and tests.
 3. Update README, AGENTS invariants, openspec config context; bump product
    version 2.1.0 → 2.2.0 via `mise run release --pkgver 2.2.0` and refresh

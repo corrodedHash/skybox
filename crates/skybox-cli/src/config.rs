@@ -4,6 +4,7 @@
 //! ```json
 //! {
 //!   "default_image": "default",
+//!   "default_harness": "opencode",
 //!   "projects": { "/abs/project/tree": "rust" },
 //!   "images": {
 //!     "rust": {
@@ -24,15 +25,17 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::harness::{self, Harness, DEFAULT_HARNESS};
 use crate::paths::Paths;
 
 pub const BUILTIN_DEFAULT: &str = "default";
-pub const BUILTIN_IMAGES: &[&str] = &[BUILTIN_DEFAULT];
+pub const BUILTIN_PI: &str = "pi";
+pub const BUILTIN_IMAGES: &[&str] = &[BUILTIN_DEFAULT, BUILTIN_PI];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageDefinition {
     /// Built-in image definition shipped by the package.
-    BuiltinDefault,
+    Builtin { name: String },
     /// A prebuilt image reference pulled if absent.
     Prebuilt { reference: String },
     /// A user Containerfile built with the given context directory.
@@ -45,6 +48,7 @@ pub enum ImageDefinition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub default_image: String,
+    pub default_harness: String,
     pub projects: Vec<(PathBuf, String)>,
     pub images: BTreeMap<String, ImageDefinition>,
 }
@@ -53,6 +57,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_image: BUILTIN_DEFAULT.to_owned(),
+            default_harness: DEFAULT_HARNESS.to_owned(),
             projects: Vec::new(),
             images: BTreeMap::new(),
         }
@@ -87,10 +92,23 @@ impl Config {
             return Err("expected a JSON object".to_owned());
         };
         for key in object.keys() {
-            if !matches!(key.as_str(), "default_image" | "projects" | "images") {
+            if !matches!(
+                key.as_str(),
+                "default_image" | "default_harness" | "projects" | "images"
+            ) {
                 return Err(format!("unknown field `{key}`"));
             }
         }
+
+        // Validate the configured harness before any image filesystem checks.
+        let default_harness = match object.get("default_harness") {
+            None | Some(Value::Null) => DEFAULT_HARNESS.to_owned(),
+            Some(Value::String(name)) => {
+                validate_harness_name(name)?;
+                name.clone()
+            }
+            Some(_) => return Err("`default_harness` must be a string".to_owned()),
+        };
 
         let mut images = BTreeMap::new();
         if let Some(images_value) = object.get("images") {
@@ -146,6 +164,7 @@ impl Config {
 
         let config = Self {
             default_image,
+            default_harness,
             projects,
             images,
         };
@@ -176,10 +195,24 @@ impl Config {
     }
 
     pub fn image_definition(&self, name: &str) -> Option<ImageDefinition> {
-        if name == BUILTIN_DEFAULT {
-            return Some(ImageDefinition::BuiltinDefault);
+        if BUILTIN_IMAGES.contains(&name) {
+            return Some(ImageDefinition::Builtin {
+                name: name.to_owned(),
+            });
         }
         self.images.get(name).cloned()
+    }
+
+    /// Validate a harness selection name against the built-in registry.
+    pub fn validate_harness_name(&self, name: &str) -> Result<&'static Harness, String> {
+        validate_harness_name(name)
+    }
+
+    /// Effective harness precedence: explicit/session override, configured
+    /// default, then the built-in opencode default.
+    pub fn resolve_harness(&self, override_name: Option<&str>) -> Result<&'static Harness, String> {
+        let name = override_name.unwrap_or(&self.default_harness);
+        validate_harness_name(name)
     }
 
     /// Project-tree image selection: longest matching absolute path prefix;
@@ -218,6 +251,10 @@ impl Config {
 /// product upgrade builds a fresh image.
 pub fn local_image_tag(name: &str, version: &str) -> String {
     format!("localhost/skybox/{name}:{version}")
+}
+
+fn validate_harness_name(name: &str) -> Result<&'static Harness, String> {
+    harness::validate_name(name)
 }
 
 fn validate_image_name(name: &str) -> Result<(), String> {
@@ -376,17 +413,47 @@ mod tests {
     }
 
     #[test]
-    fn default_config_uses_builtin_default() {
+    fn default_config_uses_builtin_default_and_opencode_harness() {
         let config = Config::default();
         assert_eq!(config.default_image, "default");
+        assert_eq!(config.default_harness, "opencode");
         assert_eq!(
             config.resolve_name(None, Path::new("/work/p")).unwrap(),
             "default"
         );
         assert_eq!(
             config.image_definition("default"),
-            Some(ImageDefinition::BuiltinDefault)
+            Some(ImageDefinition::Builtin {
+                name: "default".to_owned()
+            })
         );
+        assert_eq!(
+            config.resolve_harness(None).unwrap(),
+            &crate::harness::OPENCODE
+        );
+    }
+
+    #[test]
+    fn configured_default_harness_and_override_precedence_are_validated() {
+        let config = Config::parse(r#"{"default_harness":"pi"}"#).unwrap();
+        assert_eq!(config.default_harness, "pi");
+        assert_eq!(config.resolve_harness(None).unwrap().name, "pi");
+        assert_eq!(
+            config.resolve_harness(Some("opencode")).unwrap().name,
+            "opencode"
+        );
+        assert!(config.validate_harness_name("pi").is_ok());
+        let error = config.resolve_harness(Some("nope")).unwrap_err();
+        assert!(error.contains("unknown harness"), "{error}");
+        assert!(error.contains("opencode, pi"), "{error}");
+
+        // Invalid default_harness is refused before image filesystem checks.
+        let error = Config::parse(
+            r#"{"default_harness":"nope","images":{"broken":{"containerfile":"/no/such","context":"/tmp"}}}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("unknown harness"), "{error}");
+        assert!(!error.contains("not readable"), "{error}");
     }
 
     #[test]
@@ -407,7 +474,7 @@ mod tests {
         assert_eq!(Config::load(&paths).unwrap(), Config::default());
         write_file(
             &paths.config_file(),
-            r#"{"default_image":"default","projects":{},"images":{}}"#,
+            r#"{"default_image":"default","default_harness":"opencode","projects":{},"images":{}}"#,
         );
         assert_eq!(Config::load(&paths).unwrap(), Config::default());
     }
@@ -487,7 +554,13 @@ mod tests {
             ("[]", "expected a JSON object"),
             (r#"{"extra":1}"#, "unknown field"),
             (r#"{"default_image":"nope"}"#, "unknown image"),
+            (r#"{"default_harness":"nope"}"#, "unknown harness"),
+            (
+                r#"{"default_harness":3}"#,
+                "`default_harness` must be a string",
+            ),
             (r#"{"images":{"default":"x"}}"#, "reserved"),
+            (r#"{"images":{"pi":"x"}}"#, "reserved"),
             (r#"{"images":{"bad name":"x"}}"#, "invalid image name"),
             (r#"{"images":{"Bad":"x"}}"#, "invalid image name"),
             (r#"{"images":{"x":{}}}"#, "must define either"),
@@ -536,6 +609,9 @@ mod tests {
         assert!(Config::parse(r#"{"default_image":3}"#)
             .unwrap_err()
             .contains("string"));
+        assert!(Config::parse(r#"{"default_harness":3}"#)
+            .unwrap_err()
+            .contains("`default_harness` must be a string"));
         assert!(Config::parse(r#"{"images":{"x":1}}"#)
             .unwrap_err()
             .contains("string reference or an object"));

@@ -17,8 +17,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use skybox_types::session::{BRIDGE_SOCKET_PATH, EXPORTS_ENV};
 
-use crate::agent::CONTAINER_MCP_PATH;
-use crate::config::{local_image_tag, Config, ImageDefinition, BUILTIN_DEFAULT};
+use crate::agent::SharedMountEntry;
+use crate::config::{local_image_tag, Config, ImageDefinition};
+use crate::harness::{Harness, CONTAINER_MCP_PATH};
 use crate::preflight::resolve_podman_binary;
 
 pub const DEFAULT_IMAGES_DIR: &str = "/usr/share/skybox/images";
@@ -105,13 +106,6 @@ pub fn skybox_mcp_binary() -> Result<PathBuf, String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SharedLayer {
-    pub config_dir: PathBuf,
-    pub auth_file: PathBuf,
-    pub agents_md: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerSpec {
     /// Deterministic container name for the persistent session container.
     pub container_name: Option<String>,
@@ -125,7 +119,13 @@ pub struct ContainerSpec {
     /// standalone one-off CLI container).
     pub home: PathBuf,
     pub workdir: PathBuf,
-    pub shared: SharedLayer,
+    /// Selected built-in harness; its mounts/env/command are part of the
+    /// container fingerprint and labels.
+    pub harness: &'static Harness,
+    /// Descriptor-derived shared-layer mounts into `home`.
+    pub shared_mounts: Vec<SharedMountEntry>,
+    /// Descriptor-derived harness environment variables.
+    pub harness_env: Vec<(String, String)>,
     /// Validated host `skybox-mcp` executable mounted read-only at
     /// `/usr/local/bin/skybox-mcp` in every container.
     pub mcp_binary: PathBuf,
@@ -161,6 +161,7 @@ fn hash_path(hasher: &mut Sha256, path: Option<&Path>) {
 /// mounts, environment, exports, or image reference.
 pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     let mut hasher = Sha256::new();
+    hash_field(&mut hasher, spec.harness.name.as_bytes());
     hash_field(&mut hasher, spec.image_name.as_bytes());
     hash_field(&mut hasher, spec.image_ref.as_bytes());
     hash_field(
@@ -171,9 +172,15 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, spec.session_dir.as_deref());
     hash_path(&mut hasher, Some(&spec.home));
     hash_path(&mut hasher, Some(&spec.workdir));
-    hash_path(&mut hasher, Some(&spec.shared.config_dir));
-    hash_path(&mut hasher, Some(&spec.shared.auth_file));
-    hash_path(&mut hasher, Some(&spec.shared.agents_md));
+    for mount in &spec.shared_mounts {
+        hash_path(&mut hasher, Some(&mount.host));
+        hash_path(&mut hasher, Some(&mount.target));
+        hash_field(&mut hasher, &[u8::from(mount.read_only)]);
+    }
+    for (key, value) in &spec.harness_env {
+        hash_field(&mut hasher, key.as_bytes());
+        hash_field(&mut hasher, value.as_bytes());
+    }
     hash_path(&mut hasher, Some(&spec.mcp_binary));
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
@@ -181,8 +188,8 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
 }
 
 /// Build the full argv after `podman`. `command` is the container command
-/// (`sleep infinity` for a persistent session container, `opencode ...` for a
-/// one-off CLI container).
+/// (`sleep infinity` for a persistent session container, the harness binary
+/// for a one-off CLI container).
 pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["run".into()];
     match kind {
@@ -226,6 +233,11 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
     push_pair(
         &mut args,
         "--label",
+        format!("skybox.harness={}", spec.harness.name),
+    );
+    push_pair(
+        &mut args,
+        "--label",
         format!("skybox.config={}", spec_fingerprint(spec)),
     );
 
@@ -240,28 +252,32 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
     push_pair(&mut args, "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g");
     push_pair(&mut args, "--workdir", &spec.workdir);
 
-    let env_pairs = [
-        ("HOME", spec.home.display().to_string()),
-        ("PWD", spec.workdir.display().to_string()),
+    let mut env_pairs: Vec<(String, String)> = vec![
+        ("HOME".to_owned(), spec.home.display().to_string()),
+        ("PWD".to_owned(), spec.workdir.display().to_string()),
         (
-            "XDG_CONFIG_HOME",
+            "XDG_CONFIG_HOME".to_owned(),
             spec.home.join(".config").display().to_string(),
         ),
         (
-            "XDG_DATA_HOME",
+            "XDG_DATA_HOME".to_owned(),
             spec.home.join(".local/share").display().to_string(),
         ),
         (
-            "XDG_STATE_HOME",
+            "XDG_STATE_HOME".to_owned(),
             spec.home.join(".local/state").display().to_string(),
         ),
         (
-            "XDG_CACHE_HOME",
+            "XDG_CACHE_HOME".to_owned(),
             spec.home.join(".cache").display().to_string(),
         ),
-        ("SKYBOX_BRIDGE_SOCKET", BRIDGE_SOCKET_PATH.to_owned()),
-        (EXPORTS_ENV, spec.exports_descriptor.clone()),
+        (
+            "SKYBOX_BRIDGE_SOCKET".to_owned(),
+            BRIDGE_SOCKET_PATH.to_owned(),
+        ),
+        (EXPORTS_ENV.to_owned(), spec.exports_descriptor.clone()),
     ];
+    env_pairs.extend(spec.harness_env.iter().cloned());
     for (key, value) in env_pairs {
         push_pair(&mut args, "--env", format!("{key}={value}"));
     }
@@ -280,35 +296,18 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
             format!("{}:{}:rw", session_dir.display(), session_dir.display()),
         );
     }
-    let container_config = spec.home.join(".config/opencode");
-    let container_auth = spec.home.join(".local/share/opencode/auth.json");
-    push_pair(
-        &mut args,
-        "--volume",
-        format!(
-            "{}:{}:rw",
-            spec.shared.config_dir.display(),
-            container_config.display()
-        ),
-    );
-    push_pair(
-        &mut args,
-        "--volume",
-        format!(
-            "{}:{}:rw",
-            spec.shared.auth_file.display(),
-            container_auth.display()
-        ),
-    );
-    push_pair(
-        &mut args,
-        "--volume",
-        format!(
-            "{}:{}:ro",
-            spec.shared.agents_md.display(),
-            container_config.join("AGENTS.md").display()
-        ),
-    );
+    for mount in &spec.shared_mounts {
+        push_pair(
+            &mut args,
+            "--volume",
+            format!(
+                "{}:{}:{}",
+                mount.host.display(),
+                mount.target.display(),
+                if mount.read_only { "ro" } else { "rw" }
+            ),
+        );
+    }
     // The packaged shim is the sole host `/usr` mount: one validated
     // executable file read-only, never a host tool directory.
     push_pair(
@@ -333,21 +332,8 @@ pub fn persistent_command() -> Vec<OsString> {
     vec!["sleep".into(), "infinity".into()]
 }
 
-pub fn opencode_command(args: &[OsString]) -> Vec<OsString> {
-    let mut command: Vec<OsString> = vec!["opencode".into()];
-    if args.is_empty() {
-        command.push("--help".into());
-    } else {
-        command.extend(args.iter().cloned());
-    }
-    command
-}
-
-/// `podman exec --interactive [--tty] <container> opencode ...` used by
-/// `skybox opencode` when the project's chat session container is already
-/// running.
-/// `podman exec --interactive [--tty] --workdir <dir> <container> opencode ...`
-/// used by `skybox opencode` when the project's chat session container is
+/// `podman exec --interactive [--tty] --workdir <dir> <container> <harness>
+/// ...` used by `skybox agent <harness>` when a matching session container is
 /// already running.
 pub fn exec_command(
     podman: &Path,
@@ -355,6 +341,7 @@ pub fn exec_command(
     workdir: &Path,
     args: &[OsString],
     tty: bool,
+    harness: &Harness,
 ) -> Command {
     let mut command = Command::new(podman);
     command.arg("exec").arg("--interactive");
@@ -362,7 +349,7 @@ pub fn exec_command(
         command.arg("--tty");
     }
     command.arg("--workdir").arg(workdir).arg(container_name);
-    command.args(opencode_command(args));
+    command.args(harness.command(args));
     command
 }
 
@@ -400,8 +387,8 @@ pub fn plan_image(
         .image_definition(name)
         .ok_or_else(|| format!("unknown image `{name}`"))?
     {
-        ImageDefinition::BuiltinDefault => {
-            let context = images_dir.join(BUILTIN_DEFAULT);
+        ImageDefinition::Builtin { name: builtin } => {
+            let context = images_dir.join(&builtin);
             let containerfile = context.join("Containerfile");
             if !containerfile.is_file() {
                 return Err(format!(
@@ -645,6 +632,7 @@ pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> 
                     == Some(spec.image_name.as_str())
                 && info.labels.get("skybox.image_ref").map(String::as_str)
                     == Some(spec.image_ref.as_str())
+                && info.labels.get("skybox.harness").map(String::as_str) == Some(spec.harness.name)
                 && info.labels.get("skybox.config").map(String::as_str)
                     == Some(fingerprint.as_str())
                 && info.labels.get("skybox.project").map(String::as_str) == Some(project.as_str());
@@ -722,42 +710,66 @@ pub fn one_off_command(
     args: &[OsString],
     tty: bool,
 ) -> Command {
-    let command = opencode_command(args);
+    let command = spec.harness.command(args);
     let podman_args = run_args(spec, RunKind::OneOff { tty }, &command);
     let mut process = Command::new(podman);
     process.args(podman_args);
     process
 }
 
-pub fn chat_command(podman: &Path, container_name: &str) -> Command {
+pub fn chat_command(podman: &Path, container_name: &str, harness: &Harness) -> Command {
     let mut command = Command::new(podman);
-    command.args(["exec", "-it", container_name, "opencode"]);
+    command.arg("exec").arg("-it").arg(container_name);
+    command.args(harness.chat_command());
     command
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentLayer;
     use crate::config::Config;
+    use crate::harness::{OPENCODE, PI};
+    use crate::paths::Paths;
     use skybox_types::session::{exports_descriptor, ExportEntry};
 
-    fn spec(project: &Path, session_dir: &Path, shared: &SharedLayer) -> ContainerSpec {
+    fn test_paths(temp: &tempfile::TempDir) -> Paths {
+        Paths {
+            home: temp.path().join("home"),
+            data_home: temp.path().join("data"),
+            state_home: temp.path().join("state"),
+            config_home: temp.path().join("config"),
+            runtime_home: temp.path().join("run"),
+        }
+    }
+
+    fn spec(
+        temp: &tempfile::TempDir,
+        project: &Path,
+        session_dir: &Path,
+        harness: &'static Harness,
+    ) -> ContainerSpec {
         use crate::paths::export_name;
         let exports = vec![ExportEntry {
             name: export_name(project),
             path: project.display().to_string(),
             source: project.display().to_string(),
         }];
+        let paths = test_paths(temp);
+        let layer = AgentLayer::for_harness(&paths, harness);
+        let home = session_dir.join("home");
         ContainerSpec {
             container_name: Some("skybox-project-0123456789ab".to_owned()),
             session_id: Some("project-0123456789ab".to_owned()),
-            image_name: "default".to_owned(),
-            image_ref: "localhost/skybox/default:1.2.3".to_owned(),
+            image_name: harness.suggested_image.to_owned(),
+            image_ref: format!("localhost/skybox/{}:1.2.3", harness.suggested_image),
             project: Some(project.to_path_buf()),
             session_dir: Some(session_dir.to_path_buf()),
-            home: session_dir.join("home"),
+            home: home.clone(),
             workdir: project.to_path_buf(),
-            shared: shared.clone(),
+            harness,
+            shared_mounts: layer.shared_mounts(&home),
+            harness_env: layer.environment(&home),
             mcp_binary: PathBuf::from("/usr/bin/skybox-mcp"),
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
             exports_descriptor: exports_descriptor(&exports).to_string(),
@@ -778,16 +790,11 @@ mod tests {
     }
 
     #[test]
-    fn persistent_args_have_required_flags_and_mounts() {
+    fn persistent_args_have_required_flags_and_opencode_mounts() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("work/project");
         let session = temp.path().join("data/project-id");
-        let shared = SharedLayer {
-            config_dir: temp.path().join("agent/config/opencode"),
-            auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
-        };
-        let spec = spec(&project, &session, &shared);
+        let spec = spec(&temp, &project, &session, &OPENCODE);
         let args = strings(&run_args(&spec, RunKind::Persistent, &persistent_command()));
         assert_eq!(args[0], "run");
         assert!(args.contains(&"--detach".to_owned()));
@@ -814,10 +821,23 @@ mod tests {
         let home = session.join("home");
         assert!(volumes.contains(&format!("{project_s}:{project_s}:rw").as_str()));
         assert!(volumes.contains(&format!("{session_s}:{session_s}:rw").as_str()));
+        for mount in &spec.shared_mounts {
+            assert!(volumes.contains(
+                &format!(
+                    "{}:{}:{}",
+                    mount.host.display(),
+                    mount.target.display(),
+                    if mount.read_only { "ro" } else { "rw" }
+                )
+                .as_str()
+            ));
+        }
         assert!(volumes.contains(
             &format!(
                 "{}:{}:rw",
-                shared.config_dir.display(),
+                temp.path()
+                    .join("data/skybox/agent/config/opencode")
+                    .display(),
                 home.join(".config/opencode").display()
             )
             .as_str()
@@ -825,7 +845,9 @@ mod tests {
         assert!(volumes.contains(
             &format!(
                 "{}:{}:rw",
-                shared.auth_file.display(),
+                temp.path()
+                    .join("data/skybox/agent/opencode/auth.json")
+                    .display(),
                 home.join(".local/share/opencode/auth.json").display()
             )
             .as_str()
@@ -833,7 +855,9 @@ mod tests {
         assert!(volumes.contains(
             &format!(
                 "{}:{}:ro",
-                shared.agents_md.display(),
+                temp.path()
+                    .join("data/skybox/agent/config/opencode/AGENTS.md")
+                    .display(),
                 home.join(".config/opencode/AGENTS.md").display()
             )
             .as_str()
@@ -852,10 +876,12 @@ mod tests {
         assert!(envs.contains(&format!("PWD={project_s}").as_str()));
         assert!(envs.contains(&format!("SKYBOX_BRIDGE_SOCKET={BRIDGE_SOCKET_PATH}").as_str()));
         assert!(envs.contains(&format!("{EXPORTS_ENV}={}", spec.exports_descriptor).as_str()));
+        assert!(!envs.iter().any(|env| env.starts_with("PI_")));
         let labels = value_after(&args, "--label");
         assert!(labels.contains(&"skybox.session=project-0123456789ab"));
         assert!(labels.contains(&"skybox.image=default"));
         assert!(labels.contains(&"skybox.image_ref=localhost/skybox/default:1.2.3"));
+        assert!(labels.contains(&"skybox.harness=opencode"));
         assert!(labels.iter().any(
             |label| label.starts_with("skybox.config=") && label.len() > "skybox.config=".len()
         ));
@@ -864,150 +890,235 @@ mod tests {
     }
 
     #[test]
-    fn argv_never_mounts_host_home_ssh_credentials_or_tool_dirs() {
+    fn pi_args_derive_mounts_environment_and_label_from_descriptor() {
         let temp = tempfile::tempdir().unwrap();
-        let host_home = temp.path().join("human");
-        let project = temp.path().join("projects/app");
-        let session = temp.path().join("data/app-id");
-        let shared = SharedLayer {
-            config_dir: temp.path().join("agent/config/opencode"),
-            auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
-        };
-        let spec = spec(&project, &session, &shared);
+        let project = temp.path().join("work/project");
+        let session = temp.path().join("data/project-id");
+        let spec = spec(&temp, &project, &session, &PI);
         let args = strings(&run_args(&spec, RunKind::Persistent, &persistent_command()));
+        let home = session.join("home");
         let volumes = value_after(&args, "--volume");
-        let allowed_mcp = format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display());
-        assert!(volumes.contains(&allowed_mcp.as_str()));
-        let forbidden_sources = [
-            host_home.display().to_string(),
-            host_home.join(".ssh").display().to_string(),
-            host_home.join(".config").display().to_string(),
-            "/usr".to_owned(),
-            "/var/lib/opencode-agent".to_owned(),
-            "/etc/ssh".to_owned(),
-            "/root".to_owned(),
-        ];
-        for volume in volumes {
-            if volume == allowed_mcp {
-                continue;
+        let shared_root = temp.path().join("data/skybox/agent/pi");
+        assert!(volumes.contains(
+            &format!(
+                "{}:{}:rw",
+                shared_root.display(),
+                home.join(".pi/agent").display()
+            )
+            .as_str()
+        ));
+        assert!(volumes.contains(
+            &format!(
+                "{}:{}:ro",
+                shared_root.join("AGENTS.md").display(),
+                home.join(".pi/agent/AGENTS.md").display()
+            )
+            .as_str()
+        ));
+        assert!(
+            !volumes.iter().any(|volume| volume.contains("opencode")),
+            "{volumes:?}"
+        );
+        let envs = value_after(&args, "--env");
+        assert!(envs.contains(
+            &format!(
+                "PI_CODING_AGENT_SESSION_DIR={}",
+                home.join(".local/share/pi/sessions").display()
+            )
+            .as_str()
+        ));
+        let labels = value_after(&args, "--label");
+        assert!(labels.contains(&"skybox.harness=pi"));
+        assert!(labels.contains(&"skybox.image=pi"));
+    }
+
+    #[test]
+    fn argv_never_mounts_host_home_ssh_credentials_or_tool_dirs_for_either_harness() {
+        for harness in [&OPENCODE, &PI] {
+            let temp = tempfile::tempdir().unwrap();
+            let host_home = temp.path().join("human");
+            let project = temp.path().join("projects/app");
+            let session = temp.path().join("data/app-id");
+            let spec = spec(&temp, &project, &session, harness);
+            let args = strings(&run_args(&spec, RunKind::Persistent, &persistent_command()));
+            let volumes = value_after(&args, "--volume");
+            let allowed_mcp = format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display());
+            assert!(volumes.contains(&allowed_mcp.as_str()));
+            let forbidden_sources = [
+                host_home.display().to_string(),
+                host_home.join(".ssh").display().to_string(),
+                host_home.join(".config").display().to_string(),
+                "/usr".to_owned(),
+                "/var/lib/opencode-agent".to_owned(),
+                "/etc/ssh".to_owned(),
+                "/root".to_owned(),
+            ];
+            for volume in volumes {
+                if volume == allowed_mcp {
+                    continue;
+                }
+                let source = volume.split(':').next().unwrap_or_default();
+                for forbidden in &forbidden_sources {
+                    assert!(
+                        source != forbidden && !source.starts_with(&format!("{forbidden}/")),
+                        "forbidden mount {volume} (against {forbidden})"
+                    );
+                }
+                assert!(!source.contains(".ssh"), "ssh mount {volume}");
+                assert!(!source.contains("credentials"), "credential mount {volume}");
             }
-            let source = volume.split(':').next().unwrap_or_default();
-            for forbidden in &forbidden_sources {
-                assert!(
-                    source != forbidden && !source.starts_with(&format!("{forbidden}/")),
-                    "forbidden mount {volume} (against {forbidden})"
-                );
+            for env in value_after(&args, "--env") {
+                assert!(!env.starts_with(&format!("HOME={}", host_home.display())));
             }
-            assert!(!source.contains(".ssh"), "ssh mount {volume}");
-            assert!(!source.contains("credentials"), "credential mount {volume}");
-        }
-        for env in value_after(&args, "--env") {
-            assert!(!env.starts_with(&format!("HOME={}", host_home.display())));
         }
     }
 
     #[test]
-    fn one_off_args_use_rm_interactive_and_opencode_command() {
-        let temp = tempfile::tempdir().unwrap();
-        let project = temp.path().join("work/project");
-        let session = temp.path().join("data/project-id");
-        let shared = SharedLayer {
-            config_dir: temp.path().join("agent/config/opencode"),
-            auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
-        };
-        let mut spec = spec(&project, &session, &shared);
-        spec.container_name = None;
-        let args = strings(&run_args(
-            &spec,
-            RunKind::OneOff { tty: false },
-            &opencode_command(&[OsString::from("mcp"), OsString::from("list")]),
-        ));
-        assert_eq!(args[0], "run");
-        assert!(args.contains(&"--rm".to_owned()));
-        assert!(args.contains(&"--interactive".to_owned()));
-        assert!(!args.contains(&"--tty".to_owned()));
-        assert_eq!(&args[args.len() - 3..], ["opencode", "mcp", "list"]);
-        let tty = strings(&run_args(
-            &spec,
-            RunKind::OneOff { tty: true },
-            &opencode_command(&[]),
-        ));
-        assert!(tty.contains(&"--tty".to_owned()));
-        assert_eq!(&tty[tty.len() - 2..], ["opencode", "--help"]);
+    fn one_off_args_use_rm_interactive_and_harness_command() {
+        for harness in [&OPENCODE, &PI] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join("work/project");
+            let session = temp.path().join("data/project-id");
+            let mut spec = spec(&temp, &project, &session, harness);
+            spec.container_name = None;
+            let args = strings(&run_args(
+                &spec,
+                RunKind::OneOff { tty: false },
+                &harness.command(&[OsString::from("mcp"), OsString::from("list")]),
+            ));
+            assert_eq!(args[0], "run");
+            assert!(args.contains(&"--rm".to_owned()));
+            assert!(args.contains(&"--interactive".to_owned()));
+            assert!(!args.contains(&"--tty".to_owned()));
+            assert_eq!(&args[args.len() - 3..], [harness.binary, "mcp", "list"]);
+            let tty = strings(&run_args(
+                &spec,
+                RunKind::OneOff { tty: true },
+                &harness.command(&[]),
+            ));
+            assert!(tty.contains(&"--tty".to_owned()));
+            assert_eq!(&tty[tty.len() - 2..], [harness.binary, "--help"]);
+        }
     }
 
     #[test]
     fn standalone_one_off_has_no_project_or_session_mounts() {
-        let temp = tempfile::tempdir().unwrap();
-        let shared = SharedLayer {
-            config_dir: temp.path().join("agent/config/opencode"),
-            auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
-        };
-        let spec = ContainerSpec {
-            container_name: None,
-            session_id: None,
-            image_name: "default".to_owned(),
-            image_ref: "localhost/skybox/default:1.0.0".to_owned(),
-            project: None,
-            session_dir: None,
-            home: PathBuf::from("/home/agent"),
-            workdir: PathBuf::from("/home/agent"),
-            shared,
-            mcp_binary: PathBuf::from("/usr/bin/skybox-mcp"),
-            runtime_dir: None,
-            exports_descriptor: r#"{"exports":[]}"#.to_owned(),
-        };
-        let args = strings(&run_args(
-            &spec,
-            RunKind::OneOff { tty: false },
-            &opencode_command(&[OsString::from("--help")]),
-        ));
-        let volumes = value_after(&args, "--volume");
-        assert_eq!(volumes.len(), 4, "{volumes:?}");
-        assert!(volumes.contains(
-            &format!(
-                "{}:/home/agent/.config/opencode:rw",
-                spec.shared.config_dir.display()
-            )
-            .as_str()
-        ));
-        assert!(volumes.contains(
-            &format!(
-                "{}:/home/agent/.local/share/opencode/auth.json:rw",
-                spec.shared.auth_file.display()
-            )
-            .as_str()
-        ));
-        assert!(volumes
-            .contains(&format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display()).as_str()));
-        assert!(!volumes.iter().any(|volume| volume.contains(":/run/skybox")));
+        for harness in [&OPENCODE, &PI] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = test_paths(&temp);
+            let layer = AgentLayer::for_harness(&paths, harness);
+            let home = PathBuf::from("/home/agent");
+            let spec = ContainerSpec {
+                container_name: None,
+                session_id: None,
+                image_name: harness.suggested_image.to_owned(),
+                image_ref: format!("localhost/skybox/{}:1.0.0", harness.suggested_image),
+                project: None,
+                session_dir: None,
+                home: home.clone(),
+                workdir: home.clone(),
+                harness,
+                shared_mounts: layer.shared_mounts(&home),
+                harness_env: layer.environment(&home),
+                mcp_binary: PathBuf::from("/usr/bin/skybox-mcp"),
+                runtime_dir: None,
+                exports_descriptor: r#"{"exports":[]}"#.to_owned(),
+            };
+            let args = strings(&run_args(
+                &spec,
+                RunKind::OneOff { tty: false },
+                &harness.command(&[OsString::from("--help")]),
+            ));
+            let volumes = value_after(&args, "--volume");
+            assert_eq!(volumes.len(), 1 + harness.mounts.len(), "{volumes:?}");
+            assert!(volumes.contains(
+                &format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display()).as_str()
+            ));
+            assert!(!volumes.iter().any(|volume| volume.contains(":/run/skybox")));
+            let envs = value_after(&args, "--env");
+            assert!(envs.contains(&"HOME=/home/agent"));
+            if harness.name == "pi" {
+                assert!(envs
+                    .contains(&"PI_CODING_AGENT_SESSION_DIR=/home/agent/.local/share/pi/sessions"));
+            }
+        }
     }
 
     #[test]
-    fn image_plan_uses_version_tag_and_requires_builtin_containerfile() {
+    fn chat_and_exec_commands_follow_the_harness() {
+        let podman = Path::new("/usr/bin/podman");
+        for harness in [&OPENCODE, &PI] {
+            let chat = chat_command(podman, "skybox-app-id", harness);
+            let args: Vec<String> = chat
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, vec!["exec", "-it", "skybox-app-id", harness.binary]);
+            let exec = exec_command(
+                podman,
+                "skybox-app-id",
+                Path::new("/work/app"),
+                &[],
+                false,
+                harness,
+            );
+            let args: Vec<String> = exec
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args,
+                vec![
+                    "exec",
+                    "--interactive",
+                    "--workdir",
+                    "/work/app",
+                    "skybox-app-id",
+                    harness.binary,
+                    "--help",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn image_plan_uses_version_tag_and_requires_builtin_containerfiles() {
         let temp = tempfile::tempdir().unwrap();
         let images = temp.path().join("images");
-        let default_dir = images.join("default");
-        fs::create_dir_all(&default_dir).unwrap();
-        fs::write(default_dir.join("Containerfile"), "FROM scratch\n").unwrap();
+        for builtin in ["default", "pi"] {
+            let dir = images.join(builtin);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Containerfile"), "FROM scratch\n").unwrap();
+        }
 
         let config = Config::default();
         assert_eq!(
             plan_image(&config, "default", &images, "9.9.9").unwrap(),
             ImagePlan::LocalBuild {
                 tag: "localhost/skybox/default:9.9.9".to_owned(),
-                containerfile: default_dir.join("Containerfile"),
-                context: default_dir.clone(),
+                containerfile: images.join("default/Containerfile"),
+                context: images.join("default"),
             }
+        );
+        assert_eq!(
+            plan_image(&config, "pi", &images, "9.9.9").unwrap(),
+            ImagePlan::LocalBuild {
+                tag: "localhost/skybox/pi:9.9.9".to_owned(),
+                containerfile: images.join("pi/Containerfile"),
+                context: images.join("pi"),
+            }
+        );
+        assert_eq!(
+            config.image_definition("pi"),
+            Some(ImageDefinition::Builtin {
+                name: "pi".to_owned()
+            })
         );
         let error = plan_image(&Config::default(), "missing", &images, "9.9.9").unwrap_err();
         assert!(error.contains("unknown image"), "{error}");
 
-        fs::remove_file(default_dir.join("Containerfile")).unwrap();
-        let error = plan_image(&config, "default", &images, "9.9.9").unwrap_err();
+        fs::remove_file(images.join("pi/Containerfile")).unwrap();
+        let error = plan_image(&config, "pi", &images, "9.9.9").unwrap_err();
         assert!(error.contains("Containerfile"), "{error}");
     }
 
@@ -1040,19 +1151,35 @@ mod tests {
     }
 
     #[test]
-    fn spec_fingerprint_includes_the_mcp_binary_path() {
+    fn fingerprint_includes_harness_mounts_environment_and_mcp_binary() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("work/project");
         let session = temp.path().join("data/project-id");
-        let shared = SharedLayer {
-            config_dir: temp.path().join("agent/config/opencode"),
-            auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
-        };
-        let spec = spec(&project, &session, &shared);
-        let mut changed = spec.clone();
+        let base = spec(&temp, &project, &session, &OPENCODE);
+        let mut changed_harness = base.clone();
+        changed_harness.harness = &PI;
+        assert_ne!(spec_fingerprint(&base), spec_fingerprint(&changed_harness));
+
+        let mut changed_mount_mode = base.clone();
+        changed_mount_mode.shared_mounts[0].read_only = true;
+        assert_ne!(
+            spec_fingerprint(&base),
+            spec_fingerprint(&changed_mount_mode)
+        );
+
+        let mut changed_target = base.clone();
+        changed_target.shared_mounts[0].target = temp.path().join("data/somewhere-else");
+        assert_ne!(spec_fingerprint(&base), spec_fingerprint(&changed_target));
+
+        let mut changed_env = base.clone();
+        changed_env
+            .harness_env
+            .push(("PI_CODING_AGENT_SESSION_DIR".to_owned(), "/x".to_owned()));
+        assert_ne!(spec_fingerprint(&base), spec_fingerprint(&changed_env));
+
+        let mut changed = base.clone();
         changed.mcp_binary = PathBuf::from("/usr/bin/other-skybox-mcp");
-        assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
+        assert_ne!(spec_fingerprint(&base), spec_fingerprint(&changed));
     }
 
     #[test]

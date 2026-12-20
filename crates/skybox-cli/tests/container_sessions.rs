@@ -88,7 +88,8 @@ case "$1" in
     config_label=$(cat "$dir/config_label" 2>/dev/null)
     session=$(cat "$dir/session" 2>/dev/null)
     project=$(cat "$dir/project" 2>/dev/null)
-    printf '[{"Config":{"Labels":{"skybox.managed":"true","skybox.session":"%s","skybox.image":"%s","skybox.image_ref":"%s","skybox.config":"%s","skybox.project":"%s"}},"State":{"Running":%s}}]\n' "$session" "$image" "$image_ref_label" "$config_label" "$project" "$running"
+    harness=$(cat "$dir/harness" 2>/dev/null)
+    printf '[{"Config":{"Labels":{"skybox.managed":"true","skybox.session":"%s","skybox.image":"%s","skybox.image_ref":"%s","skybox.harness":"%s","skybox.config":"%s","skybox.project":"%s"}},"State":{"Running":%s}}]\n' "$session" "$image" "$image_ref_label" "$harness" "$config_label" "$project" "$running"
     exit 0
     ;;
   run)
@@ -99,6 +100,7 @@ case "$1" in
     config_label=""
     session=""
     project=""
+    harness=""
     image_ref=""
     shift
     while [ $# -gt 0 ]; do
@@ -110,6 +112,7 @@ case "$1" in
           case "$2" in
             skybox.image=*) image_label="${2#skybox.image=}";;
             skybox.image_ref=*) image_ref_label="${2#skybox.image_ref=}";;
+            skybox.harness=*) harness="${2#skybox.harness=}";;
             skybox.config=*) config_label="${2#skybox.config=}";;
             skybox.session=*) session="${2#skybox.session=}";;
             skybox.project=*) project="${2#skybox.project=}";;
@@ -121,6 +124,10 @@ case "$1" in
         *) image_ref="$1"; shift; break;;
       esac
     done
+    if [ -n "${FAKE_PODMAN_MISSING_BINARY:-}" ] && [ "${1:-}" = "$FAKE_PODMAN_MISSING_BINARY" ]; then
+      echo "executable file not found in \$PATH" >&2
+      exit 127
+    fi
     if [ "$detach" = 1 ]; then
       dir="$state/containers/$name"
       mkdir -p "$dir"
@@ -130,6 +137,7 @@ case "$1" in
       echo "$config_label" > "$dir/config_label"
       echo "$session" > "$dir/session"
       echo "$project" > "$dir/project"
+      echo "$harness" > "$dir/harness"
       echo "$image_ref" > "$dir/ref"
     fi
     exit 0
@@ -153,6 +161,15 @@ case "$1" in
     exit 0
     ;;
   exec)
+    missing="${FAKE_PODMAN_MISSING_BINARY:-}"
+    if [ -n "$missing" ]; then
+      for a in "$@"; do
+        if [ "$a" = "$missing" ]; then
+          echo "executable file not found in \$PATH" >&2
+          exit 127
+        fi
+      done
+    fi
     pwd > "$state/last-exec.cwd"
     ps -o pgid= -p "$PPID" | tr -d ' ' > "$state/last-exec.parent.pgid"
     ps -o pgid= -p "$$" | tr -d ' ' > "$state/last-exec.child.pgid"
@@ -238,9 +255,11 @@ exit 0
         fs::write(&skybox_mcp, "#!/bin/sh\nexit 0\n").unwrap();
         chmod(&skybox_mcp);
 
-        let images = root.join("images/default");
-        fs::create_dir_all(&images).unwrap();
-        fs::write(images.join("Containerfile"), "FROM scratch\n").unwrap();
+        for builtin in ["default", "pi"] {
+            let images = root.join("images").join(builtin);
+            fs::create_dir_all(&images).unwrap();
+            fs::write(images.join("Containerfile"), "FROM scratch\n").unwrap();
+        }
 
         fs::write(root.join("subuid"), "testuser:100000:65536\n").unwrap();
         fs::write(root.join("subgid"), "testuser:100000:65536\n").unwrap();
@@ -469,6 +488,7 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
     assert_eq!(record["projects"][0], project.display().to_string());
     assert_eq!(record["container_name"], format!("skybox-{id}"));
     assert_eq!(record["image_override"], serde_json::Value::Null);
+    assert_eq!(record["harness_override"], serde_json::Value::Null);
     assert_eq!(record["exports"][0]["path"], project.display().to_string());
     assert_eq!(
         record["exports"][0]["source"],
@@ -483,6 +503,8 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
     assert!(run.contains(&"--userns=keep-id:uid=1000,gid=1000".to_owned()));
     assert_eq!(value_after(run, "--user"), vec!["1000:1000"]);
     assert!(run.contains(&"--cap-drop=all".to_owned()));
+    let labels = value_after(run, "--label");
+    assert!(labels.contains(&"skybox.harness=opencode"));
     assert!(run.contains(&"--security-opt=no-new-privileges".to_owned()));
     assert!(run.contains(&"--pids-limit=2048".to_owned()));
     assert_eq!(
@@ -1084,7 +1106,9 @@ fn cli_help_version_and_argument_rejection() {
         "{help}"
     );
     assert!(help.contains("skybox session delete"), "{help}");
+    assert!(help.contains("skybox agent <harness>"), "{help}");
     assert!(help.contains("skybox opencode"), "{help}");
+    assert!(help.contains("--harness <name>"), "{help}");
 
     let version = assert_ok(&env.skybox(&project, &["--version"]));
     assert_eq!(
@@ -1096,7 +1120,7 @@ fn cli_help_version_and_argument_rejection() {
     assert_eq!(rejected.status.code(), Some(2));
     let error = stderr(&rejected);
     assert!(error.contains("unexpected argument `--model`"), "{error}");
-    assert!(error.contains("skybox opencode"), "{error}");
+    assert!(error.contains("skybox agent <harness>"), "{error}");
     assert!(env.podman_invocations().is_empty());
     assert_eq!(session::list_count(&env.state), 0);
 }
@@ -1248,6 +1272,377 @@ fn project_path_guard_refuses_root_home_system_and_managed_paths() {
     // `skybox opencode` standalone remains allowed from a protected directory.
     let output = env.skybox(Path::new("/tmp"), &["opencode", "--help"]);
     assert_ok(&output);
+}
+
+#[test]
+fn harness_selection_override_config_list_and_recreation_preserve_state() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let other = env.project("other");
+    let config_path = env.config.join("skybox/config.json");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+
+    // Invalid configured harness is refused before Podman or session state.
+    fs::write(&config_path, r#"{"default_harness":"nope"}"#).unwrap();
+    let output = env.skybox(&project, &[]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("unknown harness"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(env.podman_invocations().is_empty());
+    let (_, data_dir, state_dir, _) = env.session_dirs(&project);
+    assert!(!data_dir.exists());
+    assert!(!state_dir.exists());
+
+    // Invalid explicit override is refused before state or container changes.
+    fs::write(&config_path, r#"{"default_harness":"opencode"}"#).unwrap();
+    let output = env.skybox(&project, &["--harness", "nope"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("unknown harness"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(env.podman_invocations().is_empty());
+    assert!(!data_dir.exists());
+
+    // Configured default selects pi.
+    fs::write(&config_path, r#"{"default_harness":"pi"}"#).unwrap();
+    assert_ok(&env.skybox(&project, &[]));
+    let (id, data_dir, _, _) = env.session_dirs(&project);
+    let home = data_dir.join("home");
+    assert_eq!(
+        env.record(&project)["harness_override"],
+        serde_json::Value::Null
+    );
+    assert!(env.agent.join("pi/mcp.json").is_file());
+    assert!(env.agent.join("pi/auth.json").is_file());
+    assert!(env.agent.join("pi/AGENTS.md").is_file());
+    assert!(!env.agent.join("config/opencode").exists());
+    assert!(home.join(".pi/agent").is_dir());
+    assert!(home.join(".local/share/pi/sessions").is_dir());
+    assert!(home.join(".pi/agent/AGENTS.md").is_file());
+
+    let invocations = env.podman_invocations();
+    let run = run_invocation(&invocations, true).expect("pi persistent run");
+    let labels = value_after(run, "--label");
+    assert!(labels.contains(&"skybox.harness=pi"), "{labels:?}");
+    let volumes = value_after(run, "--volume");
+    let home_s = home.display().to_string();
+    assert!(volumes
+        .contains(&format!("{}:{home_s}/.pi/agent:rw", env.agent.join("pi").display()).as_str()));
+    assert!(volumes.contains(
+        &format!(
+            "{}:{home_s}/.pi/agent/AGENTS.md:ro",
+            env.agent.join("pi/AGENTS.md").display()
+        )
+        .as_str()
+    ));
+    let envs = value_after(run, "--env");
+    assert!(envs.contains(
+        &format!(
+            "PI_CODING_AGENT_SESSION_DIR={}",
+            home.join(".local/share/pi/sessions").display()
+        )
+        .as_str()
+    ));
+    let chat = invocations
+        .iter()
+        .rev()
+        .find(|args| args.first().map(String::as_str) == Some("exec"))
+        .expect("pi chat exec");
+    assert_eq!(&chat[chat.len() - 1..], ["pi"]);
+
+    let list = assert_ok(&env.skybox(&project, &["list"]));
+    assert!(list.contains("HARNESS"), "{list}");
+    assert!(list.contains("pi"), "{list}");
+
+    // Sticky per-session override recreates with new mounts/label/env while
+    // preserving state; a later launch keeps the stored override.
+    let marker = home.join("history-marker");
+    fs::write(&marker, "keep").unwrap();
+    assert_ok(&env.skybox(&project, &["--harness", "opencode"]));
+    assert_eq!(
+        env.record(&project)["harness_override"],
+        serde_json::Value::String("opencode".to_owned())
+    );
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(runs.len(), 2, "harness switch must recreate container");
+    assert!(invocations
+        .iter()
+        .any(|args| args.first().map(String::as_str) == Some("rm")));
+    let latest = runs.last().unwrap();
+    let labels = value_after(latest, "--label");
+    assert!(labels.contains(&"skybox.harness=opencode"), "{labels:?}");
+    let latest_volumes = value_after(latest, "--volume");
+    assert!(latest_volumes
+        .iter()
+        .any(|volume| volume.contains("/.config/opencode:rw")));
+    assert!(!latest_volumes
+        .iter()
+        .any(|volume| volume.contains("/.pi/agent")));
+    let latest_envs = value_after(latest, "--env");
+    assert!(!latest_envs
+        .iter()
+        .any(|value| value.starts_with("PI_CODING_AGENT_SESSION_DIR=")));
+    let chat = invocations
+        .iter()
+        .rev()
+        .find(|args| args.first().map(String::as_str) == Some("exec"))
+        .expect("opencode chat exec");
+    assert_eq!(&chat[chat.len() - 1..], ["opencode"]);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+    assert_eq!(
+        fs::read_to_string(
+            env.fake
+                .join("containers")
+                .join(format!("skybox-{id}"))
+                .join("harness")
+        )
+        .unwrap()
+        .trim(),
+        "opencode"
+    );
+
+    assert_ok(&env.skybox(&project, &[]));
+    assert_eq!(
+        env.record(&project)["harness_override"],
+        serde_json::Value::String("opencode".to_owned())
+    );
+    assert_eq!(run_invocations(&env.podman_invocations(), true).len(), 2);
+
+    // Other projects still follow the configured default.
+    assert_ok(&env.skybox(&other, &[]));
+    assert_eq!(
+        env.record(&other)["harness_override"],
+        serde_json::Value::Null
+    );
+    let other_home = env.session_dirs(&other).1.join("home");
+    assert!(other_home.join(".local/share/pi/sessions").is_dir());
+}
+
+#[test]
+fn pi_shared_bootstrap_is_preserved_and_session_state_stays_separate() {
+    let env = FakeEnv::new();
+    let first = env.project("one");
+    let second = env.project("two");
+    assert_ok(&env.skybox(&first, &["--harness", "pi"]));
+    let mcp: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(env.agent.join("pi/mcp.json")).unwrap()).unwrap();
+    assert_eq!(
+        mcp["mcpServers"]["skybox"]["command"],
+        "/usr/local/bin/skybox-mcp"
+    );
+    fs::write(env.agent.join("pi/mcp.json"), "{\"mine\":true}\n").unwrap();
+    fs::write(env.agent.join("pi/AGENTS.md"), "global pi rules\n").unwrap();
+    assert_ok(&env.skybox(&second, &["--harness", "pi"]));
+
+    assert_eq!(
+        fs::read_to_string(env.agent.join("pi/mcp.json")).unwrap(),
+        "{\"mine\":true}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(env.agent.join("pi/AGENTS.md")).unwrap(),
+        "global pi rules\n"
+    );
+    let first_home = env.session_dirs(&first).1.join("home");
+    let second_home = env.session_dirs(&second).1.join("home");
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(runs.len(), 2);
+    let first_envs = value_after(runs[0], "--env");
+    let second_envs = value_after(runs[1], "--env");
+    assert!(first_envs.contains(
+        &format!(
+            "PI_CODING_AGENT_SESSION_DIR={}",
+            first_home.join(".local/share/pi/sessions").display()
+        )
+        .as_str()
+    ));
+    assert!(second_envs.contains(
+        &format!(
+            "PI_CODING_AGENT_SESSION_DIR={}",
+            second_home.join(".local/share/pi/sessions").display()
+        )
+        .as_str()
+    ));
+    assert_ne!(first_home, second_home);
+    for volumes in [
+        value_after(runs[0], "--volume"),
+        value_after(runs[1], "--volume"),
+    ] {
+        let mcp_s = env.bin.join("skybox-mcp").display().to_string();
+        assert!(volumes.contains(&format!("{mcp_s}:/usr/local/bin/skybox-mcp:ro").as_str()));
+        assert!(volumes
+            .iter()
+            .all(|volume| !volume.contains("/home/.ssh") && !volume.contains("credentials")));
+    }
+}
+
+#[test]
+fn agent_pi_uses_matching_container_and_guards_wrong_harness_projects() {
+    let env = FakeEnv::new();
+    let pi_project = env.project("pi-app");
+    let opencode_project = env.project("opencode-app");
+    let standalone = env.project("standalone");
+    assert_ok(&env.skybox(&pi_project, &["--harness", "pi"]));
+    let (pi_id, _, _, _) = env.session_dirs(&pi_project);
+    let record_before = env.record(&pi_project);
+
+    // Matching running container: exec the requested harness directly.
+    assert_ok(&env.skybox(&pi_project, &["agent", "pi", "mcp", "list"]));
+    let invocations = env.podman_invocations();
+    let exec = invocations
+        .iter()
+        .find(|args| {
+            args.first().map(String::as_str) == Some("exec")
+                && args.iter().any(|arg| arg == "pi")
+                && args.iter().any(|arg| arg == "mcp")
+        })
+        .expect("pi exec into matching running container");
+    assert_eq!(
+        exec,
+        &vec![
+            "exec".to_owned(),
+            "--interactive".to_owned(),
+            "--workdir".to_owned(),
+            pi_project.display().to_string(),
+            format!("skybox-{pi_id}"),
+            "pi".to_owned(),
+            "mcp".to_owned(),
+            "list".to_owned(),
+        ]
+    );
+    assert_eq!(env.record(&pi_project), record_before);
+
+    // Standalone one-off outside a known session uses shared pi config only.
+    assert_ok(&env.skybox(&standalone, &["agent", "pi", "--help"]));
+    let invocations = env.podman_invocations();
+    let one_offs = run_invocations(&invocations, false);
+    let run = one_offs.last().expect("standalone pi one-off");
+    assert_eq!(&run[run.len() - 2..], ["pi", "--help"]);
+    assert!(!run.iter().any(|arg| arg == "sudo"));
+    let volumes = value_after(run, "--volume");
+    assert!(volumes.iter().any(|volume| volume.starts_with(&format!(
+        "{}:/home/agent/.pi/agent:rw",
+        env.agent.join("pi").display()
+    ))));
+    assert!(!volumes.iter().any(|volume| volume.contains("/projects/")));
+    let envs = value_after(run, "--env");
+    assert!(envs.contains(&"HOME=/home/agent"));
+    assert!(envs.contains(&"PI_CODING_AGENT_SESSION_DIR=/home/agent/.local/share/pi/sessions"));
+
+    // Wrong-harness guard: an opencode session container is never reused for
+    // `skybox agent pi`; it falls back to a one-off container with pi mounts
+    // and leaves the opencode record and container untouched.
+    assert_ok(&env.skybox(&opencode_project, &[]));
+    let opencode_record = env.record(&opencode_project);
+    let (opencode_id, opencode_data, _, _) = env.session_dirs(&opencode_project);
+    let opencode_home = opencode_data.join("home");
+    let exec_before = env
+        .podman_invocations()
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("exec"))
+        .count();
+    assert_ok(&env.skybox(&opencode_project, &["agent", "pi", "mcp", "list"]));
+    let invocations = env.podman_invocations();
+    let exec_after = invocations
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("exec"))
+        .count();
+    assert_eq!(
+        exec_after, exec_before,
+        "must not exec into opencode container"
+    );
+    let one_offs = run_invocations(&invocations, false);
+    let run = one_offs.last().unwrap();
+    assert_eq!(&run[run.len() - 3..], ["pi", "mcp", "list"]);
+    let volumes = value_after(run, "--volume");
+    assert!(volumes.contains(
+        &format!(
+            "{}:{}/.pi/agent:rw",
+            env.agent.join("pi").display(),
+            opencode_home.display()
+        )
+        .as_str()
+    ));
+    assert_eq!(env.record(&opencode_project), opencode_record);
+    assert_eq!(
+        fs::read_to_string(
+            env.fake
+                .join("containers")
+                .join(format!("skybox-{opencode_id}"))
+                .join("harness")
+        )
+        .unwrap()
+        .trim(),
+        "opencode"
+    );
+}
+
+#[test]
+fn missing_harness_binary_diagnostic_names_binary_and_suggested_image() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+
+    let output = env.skybox_env(
+        &project,
+        &["--harness", "pi"],
+        &[("FAKE_PODMAN_MISSING_BINARY", "pi")],
+    );
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(error.contains("harness binary `pi`"), "{error}");
+    assert!(error.contains("built-in `pi` image"), "{error}");
+
+    let standalone = env.project("standalone");
+    let output = env.skybox_env(
+        &standalone,
+        &["agent", "pi", "--help"],
+        &[("FAKE_PODMAN_MISSING_BINARY", "pi")],
+    );
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(error.contains("harness binary `pi`"), "{error}");
+    assert!(error.contains("built-in `pi` image"), "{error}");
+    assert!(env
+        .podman_invocations()
+        .iter()
+        .any(|args| args.first().map(String::as_str) == Some("run")
+            && args.iter().any(|arg| arg == "pi")));
+}
+
+#[test]
+fn builtin_pi_containerfile_and_packaging_install_pi_definition() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join("packaging/images/pi/Containerfile");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("nodejs"), "{text}");
+    assert!(text.contains("npm"), "{text}");
+    assert!(text.contains("@mariozechner/pi-coding-agent@"), "{text}");
+    assert!(!text.contains("@latest"), "{text}");
+    for directory in [
+        "/home/agent/.pi/agent",
+        "/home/agent/.pi/agent/AGENTS.md",
+        "/home/agent/.local/share/pi/sessions",
+    ] {
+        assert!(
+            text.contains(directory),
+            "pi Containerfile must create placeholder {directory}"
+        );
+    }
+    assert!(text.contains("USER agent"));
+    assert!(text.contains("CMD [\"sleep\", \"infinity\"]"));
+    assert!(!text.contains("COPY skybox-mcp"));
+    assert!(!text.to_ascii_lowercase().contains("copy "));
+    assert!(!text.contains("auth.json"));
+    assert!(!text.contains("GITHUB_TOKEN"));
+    let pkgbuild = fs::read_to_string(root.join("packaging/PKGBUILD")).unwrap();
+    assert!(pkgbuild.contains("/usr/share/skybox/images/pi/Containerfile"));
+    assert!(pkgbuild.contains("images/pi/Containerfile"));
 }
 
 mod session {

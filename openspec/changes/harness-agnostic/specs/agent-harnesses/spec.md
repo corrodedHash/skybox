@@ -77,6 +77,11 @@ recreates the container without deleting session state.
 - **WHEN** a session's effective harness changes for an existing session
 - **THEN** the container is recreated with the new harness's mounts, environment, and command while the session state directory is preserved.
 
+#### Scenario: Wrong-harness container is not reused
+
+- **WHEN** an explicit `skybox agent <harness>` command runs in a project whose running session container belongs to a different harness
+- **THEN** skybox does not execute the command in that container and instead uses a one-off container with the requested harness's shared mounts and environment, leaving the session record and running container unchanged.
+
 #### Scenario: Mount surface stays unchanged
 
 - **WHEN** container mounts are generated for any built-in harness
@@ -84,26 +89,28 @@ recreates the container without deleting session state.
 
 ### Requirement: Explicit agent-side harness CLI
 
-The system SHALL provide `skybox <harness> <args>` for each built-in harness,
-including existing `skybox opencode` and new `skybox pi`, to run that
-harness's CLI in a container context with shared configuration and, in a
-known project, session state. It MUST work without a running chat container
-and MUST NOT run a host harness binary or require sudo.
+The system SHALL provide `skybox agent <harness> <args>` for each built-in
+harness, including `skybox agent opencode ...` and `skybox agent pi ...`, to
+run that harness's CLI in a container context with shared configuration and,
+in a known project, session state. Existing `skybox opencode <args>` SHALL
+remain a compatibility alias for `skybox agent opencode <args>`. It MUST work
+without a running chat container and MUST NOT run a host harness binary or
+require sudo.
 
 #### Scenario: Agent-side command updates shared configuration
 
-- **WHEN** the user runs `skybox opencode auth login` or `skybox pi auth login`
-- **THEN** the command runs inside a container context using the shared agent layer and session home without using a host harness binary or host configuration.
+- **WHEN** the user runs `skybox agent opencode auth login` or `skybox agent pi auth login` (or legacy `skybox opencode auth login`)
+- **THEN** the command runs inside a container context using the requested harness's shared agent layer and session home without using a host harness binary or host configuration.
 
 #### Scenario: One-off use without a running container
 
-- **WHEN** the user runs `skybox pi --help` while no matching session container is running
-- **THEN** skybox runs a one-off container with the harness command and exits without requiring a running chat session container.
+- **WHEN** the user runs `skybox agent pi --help` while no matching session container is running
+- **THEN** skybox runs a one-off container with the pi command and exits without requiring a running chat session container.
 
 #### Scenario: Unknown harness subcommand is refused
 
-- **WHEN** the user runs a first argument that is not a skybox command, flag, or built-in harness name
-- **THEN** skybox rejects it without running a container or modifying state, and its hint names the explicit harness CLI form.
+- **WHEN** the user runs a first argument that is not a skybox command, flag, or `agent`; or `skybox agent` names an unknown harness
+- **THEN** skybox rejects it without running a container or modifying state, and its hint names the explicit `skybox agent <harness>` form and built-in harnesses.
 
 ### Requirement: Built-in harnesses and images
 

@@ -1,0 +1,43 @@
+# Built-in pi skybox image: Arch Linux with the pi coding agent and its toolchain.
+# The credential-free MCP shim is not baked here; the launcher bind-mounts the
+# packaged /usr/bin/skybox-mcp read-only at /usr/local/bin/skybox-mcp in every
+# container.
+# The base image is fully qualified because Arch Linux registries have no
+# default search registries.
+FROM docker.io/library/archlinux:base
+
+RUN pacman -Syu --noconfirm --needed \
+        ca-certificates \
+        git \
+        openssh \
+        github-cli \
+        nodejs \
+        npm \
+        ripgrep \
+        shadow \
+    && npm install --global --omit=dev @mariozechner/pi-coding-agent@0.73.1 \
+    && npm cache clean --force \
+    && rm -rf /var/cache/pacman/pkg/*
+
+# Non-root agent user mapped to the invoking host user by
+# `--userns=keep-id:uid=1000,gid=1000`. The shared agent mount targets and the
+# per-session pi storage target must exist in the image for standalone
+# `skybox agent pi` one-off containers.
+RUN groupadd --gid 1000 agent \
+    && useradd --uid 1000 --gid agent --create-home --home-dir /home/agent \
+        --shell /bin/bash agent \
+    && install -d -m 0700 -o agent -g agent \
+        /home/agent/.pi \
+        /home/agent/.pi/agent \
+        /home/agent/.local \
+        /home/agent/.local/share \
+        /home/agent/.local/share/pi \
+        /home/agent/.local/share/pi/sessions \
+        /home/agent/.local/state \
+    && install -m 0600 -o agent -g agent /dev/null \
+        /home/agent/.pi/agent/AGENTS.md
+
+USER agent
+ENV HOME=/home/agent
+WORKDIR /home/agent
+CMD ["sleep", "infinity"]
