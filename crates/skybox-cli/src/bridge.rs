@@ -122,11 +122,7 @@ pub fn snapshot_origin(state_dir: &Path, export_name: &str, project: &Path) -> R
 }
 
 /// Args passed to `skybox-bridge` after the binary.
-pub fn bridge_launch_args(
-    socket: &Path,
-    state_dir: &Path,
-    provenance_dir: &Path,
-) -> Vec<OsString> {
+pub fn bridge_launch_args(socket: &Path, state_dir: &Path, provenance_dir: &Path) -> Vec<OsString> {
     vec![
         "--socket".into(),
         socket.as_os_str().to_owned(),
@@ -213,7 +209,7 @@ pub fn start_session_bridge(
         .map_err(|error| format!("could not duplicate bridge log handle: {error}"))?;
 
     let _ = fs::remove_file(&pid_file);
-    let provenance_dir = paths.state_home.join("skybox");
+    let provenance_dir = paths.provenance_root();
     let mut command = Command::new(setsid);
     command.arg("--fork").arg(&bridge);
     command.args(bridge_launch_args(&socket, state_dir, &provenance_dir));

@@ -15,7 +15,7 @@
 //! `~/.local/state/skybox`), in the human's home. The agent cannot read or
 //! write it, so these records are a human-owned decision and not another
 //! sandbox-writable allowlist. The directory is `0700`, every file is `0600`,
-//! and the bridge opens them with `O_NOFOLLOW`.
+//! and all operations are relative to the opened directory with `O_NOFOLLOW`.
 //!
 //! This crate is human-side only: `skybox-mcp` does not depend on it.
 
@@ -23,19 +23,24 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::mem::MaybeUninit;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{
-    flock, mkdirat, openat, renameat, unlinkat, AtFlags, FlockOperation, Mode, OFlags,
+    fchmod, flock, fstat, mkdirat, openat, renameat, unlinkat, AtFlags, FlockOperation, Mode,
+    OFlags, RawDir,
 };
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+pub mod origin;
+pub use origin::{read_origin_snapshot, read_recorded_origin, OriginError};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -65,10 +70,6 @@ pub struct PushRecord {
     pub repo: String,
     pub branch: String,
     pub sha: String,
-    /// The PR the bridge found or created, once there is one.
-    pub number: Option<u64>,
-    pub base: Option<String>,
-    pub url: Option<String>,
 }
 
 /// A pull request the bridge opened or found.
@@ -78,8 +79,6 @@ pub struct PrRecord {
     pub repo: String,
     pub number: u64,
     pub head: String,
-    pub base: String,
-    pub url: String,
 }
 
 /// A pull request the human explicitly granted to update.
@@ -90,17 +89,17 @@ pub struct AllowRecord {
     pub number: u64,
 }
 
-/// An open handle to the state directory.
+/// An open handle to an existing, private state directory.
+#[derive(Debug)]
 pub struct State {
     root: OwnedFd,
     path: PathBuf,
 }
 
 impl State {
-    /// Create the directory if needed, then require that it is ours, is a real
+    /// Open an existing state directory. Requires that it is ours, is a real
     /// directory, and is not group- or world-accessible.
-    pub fn open_or_create(path: &Path) -> io::Result<Self> {
-        fs::create_dir_all(path)?;
+    pub fn open(path: &Path) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.file_type().is_dir() {
             return Err(io::Error::new(
@@ -114,19 +113,33 @@ impl State {
                 "state directory is not owned by this user",
             ));
         }
-        if metadata.mode() & 0o077 != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        }
         let root = rustix::fs::open(
             path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
+        let opened = fstat(&root).map_err(io::Error::from)?;
+        if opened.st_dev as u64 != metadata.dev()
+            || opened.st_ino as u64 != metadata.ino()
+            || opened.st_uid as u32 != geteuid().as_raw()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "state directory changed while opening it",
+            ));
+        }
+        secure_directory(&root)?;
         Ok(Self {
             root,
             path: path.to_path_buf(),
         })
+    }
+
+    /// Create the directory if needed, then open it with [`State::open`].
+    pub fn open_or_create(path: &Path) -> io::Result<Self> {
+        fs::create_dir_all(path)?;
+        Self::open(path)
     }
 
     pub fn path(&self) -> &Path {
@@ -174,6 +187,7 @@ impl State {
         )
         .map_err(io::Error::from)?;
         let file = File::from(fd);
+        fchmod(&file, Mode::from_bits_truncate(0o600)).map_err(io::Error::from)?;
         flock(&file, FlockOperation::LockExclusive).map_err(io::Error::from)?;
         Ok(PushLock { file })
     }
@@ -229,61 +243,52 @@ impl State {
     }
 
     /// Every explicit grant, optionally filtered to one repository.
+    ///
+    /// Corruption is an error rather than an empty result: the CLI must not
+    /// silently pretend a broken state tree has no grants.
     pub fn list_allow(&self, remote: Option<(&str, &str)>) -> io::Result<Vec<AllowRecord>> {
-        let mut records = Vec::new();
-        let allow = self.path.join("allow");
-        let owners = match fs::read_dir(&allow) {
-            Ok(owners) => owners,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(records),
+        let allow = match open_child_dir(self.root.as_fd(), "allow", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err),
         };
-        for owner_entry in owners {
-            let owner_entry = owner_entry?;
-            if !owner_entry.file_type()?.is_dir() {
-                continue;
-            }
-            let owner = owner_entry.file_name().to_string_lossy().into_owned();
+        let mut records = Vec::new();
+        for owner in list_names(allow.as_fd())? {
             if !valid_name(&owner) {
-                continue;
+                return Err(corrupt_state("invalid grant owner directory"));
             }
             if let Some((wanted, _)) = remote {
                 if owner != wanted {
                     continue;
                 }
             }
-            for repo_entry in fs::read_dir(owner_entry.path())? {
-                let repo_entry = repo_entry?;
-                if !repo_entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let repo = repo_entry.file_name().to_string_lossy().into_owned();
+            let owner_dir = open_child_dir(allow.as_fd(), &owner, false)?;
+            for repo in list_names(owner_dir.as_fd())? {
                 if !valid_name(&repo) {
-                    continue;
+                    return Err(corrupt_state("invalid grant repository directory"));
                 }
                 if let Some((_, wanted)) = remote {
                     if repo != wanted {
                         continue;
                     }
                 }
-                for entry in fs::read_dir(repo_entry.path())? {
-                    let entry = entry?;
-                    if !entry.file_type()?.is_file() {
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let Some(number) = name.strip_suffix(".json").and_then(|n| n.parse().ok())
-                    else {
+                let repo_dir = open_child_dir(owner_dir.as_fd(), &repo, false)?;
+                for name in list_names(repo_dir.as_fd())? {
+                    let Some(stem) = name.strip_suffix(".json") else {
                         continue;
                     };
-                    let Ok(bytes) = fs::read(entry.path()) else {
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                        continue;
-                    };
-                    if let Some(record) = AllowRecord::from_json(&value, &owner, &repo, number) {
-                        records.push(record);
-                    }
+                    let number = stem
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|number| *number > 0)
+                        .ok_or_else(|| corrupt_state("invalid grant record name"))?;
+                    let bytes = read_file(repo_dir.as_fd(), &name)?
+                        .ok_or_else(|| corrupt_state("grant record vanished"))?;
+                    let value: Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| corrupt_state("grant record is corrupt"))?;
+                    let record = AllowRecord::from_json(&value, &owner, &repo, number)
+                        .ok_or_else(|| corrupt_state("grant record is corrupt"))?;
+                    records.push(record);
                 }
             }
         }
@@ -311,6 +316,23 @@ impl Drop for PushLock {
     }
 }
 
+fn secure_directory(fd: &OwnedFd) -> io::Result<()> {
+    let metadata = fstat(fd).map_err(io::Error::from)?;
+    if metadata.st_mode & 0o170000 != 0o040000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "state path is not a directory",
+        ));
+    }
+    if metadata.st_uid as u32 != geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "state directory is not owned by this user",
+        ));
+    }
+    fchmod(fd, Mode::from_bits_truncate(0o700)).map_err(io::Error::from)
+}
+
 fn open_child_dir(parent: BorrowedFd<'_>, name: &str, create: bool) -> io::Result<OwnedFd> {
     if create {
         match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
@@ -318,13 +340,36 @@ fn open_child_dir(parent: BorrowedFd<'_>, name: &str, create: bool) -> io::Resul
             Err(err) => return Err(err.into()),
         }
     }
-    openat(
+    let fd = openat(
         parent,
         name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(io::Error::from)
+    .map_err(io::Error::from)?;
+    secure_directory(&fd)?;
+    Ok(fd)
+}
+
+fn list_names(dir: BorrowedFd<'_>) -> io::Result<Vec<String>> {
+    let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut entries = RawDir::new(dir, &mut buffer);
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(io::Error::from)?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let name = std::str::from_utf8(bytes)
+            .map_err(|_| corrupt_state("state entry is not valid UTF-8"))?;
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+fn corrupt_state(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn read_json(dir: BorrowedFd<'_>, name: &str) -> Option<Value> {
@@ -336,10 +381,20 @@ fn read_file(dir: BorrowedFd<'_>, name: &str) -> io::Result<Option<Vec<u8>>> {
     match openat(
         dir,
         name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => {
+            let metadata = fstat(&fd).map_err(io::Error::from)?;
+            if metadata.st_mode & 0o170000 != 0o100000
+                || metadata.st_uid as u32 != geteuid().as_raw()
+                || metadata.st_mode & 0o077 != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "state record is not a private regular file",
+                ));
+            }
             let mut file = File::from(fd);
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
@@ -364,7 +419,10 @@ fn write_file(dir: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> io::Result<()> {
     )
     .map_err(io::Error::from)?;
     let mut file = File::from(fd);
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = fchmod(&file, Mode::from_bits_truncate(0o600))
+        .map_err(io::Error::from)
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written {
         let _ = unlinkat(dir, temporary.as_str(), AtFlags::empty());
@@ -409,20 +467,11 @@ fn valid_sha(sha: &str) -> bool {
     (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn valid_url(url: &str) -> bool {
-    !url.is_empty() && url.len() <= 2048 && !url.contains('\0')
-}
-
 fn validate_push(record: &PushRecord) -> io::Result<()> {
     if !valid_name(&record.owner)
         || !valid_name(&record.repo)
         || !valid_branch(&record.branch)
         || !valid_sha(&record.sha)
-        || record
-            .base
-            .as_deref()
-            .is_some_and(|base| !valid_branch(base))
-        || record.url.as_deref().is_some_and(|url| !valid_url(url))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -437,8 +486,6 @@ fn validate_pr(record: &PrRecord) -> io::Result<()> {
         || !valid_name(&record.repo)
         || record.number == 0
         || !valid_branch(&record.head)
-        || !valid_branch(&record.base)
-        || !valid_url(&record.url)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -465,9 +512,6 @@ impl PushRecord {
             "repo": self.repo,
             "branch": self.branch,
             "sha": self.sha,
-            "number": self.number,
-            "base": self.base,
-            "url": self.url,
         })
     }
 
@@ -479,22 +523,14 @@ impl PushRecord {
         {
             return None;
         }
-        let sha = object.get("sha")?.as_str()?.to_owned();
-        if !valid_sha(&sha) {
-            return None;
-        }
-        Some(Self {
+        let record = Self {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             branch: branch.to_owned(),
-            sha,
-            number: object.get("number").and_then(Value::as_u64),
-            base: object
-                .get("base")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            url: object.get("url").and_then(Value::as_str).map(str::to_owned),
-        })
+            sha: object.get("sha")?.as_str()?.to_owned(),
+        };
+        validate_push(&record).ok()?;
+        Some(record)
     }
 }
 
@@ -505,8 +541,6 @@ impl PrRecord {
             "repo": self.repo,
             "number": self.number,
             "head": self.head,
-            "base": self.base,
-            "url": self.url,
         })
     }
 
@@ -518,14 +552,14 @@ impl PrRecord {
         {
             return None;
         }
-        Some(Self {
+        let record = Self {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             number,
             head: object.get("head")?.as_str()?.to_owned(),
-            base: object.get("base")?.as_str()?.to_owned(),
-            url: object.get("url")?.as_str()?.to_owned(),
-        })
+        };
+        validate_pr(&record).ok()?;
+        Some(record)
     }
 }
 
@@ -546,17 +580,20 @@ impl AllowRecord {
         {
             return None;
         }
-        Some(Self {
+        let record = Self {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             number,
-        })
+        };
+        validate_allow(&record).ok()?;
+        Some(record)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn state() -> (tempfile::TempDir, State) {
         let temp = tempfile::tempdir().unwrap();
@@ -572,9 +609,6 @@ mod tests {
             repo: "repo".to_owned(),
             branch: "feat/thing".to_owned(),
             sha: "a".repeat(40),
-            number: Some(7),
-            base: Some("main".to_owned()),
-            url: Some("https://github.com/owner/repo/pull/7".to_owned()),
         };
         state.write_push(&record).unwrap();
         assert_eq!(state.read_push("owner", "repo", "feat/thing"), Some(record));
@@ -590,8 +624,6 @@ mod tests {
             repo: "repo".to_owned(),
             number: 12,
             head: "feat/x".to_owned(),
-            base: "main".to_owned(),
-            url: "https://github.com/owner/repo/pull/12".to_owned(),
         };
         state.write_pr(&pr).unwrap();
         assert_eq!(state.read_pr("owner", "repo", 12), Some(pr));
@@ -665,9 +697,102 @@ mod tests {
     }
 
     #[test]
-    fn state_directory_is_private() {
+    fn state_directories_and_files_are_private() {
         let (_temp, state) = state();
-        let metadata = fs::metadata(state.path()).unwrap();
-        assert_eq!(metadata.mode() & 0o777, 0o700);
+        let record = PrRecord {
+            owner: "owner".to_owned(),
+            repo: "repo".to_owned(),
+            number: 1,
+            head: "feat/x".to_owned(),
+        };
+        state.write_pr(&record).unwrap();
+        let root_metadata = fs::metadata(state.path()).unwrap();
+        assert_eq!(root_metadata.mode() & 0o777, 0o700);
+        let pr_dir = state.path().join("pr/owner/repo");
+        assert_eq!(fs::metadata(&pr_dir).unwrap().mode() & 0o777, 0o700);
+        let file = pr_dir.join("1.json");
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn existing_state_permissions_are_tightened() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let repo = root.join("pr/owner/repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+        let state = State::open(&root).unwrap();
+        let record = PrRecord {
+            owner: "owner".to_owned(),
+            repo: "repo".to_owned(),
+            number: 1,
+            head: "feat/x".to_owned(),
+        };
+        state.write_pr(&record).unwrap();
+        assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&repo).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn open_rejects_a_missing_or_symlinked_state_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            State::open(&temp.path().join("missing"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(State::open(&link).is_err());
+    }
+
+    #[test]
+    fn read_and_list_refuse_corrupt_or_symlinked_records() {
+        let (_temp, state) = state();
+        let record = AllowRecord {
+            owner: "owner".to_owned(),
+            repo: "repo".to_owned(),
+            number: 7,
+        };
+        state.write_allow(&record).unwrap();
+        let file = state.path().join("allow/owner/repo/7.json");
+
+        fs::write(&file, b"{not json").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(state.list_allow(None).is_err());
+
+        fs::write(
+            &file,
+            serde_json::to_vec(&json!({
+                "owner": "other",
+                "repo": "repo",
+                "number": 7,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(state.list_allow(None).is_err());
+
+        fs::remove_file(&file).unwrap();
+        let target = state.path().join("elsewhere.json");
+        fs::write(
+            &target,
+            serde_json::to_vec(&json!({
+                "owner": "owner",
+                "repo": "repo",
+                "number": 7,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert!(state.list_allow(None).is_err());
+        assert!(!state.is_allowed("owner", "repo", 7));
     }
 }

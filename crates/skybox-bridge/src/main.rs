@@ -34,6 +34,9 @@
 
 #![forbid(unsafe_code)]
 
+mod pr;
+mod repo;
+
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::env;
@@ -49,25 +52,22 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustix::fd::OwnedFd;
+use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{fchmod, mkdirat, openat, unlinkat, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use serde_json::{json, Map, Value};
-use skybox_egress::{EgressError, Output, GIT_TIMEOUT};
+use skybox_egress::{Output, GIT_TIMEOUT};
 use skybox_policy::{
-    branch_name_is_safe, check_git_identity, check_title, find_issue_url, is_pull_request_url,
-    normalize_path, parse_config_pairs, parse_github_remote, parse_issue_limit, parse_issue_number,
-    parse_issue_state, parse_pr_number, pull_request_number, reject_local_url_rewrites,
-    require_edit_field, resolve_export, text_value, validate_base_with_ref_check,
-    validate_branch_with_ref_check, validate_granted_branch, CreateIssuePlan, GetIssuePlan,
-    GithubSshRemote, IssueListPlan, OpenPrPlan, Refusal, UpdatePrPlan, MAX_BODY, MAX_BRANCH,
-    MAX_REPO, MAX_TITLE, MAX_URL,
+    check_title, find_issue_url, normalize_path, parse_config_pairs, parse_github_remote,
+    parse_issue_limit, parse_issue_number, parse_issue_state, resolve_export, text_value,
+    CreateIssuePlan, GetIssuePlan, IssueListPlan, Refusal, MAX_BODY, MAX_BRANCH, MAX_REPO,
+    MAX_TITLE, MAX_URL,
 };
 use skybox_proto::{
     error, parse_frame, read_frame, result, tool_failure, tool_success, write_frame,
 };
-use skybox_state::{PrRecord, PushRecord, State};
+use skybox_state::State;
 use skybox_types::limits::MAX_REQUEST;
 
 const SOCKET_NAME: &str = "bridge.sock";
@@ -242,7 +242,7 @@ fn serve(args: &Args) -> Result<(), String> {
         .clone()
         .or_else(skybox_state::default_dir)
     {
-        Some(path) => match State::open_or_create(&path) {
+        Some(path) => match State::open(&path) {
             Ok(state) => Some(state),
             Err(err) => {
                 let _ = writeln!(
@@ -683,55 +683,21 @@ fn read_recorded_origin(
     key: &str,
     source_root: &Path,
 ) -> Result<String, Refusal> {
-    if key.is_empty() || key.contains('/') || key.contains('\0') || key == "." || key == ".." {
-        return Err(Refusal::refused("invalid export name; re-run `skybox`"));
-    }
-
-    let fd = openat(
-        origins,
-        key,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|err| match err {
-        Errno::NOENT => {
-            Refusal::refused("no recorded origin for this export; re-run `skybox` from the project")
-        }
-        // `O_NOFOLLOW` also lands here: a symlinked record is not one we wrote.
-        _ => Refusal::refused("recorded origin is corrupt; re-run `skybox`"),
-    })?;
-
-    let mut file = File::from(fd);
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)
-        .map_err(|_| Refusal::refused("recorded origin is corrupt; re-run `skybox`"))?;
-    let value: Value = serde_json::from_slice(&contents)
-        .map_err(|_| Refusal::refused("recorded origin is corrupt; re-run `skybox`"))?;
-    let Some(record) = value.as_object() else {
-        return Err(Refusal::refused(
-            "recorded origin is corrupt; re-run `skybox`",
-        ));
-    };
-    let Some(recorded_source) = record.get("source").and_then(Value::as_str) else {
-        return Err(Refusal::refused(
-            "recorded origin is corrupt; re-run `skybox`",
-        ));
-    };
-    let Some(remote) = record.get("remote").and_then(Value::as_str) else {
-        return Err(Refusal::refused(
-            "recorded origin is corrupt; re-run `skybox`",
-        ));
-    };
-
-    if realpath(Path::new(recorded_source)) != realpath(source_root) {
-        return Err(Refusal::refused(
-            "the export changed since the remote was recorded; re-run `skybox`",
-        ));
-    }
-    if remote.is_empty() {
-        return Err(Refusal::refused("the session project has no origin remote"));
-    }
-    Ok(remote.to_owned())
+    skybox_state::read_recorded_origin(origins.as_fd(), key, source_root).map_err(|err| {
+        Refusal::refused(match err {
+            skybox_state::OriginError::InvalidName => "invalid export name; re-run `skybox`",
+            skybox_state::OriginError::Missing => {
+                "no recorded origin for this export; re-run `skybox` from the project"
+            }
+            skybox_state::OriginError::NotRegular | skybox_state::OriginError::Corrupt => {
+                "recorded origin is corrupt; re-run `skybox`"
+            }
+            skybox_state::OriginError::SourceChanged => {
+                "the export changed since the remote was recorded; re-run `skybox`"
+            }
+            skybox_state::OriginError::EmptyRemote => "the session project has no origin remote",
+        })
+    })
 }
 
 /// `os.path.realpath` for a path that should exist: resolve symlinks, and fall
@@ -821,8 +787,8 @@ fn handle_request(
 ) -> Option<Value> {
     let mut call = |name: &str, arguments: &Value| {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| match name {
-            "open_pr" => open_pr(context, arguments),
-            "edit_pr" => edit_pr(context, arguments),
+            "open_pr" => pr::open_pr(context, arguments),
+            "edit_pr" => pr::edit_pr(context, arguments),
             "list_issues" => list_issues(context, arguments),
             "get_issue" => get_issue(context, arguments),
             "create_issue" => create_issue(context, arguments),
@@ -1015,7 +981,10 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 // ---------------------------------------------------------------------------
 // `open_pr`
 
-fn reject_unknown(arguments: &Map<String, Value>, known: &[&str]) -> Result<(), Refusal> {
+pub(crate) fn reject_unknown(
+    arguments: &Map<String, Value>,
+    known: &[&str],
+) -> Result<(), Refusal> {
     let unknown: BTreeSet<&str> = arguments
         .keys()
         .map(String::as_str)
@@ -1031,7 +1000,7 @@ fn reject_unknown(arguments: &Map<String, Value>, known: &[&str]) -> Result<(), 
     )))
 }
 
-fn repo_argument(arguments: &Map<String, Value>) -> Result<String, Refusal> {
+pub(crate) fn repo_argument(arguments: &Map<String, Value>) -> Result<String, Refusal> {
     let repo = text_value(
         arguments.get("repo").unwrap_or(&Value::Null),
         "repo",
@@ -1045,18 +1014,21 @@ fn repo_argument(arguments: &Map<String, Value>) -> Result<String, Refusal> {
 
 /// The host paths behind a session export and the remote `skybox` recorded
 /// for it.
-struct ResolvedExport {
-    allowed: Vec<PathBuf>,
-    source_root: PathBuf,
-    source: PathBuf,
-    recorded: String,
+pub(crate) struct ResolvedExport {
+    pub(crate) allowed: Vec<PathBuf>,
+    pub(crate) source_root: PathBuf,
+    pub(crate) source: PathBuf,
+    pub(crate) recorded: String,
 }
 
 /// Read the current session record, resolve the requested path against its
 /// exported project(s), and read the recorded origin. The record is read
 /// fresh on every call so removing or changing it revokes immediately; the
 /// recorded value, not `.git/config`, is the remote every capability uses.
-fn resolve_recorded(context: &Context, repo: &str) -> Result<ResolvedExport, CapabilityError> {
+pub(crate) fn resolve_recorded(
+    context: &Context,
+    repo: &str,
+) -> Result<ResolvedExport, CapabilityError> {
     let record = read_session_record(&context.state_dir)?;
     let allowed = record.projects;
     let resolved = resolve_export(Path::new(repo), &allowed)?;
@@ -1076,679 +1048,6 @@ fn resolve_recorded(context: &Context, repo: &str) -> Result<ResolvedExport, Cap
         source: resolved.path,
         recorded,
     })
-}
-
-fn open_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityError> {
-    let Some(arguments) = arguments.as_object() else {
-        return Err(Refusal::refused("arguments must be an object").into());
-    };
-    reject_unknown(arguments, &["repo", "branch", "base", "title", "body"])?;
-
-    let repo = repo_argument(arguments)?;
-    let branch = text_value(
-        arguments.get("branch").unwrap_or(&Value::Null),
-        "branch",
-        MAX_BRANCH,
-    )?;
-    let requested_base = match arguments.get("base") {
-        Some(value) => Some(text_value(value, "base", MAX_BRANCH)?),
-        None => None,
-    };
-    let title = text_value(
-        arguments.get("title").unwrap_or(&Value::Null),
-        "title",
-        MAX_TITLE,
-    )?;
-    let body = text_value(
-        arguments.get("body").unwrap_or(&Value::Null),
-        "body",
-        MAX_BODY,
-    )?;
-    check_title(&title)?;
-
-    let ResolvedExport {
-        allowed,
-        source_root,
-        source,
-        recorded,
-    } = resolve_recorded(context, &repo)?;
-
-    let top_raw = git_out(&source, &["rev-parse", "--show-toplevel"])?;
-    let top_path = Path::new(&top_raw);
-    let common_raw = git_out(
-        top_path,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let gitdir_raw = git_out(
-        top_path,
-        &["rev-parse", "--path-format=absolute", "--git-dir"],
-    )?;
-    let top = check_git_identity(
-        top_path,
-        Path::new(&common_raw),
-        Path::new(&gitdir_raw),
-        &allowed,
-    )?;
-
-    // The remote is snapshotted at session launch. `.git/config` is inside
-    // the project, so the agent can edit it; the record is in a host-only
-    // directory the agent cannot write.
-    let current = git_capture(&top, &["config", "--get-all", "remote.origin.url"])?;
-    if !current.success() {
-        return Err(Refusal::refused("the repository has no origin remote").into());
-    }
-    let urls: Vec<&str> = current
-        .stdout
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect();
-    if urls.len() != 1 {
-        return Err(Refusal::refused("the repository has more than one origin URL").into());
-    }
-    if urls[0] != recorded {
-        return Err(Refusal::refused(
-            "remote.origin.url changed since the session was launched; re-run `skybox`",
-        )
-        .into());
-    }
-    reject_local_url_rewrites(&trusted_url_rewrites(&top)?, &effective_url_rewrites(&top)?)?;
-
-    let expanded = git_capture(&top, &["remote", "get-url", "origin"])?;
-    if !expanded.success() {
-        return Err(
-            Refusal::refused(format!("could not resolve origin: {}", expanded.detail())).into(),
-        );
-    }
-    let remote = parse_github_remote(expanded.stdout.trim())?;
-
-    // Check for a working gh credential before the push, so a successful push
-    // is not left without a pull request.
-    match skybox_egress::auth_status() {
-        Ok(output) if output.success() => {}
-        Ok(_) => {
-            return Err(Refusal::refused(
-                "gh is not authenticated for github.com; run `gh auth login` as yourself",
-            )
-            .into());
-        }
-        Err(EgressError::GhMissing) => {
-            return Err(Refusal::refused(
-                "gh is not installed; install github-cli to use GitHub capabilities",
-            )
-            .into());
-        }
-        Err(err) => return Err(Refusal::refused(err.to_string()).into()),
-    }
-
-    let default = remote_default_branch(&top, &remote)?;
-    // Reject a malformed ref before any remote probe uses it. The prefix rule
-    // is applied later, after a grant can exempt the branch from it.
-    let ref_check = match skybox_egress::git(
-        &top,
-        &["check-ref-format", "--branch", branch.as_str()],
-        None,
-        CHECK_REF_TIMEOUT,
-    ) {
-        Ok(output) => output.success(),
-        Err(err) => return Err(Refusal::refused(err.to_string()).into()),
-    };
-    if !ref_check {
-        return Err(Refusal::refused(format!("invalid branch name: {branch:?}")).into());
-    }
-    if branch == default {
-        return Err(Refusal::refused("refusing to push to the default branch").into());
-    }
-
-    // Is the branch already on the remote? A new branch is the bridge's to
-    // create. An existing one is an update, allowed only when its head is the
-    // commit the bridge last pushed or when the human granted its PR. This
-    // probe comes before validation so a granted branch can skip the agent
-    // prefix rule; the push decision is re-read under the lock below.
-    let head_listing = skybox_egress::ls_remote_branch_at(&top, &remote, &branch)
-        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-    if !head_listing.success() {
-        return Err(Refusal::refused(format!(
-            "could not read the remote: {}",
-            head_listing.detail()
-        ))
-        .into());
-    }
-    let head_sha = remote_head(&head_listing, &branch);
-    let recorded_push = context
-        .provenance
-        .as_ref()
-        .and_then(|state| state.read_push(&remote.owner, &remote.repo, &branch));
-    let bridge_owned_early = head_sha.as_deref().is_some_and(|sha| {
-        recorded_push
-            .as_ref()
-            .is_some_and(|record| record.sha == sha)
-    });
-    let grant = if head_sha.is_some() && !bridge_owned_early {
-        granted_pr(context, &remote, &branch, requested_base.as_deref())?
-    } else {
-        None
-    };
-
-    let base = match &requested_base {
-        Some(base) => {
-            if let Some(grant) = &grant {
-                if grant.base != *base {
-                    return Err(Refusal::refused(format!(
-                        "the granted pull request targets {}; pass base {}",
-                        grant.base, grant.base
-                    ))
-                    .into());
-                }
-            }
-            let ref_check = match skybox_egress::git(
-                &top,
-                &["check-ref-format", "--branch", base.as_str()],
-                None,
-                CHECK_REF_TIMEOUT,
-            ) {
-                Ok(output) => output.success(),
-                Err(err) => return Err(Refusal::refused(err.to_string()).into()),
-            };
-            validate_base_with_ref_check(base, &branch, ref_check)?;
-            base.clone()
-        }
-        None => match &grant {
-            Some(grant) => {
-                // The base came from `gh`, but keep it a safe argv element and
-                // reject a PR whose base equals its head.
-                validate_base_with_ref_check(&grant.base, &branch, true)?;
-                grant.base.clone()
-            }
-            None => default.clone(),
-        },
-    };
-    if grant.is_some() {
-        validate_granted_branch(&branch, &base, &default, true)?;
-    } else {
-        validate_branch_with_ref_check(&branch, &base, true)?;
-    }
-
-    let commit = git_out(
-        &top,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{branch}^{{commit}}"),
-        ],
-    )?;
-
-    let plan = OpenPrPlan {
-        source_root,
-        source,
-        top,
-        remote,
-        branch,
-        base,
-        commit,
-        title,
-        body,
-    };
-
-    // A base is only a target: it is never pushed. An explicit one must
-    // already exist on the recorded remote, so a typo or a stack whose parent
-    // was not pushed yet fails before the head branch leaves the machine.
-    if requested_base.is_some() {
-        let listing = skybox_egress::ls_remote_branch(&plan, &plan.base)
-            .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-        if !listing.success() {
-            return Err(Refusal::refused(format!(
-                "could not read the remote: {}",
-                listing.detail()
-            ))
-            .into());
-        }
-        if remote_head(&listing, &plan.base).is_none() {
-            return Err(Refusal::refused(format!(
-                "base branch does not exist on the remote: {}",
-                plan.base
-            ))
-            .into());
-        }
-    }
-
-    // Serialize the read-push-write sequence for this branch. Without the
-    // provenance state an existing remote branch cannot be proven to be ours,
-    // so only a new branch is allowed.
-    let _push_lock = match context.provenance.as_ref() {
-        Some(state) => Some(
-            state
-                .lock_push(&plan.remote.owner, &plan.remote.repo, &plan.branch)
-                .map_err(|err| CapabilityError::internal("state", err.to_string()))?,
-        ),
-        None => None,
-    };
-
-    let listing = skybox_egress::ls_remote(&plan)
-        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-    if !listing.success() {
-        return Err(
-            Refusal::refused(format!("could not read the remote: {}", listing.detail())).into(),
-        );
-    }
-    let remote_sha = remote_head(&listing, &plan.branch);
-    let record_matches = remote_sha.as_deref().is_some_and(|sha| {
-        context
-            .provenance
-            .as_ref()
-            .and_then(|state| state.read_push(&plan.remote.owner, &plan.remote.repo, &plan.branch))
-            .is_some_and(|record| record.sha == sha)
-    });
-    // Re-read the grant under the lock: a revocation between the early probe
-    // and the push must stop the push.
-    let grant_matches = grant.as_ref().is_some_and(|grant| {
-        context.provenance.as_ref().is_some_and(|state| {
-            state.is_allowed(&plan.remote.owner, &plan.remote.repo, grant.number)
-        })
-    });
-    // A branch the bridge created is ours to update and record. A granted
-    // human branch is not: the grant stays the only gate, so revoking it stops
-    // future pushes.
-    let bridge_owned = record_matches || remote_sha.is_none();
-
-    let mut pushed = false;
-    if let Some(remote_sha) = &remote_sha {
-        if *remote_sha != plan.commit {
-            if !record_matches && !grant_matches {
-                return Err(Refusal::refused(
-                    "branch already exists on the remote at a different commit; \
-                     the bridge only updates branches it pushed or you granted",
-                )
-                .into());
-            }
-            let update = skybox_egress::push(&plan)
-                .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-            if !update.success() {
-                return Err(
-                    Refusal::refused(format!("git push failed: {}", update.detail())).into(),
-                );
-            }
-            pushed = true;
-        }
-    } else {
-        let create = skybox_egress::push(&plan)
-            .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-        if !create.success() {
-            return Err(Refusal::refused(format!("git push failed: {}", create.detail())).into());
-        }
-        pushed = true;
-    }
-
-    if pushed && bridge_owned {
-        write_push_record(context, &plan);
-    }
-    let ours = bridge_owned;
-
-    if let Ok(existing) = skybox_egress::pr_list(&plan) {
-        if existing.success() {
-            let rows: Value =
-                serde_json::from_str(&existing.stdout).unwrap_or_else(|_| Value::Array(Vec::new()));
-            if let Some(url) = rows
-                .get(0)
-                .and_then(|row| row.get("url"))
-                .and_then(Value::as_str)
-            {
-                if is_pull_request_url(url) {
-                    if ours {
-                        record_pr(context, &plan, url);
-                    }
-                    return Ok(json!({"url": url}));
-                }
-            }
-        }
-    }
-
-    // A granted branch already has its PR. If it is no longer open (a race, or
-    // it was closed between the grant probe and here), do not create a second
-    // PR from the human's branch.
-    if grant.is_some() && !ours {
-        return Err(Refusal::refused(
-            "the granted pull request is not open; reopen it or grant another PR",
-        )
-        .into());
-    }
-
-    let created = skybox_egress::pr_create(&plan)
-        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-    if !created.success() {
-        return Err(Refusal::refused(format!("gh pr create failed: {}", created.detail())).into());
-    }
-    let combined = format!("{}\n{}", created.stdout, created.stderr);
-    let url = combined
-        .lines()
-        .rev()
-        .find_map(skybox_policy::find_pull_request_url);
-    match url {
-        Some(url) => {
-            record_pr(context, &plan, &url);
-            Ok(json!({"url": url}))
-        }
-        None => Err(Refusal::refused("gh pr create did not print a pull-request URL").into()),
-    }
-}
-
-/// The SHA of `branch` in a `git ls-remote --heads` listing, if present.
-fn remote_head(listing: &Output, branch: &str) -> Option<String> {
-    let reference = format!("refs/heads/{branch}");
-    listing.stdout.lines().find_map(|line| {
-        let (sha, name) = line.split_once('\t')?;
-        (name == reference).then(|| sha.trim().to_owned())
-    })
-}
-
-/// An open PR whose head is the requested branch and whose number the human
-/// granted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GrantedPr {
-    number: u64,
-    base: String,
-}
-
-/// Resolve a branch to a granted open PR. The PR's base is authoritative when
-/// the caller omitted `base`; if the caller named one, it must match.
-fn granted_pr(
-    context: &Context,
-    remote: &GithubSshRemote,
-    branch: &str,
-    requested_base: Option<&str>,
-) -> Result<Option<GrantedPr>, CapabilityError> {
-    let Some(state) = context.provenance.as_ref() else {
-        return Ok(None);
-    };
-    let output = skybox_egress::pr_list_head(remote, branch)
-        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-    if !output.success() {
-        return Err(Refusal::refused(format!(
-            "could not read the pull requests for this branch: {}",
-            output.detail()
-        ))
-        .into());
-    }
-    let rows: Value = serde_json::from_str(&output.stdout)
-        .map_err(|_| Refusal::refused("gh pr list did not return JSON"))?;
-    let mut granted = Vec::new();
-    for row in rows.as_array().into_iter().flatten() {
-        let (Some(number), Some(base)) = (
-            row.get("number").and_then(Value::as_u64),
-            row.get("baseRefName").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        if row.get("isCrossRepository").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        if state.is_allowed(&remote.owner, &remote.repo, number) {
-            granted.push(GrantedPr {
-                number,
-                base: base.to_owned(),
-            });
-        }
-    }
-    if granted.is_empty() {
-        return Ok(None);
-    }
-
-    if let Some(requested) = requested_base {
-        if let Some(pr) = granted.iter().find(|pr| pr.base.as_str() == requested) {
-            return Ok(Some(pr.clone()));
-        }
-        let bases = granted
-            .iter()
-            .map(|pr| pr.base.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Refusal::refused(format!(
-            "the granted pull request targets {bases}; pass one of those as base"
-        ))
-        .into());
-    }
-
-    let mut bases: Vec<&str> = granted.iter().map(|pr| pr.base.as_str()).collect();
-    bases.sort_unstable();
-    bases.dedup();
-    if bases.len() == 1 {
-        Ok(Some(granted.remove(0)))
-    } else {
-        Err(Refusal::refused(format!(
-            "several granted pull requests for this branch target different bases ({}); pass base",
-            bases.join(", ")
-        ))
-        .into())
-    }
-}
-
-/// Remember the commit the bridge pushed for this branch, preserving the PR
-/// fields an earlier call recorded. A failed write fails safe: the next update
-/// sees a stale record and refuses rather than rewriting an unproven branch.
-fn write_push_record(context: &Context, plan: &OpenPrPlan) {
-    let Some(state) = context.provenance.as_ref() else {
-        return;
-    };
-    let existing = state.read_push(&plan.remote.owner, &plan.remote.repo, &plan.branch);
-    let record = PushRecord {
-        owner: plan.remote.owner.clone(),
-        repo: plan.remote.repo.clone(),
-        branch: plan.branch.clone(),
-        sha: plan.commit.clone(),
-        number: existing.as_ref().and_then(|record| record.number),
-        base: Some(plan.base.clone()),
-        url: existing.and_then(|record| record.url),
-    };
-    let _ = state.write_push(&record);
-}
-
-/// Record the PR the bridge created or found, so `edit_pr` can recognize it.
-fn record_pr(context: &Context, plan: &OpenPrPlan, url: &str) {
-    let Some(state) = context.provenance.as_ref() else {
-        return;
-    };
-    let Some(number) = pull_request_number(url) else {
-        return;
-    };
-    let record = PrRecord {
-        owner: plan.remote.owner.clone(),
-        repo: plan.remote.repo.clone(),
-        number,
-        head: plan.branch.clone(),
-        base: plan.base.clone(),
-        url: url.to_owned(),
-    };
-    let _ = state.write_pr(&record);
-
-    if let Some(mut push) = state.read_push(&plan.remote.owner, &plan.remote.repo, &plan.branch) {
-        push.number = Some(number);
-        push.base = Some(plan.base.clone());
-        push.url = Some(url.to_owned());
-        let _ = state.write_push(&push);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// `edit_pr`
-
-fn edit_pr(context: &Context, arguments: &Value) -> Result<Value, CapabilityError> {
-    let Some(arguments) = arguments.as_object() else {
-        return Err(Refusal::refused("arguments must be an object").into());
-    };
-    reject_unknown(arguments, &["repo", "number", "title", "body", "base"])?;
-
-    let repo = repo_argument(arguments)?;
-    let number = parse_pr_number(arguments.get("number").unwrap_or(&Value::Null))?;
-    let title = match arguments.get("title") {
-        Some(value) => {
-            let title = text_value(value, "title", MAX_TITLE)?;
-            check_title(&title)?;
-            Some(title)
-        }
-        None => None,
-    };
-    let body = match arguments.get("body") {
-        Some(value) => Some(text_value(value, "body", MAX_BODY)?),
-        None => None,
-    };
-    let base = match arguments.get("base") {
-        Some(value) => Some(text_value(value, "base", MAX_BRANCH)?),
-        None => None,
-    };
-    require_edit_field(title.is_some(), body.is_some(), base.is_some())?;
-
-    let resolved = resolve_recorded(context, &repo)?;
-    let remote = parse_github_remote(&resolved.recorded)?;
-
-    // The base probe runs `git`, so use the same git-identity checks as
-    // `open_pr`: the repository storage must be inside the export. The edit
-    // itself is `gh pr edit --repo <recorded slug>`, never a git write.
-    let top_raw = git_out(&resolved.source, &["rev-parse", "--show-toplevel"])?;
-    let top_path = Path::new(&top_raw);
-    let common_raw = git_out(
-        top_path,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let gitdir_raw = git_out(
-        top_path,
-        &["rev-parse", "--path-format=absolute", "--git-dir"],
-    )?;
-    let top = check_git_identity(
-        top_path,
-        Path::new(&common_raw),
-        Path::new(&gitdir_raw),
-        &resolved.allowed,
-    )?;
-    // Reject a repo-local `url.*` rewrite so the `ls-remote` probe cannot be
-    // pointed somewhere else.
-    reject_local_url_rewrites(&trusted_url_rewrites(&top)?, &effective_url_rewrites(&top)?)?;
-    let current = git_capture(&top, &["config", "--get-all", "remote.origin.url"])?;
-    if !current.success() {
-        return Err(Refusal::refused("the repository has no origin remote").into());
-    }
-    let urls: Vec<&str> = current
-        .stdout
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect();
-    if urls.len() != 1 {
-        return Err(Refusal::refused("the repository has more than one origin URL").into());
-    }
-    if urls[0] != resolved.recorded {
-        return Err(Refusal::refused(
-            "remote.origin.url changed since the session was launched; re-run `skybox`",
-        )
-        .into());
-    }
-    let Some(state) = context.provenance.as_ref() else {
-        return Err(Refusal::refused(
-            "the capability provenance state is unavailable; restart `skybox --bridge`",
-        )
-        .into());
-    };
-
-    // Provenance: a PR the bridge opened, or one the human explicitly granted.
-    // The number alone is not enough; the repository comes from the recorded
-    // remote, so the grant cannot be pointed at another repository.
-    let record = state.read_pr(&remote.owner, &remote.repo, number);
-    let allowed = state.is_allowed(&remote.owner, &remote.repo, number);
-    if record.is_none() && !allowed {
-        return Err(Refusal::refused(format!(
-            "pull request #{number} was not opened by the bridge; the human can allow it \
-             with `skybox allow-pr {number}`"
-        ))
-        .into());
-    }
-
-    let viewed = skybox_egress::pr_view(&remote, number)
-        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-    if !viewed.success() {
-        return Err(Refusal::refused(format!("gh pr view failed: {}", viewed.detail())).into());
-    }
-    let info: Value = serde_json::from_str(&viewed.stdout)
-        .map_err(|_| Refusal::refused("gh pr view did not return JSON"))?;
-    let state_name = info
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if state_name != "OPEN" {
-        return Err(Refusal::refused("pull request is not open").into());
-    }
-    if info.get("isCrossRepository").and_then(Value::as_bool) == Some(true) {
-        return Err(Refusal::refused(
-            "pull request comes from a fork; the bridge only edits same-repository pull requests",
-        )
-        .into());
-    }
-    let head = info
-        .get("headRefName")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Refusal::refused("gh pr view did not return a head branch"))?
-        .to_owned();
-    let url = info
-        .get("url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Refusal::refused("gh pr view did not return a URL"))?;
-    if !is_pull_request_url(url) {
-        return Err(Refusal::refused("gh pr view returned an invalid pull-request URL").into());
-    }
-    if let Some(record) = &record {
-        if record.head != head {
-            return Err(Refusal::refused(
-                "the pull request head changed since the bridge opened it",
-            )
-            .into());
-        }
-    }
-
-    if let Some(base) = &base {
-        let ref_check = match skybox_egress::git(
-            &top,
-            &["check-ref-format", "--branch", base.as_str()],
-            None,
-            CHECK_REF_TIMEOUT,
-        ) {
-            Ok(output) => output.success(),
-            Err(err) => return Err(Refusal::refused(err.to_string()).into()),
-        };
-        validate_base_with_ref_check(base, &head, ref_check)?;
-        let listing = skybox_egress::ls_remote_branch_at(&top, &remote, base)
-            .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-        if !listing.success() {
-            return Err(Refusal::refused(format!(
-                "could not read the remote: {}",
-                listing.detail()
-            ))
-            .into());
-        }
-        if remote_head(&listing, base).is_none() {
-            return Err(Refusal::refused(format!(
-                "base branch does not exist on the remote: {base}"
-            ))
-            .into());
-        }
-    }
-
-    let plan = UpdatePrPlan {
-        remote,
-        number,
-        title,
-        body,
-        base,
-    };
-    let edited = skybox_egress::pr_edit(&plan)
-        .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
-    if !edited.success() {
-        return Err(Refusal::refused(format!("gh pr edit failed: {}", edited.detail())).into());
-    }
-
-    if let Some(mut record) = record {
-        if let Some(base) = &plan.base {
-            record.base = base.clone();
-        }
-        record.url = url.to_owned();
-        let _ = state.write_pr(&record);
-    }
-    Ok(json!({"number": number, "url": url}))
 }
 
 // ---------------------------------------------------------------------------
@@ -1849,36 +1148,13 @@ fn create_issue(context: &Context, arguments: &Value) -> Result<Value, Capabilit
     }
 }
 
-/// The remote's default branch, from `git ls-remote --symref <remote> HEAD`.
-/// The local `origin/HEAD` is inside the export and therefore agent-writable;
-/// "never push the default branch" needs the remote's answer.
-fn remote_default_branch(top: &Path, remote: &GithubSshRemote) -> Result<String, Refusal> {
-    let output = skybox_egress::ls_remote_default(top, remote)
-        .map_err(|err| Refusal::refused(err.to_string()))?;
-    if !output.success() {
-        return Err(Refusal::refused(format!(
-            "could not read the remote: {}",
-            output.detail()
-        )));
-    }
-    output
-        .stdout
-        .lines()
-        .find_map(|line| {
-            let rest = line.strip_prefix("ref: refs/heads/")?;
-            let (name, target) = rest.split_once('\t')?;
-            (target.trim() == "HEAD" && branch_name_is_safe(name)).then(|| name.to_owned())
-        })
-        .ok_or_else(|| Refusal::refused("could not determine the remote default branch"))
-}
-
-fn trusted_url_rewrites(top: &Path) -> Result<Vec<(String, String)>, Refusal> {
+pub(crate) fn trusted_url_rewrites(top: &Path) -> Result<Vec<(String, String)>, Refusal> {
     let mut pairs = config_pairs(top, &["--global"])?;
     pairs.extend(config_pairs(top, &["--system"])?);
     Ok(pairs)
 }
 
-fn effective_url_rewrites(top: &Path) -> Result<Vec<(String, String)>, Refusal> {
+pub(crate) fn effective_url_rewrites(top: &Path) -> Result<Vec<(String, String)>, Refusal> {
     config_pairs(top, &[])
 }
 
@@ -1894,12 +1170,12 @@ fn config_pairs(top: &Path, scope: &[&str]) -> Result<Vec<(String, String)>, Ref
     }
 }
 
-fn git_capture(cwd: &Path, args: &[&str]) -> Result<Output, Refusal> {
+pub(crate) fn git_capture(cwd: &Path, args: &[&str]) -> Result<Output, Refusal> {
     skybox_egress::git(cwd, args, None, GIT_TIMEOUT)
         .map_err(|err| Refusal::refused(err.to_string()))
 }
 
-fn git_out(cwd: &Path, args: &[&str]) -> Result<String, Refusal> {
+pub(crate) fn git_out(cwd: &Path, args: &[&str]) -> Result<String, Refusal> {
     let output = git_capture(cwd, args)?;
     if !output.success() {
         let detail = output.detail();
@@ -1917,6 +1193,7 @@ fn git_out(cwd: &Path, args: &[&str]) -> Result<String, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skybox_state::{PrRecord, PushRecord};
     use std::cell::Cell;
     use std::fs::OpenOptions;
 
@@ -3281,7 +2558,7 @@ git)
         *"--show-toplevel"*) printf '%s\n' "$FAKE_BRIDGE_TOP" ;;
         *"--git-common-dir"*) printf '%s\n' "$FAKE_BRIDGE_GITDIR" ;;
         *"--git-dir"*) printf '%s\n' "$FAKE_BRIDGE_GITDIR" ;;
-        *"symbolic-ref"*) printf 'origin/main\n' ;;
+        *"symbolic-ref"*) printf '%s\n' "${FAKE_BRIDGE_SYMBOLIC:-origin/main}" ;;
         *"check-ref-format"*) exit 0 ;;
         *"config --get-all remote.origin.url"*) printf '%s\n' "$FAKE_BRIDGE_REMOTE" ;;
         *"get-regexp"*) exit 1 ;;
@@ -3292,12 +2569,19 @@ git)
         *"ls-remote"*)
             case "$args" in
                 *"--symref"*) printf 'ref: refs/heads/%s\tHEAD\n' "${FAKE_BRIDGE_DEFAULT:-main}" ;;
-                *"refs/heads/$FAKE_BRIDGE_BASE"*)
-                    if [ -n "$FAKE_BRIDGE_BASE" ]; then
-                        printf '%s\trefs/heads/%s\n' "${FAKE_BRIDGE_REMOTE_COMMIT:-$FAKE_BRIDGE_COMMIT}" "$FAKE_BRIDGE_BASE"
-                    fi
-                    ;;
             esac
+            if [ -n "$FAKE_BRIDGE_BASE" ]; then
+                case "$args" in
+                    *"refs/heads/$FAKE_BRIDGE_BASE"*)
+                        printf '%s\trefs/heads/%s\n' "${FAKE_BRIDGE_REMOTE_COMMIT:-$FAKE_BRIDGE_COMMIT}" "$FAKE_BRIDGE_BASE" ;;
+                esac
+            fi
+            if [ -n "$FAKE_BRIDGE_BASE2" ]; then
+                case "$args" in
+                    *"refs/heads/$FAKE_BRIDGE_BASE2"*)
+                        printf '%s\trefs/heads/%s\n' "$FAKE_BRIDGE_COMMIT" "$FAKE_BRIDGE_BASE2" ;;
+                esac
+            fi
             exit 0 ;;
         *"push"*)
             if [ -n "$FAKE_BRIDGE_PUSHED" ]; then touch "$FAKE_BRIDGE_PUSHED"; fi
@@ -3314,7 +2598,14 @@ gh)
                 *) printf '%s\n' "${FAKE_BRIDGE_PR_LIST_OPEN:-[]}" ;;
             esac ;;
         *"pr view"*) printf '%s\n' "${FAKE_BRIDGE_PR_VIEW:-}" ;;
-        *"pr edit"*) exit 0 ;;
+        *"pr edit"*)
+            if [ -n "$FAKE_BRIDGE_GH_LOG" ]; then
+                printf '%s\n' "$args" > "$FAKE_BRIDGE_GH_LOG"
+            fi
+            if [ -n "$FAKE_BRIDGE_GH_STDIN" ]; then
+                cat > "$FAKE_BRIDGE_GH_STDIN"
+            fi
+            exit 0 ;;
         *"pr create"*) printf '%s\n' "$FAKE_BRIDGE_URL" ;;
         *"issue list"*) printf '%s\n' "${FAKE_BRIDGE_ISSUES:-[]}" ;;
         *"issue view"*) printf '%s\n' "$FAKE_BRIDGE_ISSUE" ;;
@@ -3637,6 +2928,11 @@ esac
         write_fake_tools(&bin);
         let mut values = fake_git_env(&fixture);
         values.push(("FAKE_BRIDGE_DEFAULT", OsString::from("main")));
+        // A tampered local origin/HEAD must not change the answer.
+        values.push((
+            "FAKE_BRIDGE_SYMBOLIC",
+            OsString::from("origin/topic/feature"),
+        ));
         let fake = FakePath::install(&bin, values);
         let mut log = Vec::new();
         let request = tool_call(
@@ -3670,8 +2966,6 @@ esac
                 repo: "repo".to_owned(),
                 number: 42,
                 head: "feat/thing".to_owned(),
-                base: "main".to_owned(),
-                url: FAKE_URL.to_owned(),
             })
             .unwrap();
         fixture.context.provenance = Some(state);
@@ -3747,7 +3041,11 @@ esac
             ("FAKE_BRIDGE_COMMIT", OsString::from(LOCAL_SHA)),
             ("FAKE_BRIDGE_REMOTE_COMMIT", OsString::from(REMOTE_SHA)),
             ("FAKE_BRIDGE_BASE", OsString::from("topic/thing")),
-            ("FAKE_BRIDGE_PR_LIST_HEAD", OsString::from(granted.to_string())),
+            ("FAKE_BRIDGE_BASE2", OsString::from("main")),
+            (
+                "FAKE_BRIDGE_PR_LIST_HEAD",
+                OsString::from(granted.to_string()),
+            ),
             ("FAKE_BRIDGE_PR_LIST_OPEN", OsString::from(open.to_string())),
             ("FAKE_BRIDGE_PUSHED", pushed_marker.clone().into_os_string()),
         ]);
@@ -3798,9 +3096,6 @@ esac
                 repo: "repo".to_owned(),
                 branch: "feat/thing".to_owned(),
                 sha: REMOTE_SHA.to_owned(),
-                number: None,
-                base: None,
-                url: None,
             })
             .unwrap();
         fixture.context.provenance = Some(state);
@@ -3837,7 +3132,10 @@ esac
         assert!(pushed_marker.exists(), "the owned branch was not pushed");
         let push = observer.read_push("owner", "repo", "feat/thing").unwrap();
         assert_eq!(push.sha, LOCAL_SHA);
-        assert_eq!(push.url.as_deref(), Some(FAKE_URL));
+        assert_eq!(
+            observer.read_pr("owner", "repo", 42).unwrap().head,
+            "feat/thing"
+        );
 
         // The fake remote still points at the old recorded commit while the
         // record now names the local commit, so the next call is unproven.
@@ -3849,5 +3147,325 @@ esac
             .as_str()
             .unwrap()
             .contains("different commit"));
+    }
+
+    #[test]
+    fn edit_pr_granted_edit_uses_stdin_and_does_not_record_the_pr() {
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let state_path = fixture.base.join("provenance");
+        let state = State::open_or_create(&state_path).unwrap();
+        state
+            .write_allow(&skybox_state::AllowRecord {
+                owner: "owner".to_owned(),
+                repo: "repo".to_owned(),
+                number: 42,
+            })
+            .unwrap();
+        fixture.context.provenance = Some(state);
+        let observer = State::open_or_create(&state_path).unwrap();
+        let view = json!({
+            "number": 42,
+            "url": FAKE_URL,
+            "state": "OPEN",
+            "headRefName": "topic/thing",
+            "baseRefName": "main",
+            "isCrossRepository": false,
+        });
+        let log_path = fixture.base.join("gh-args");
+        let stdin_path = fixture.base.join("gh-stdin");
+        let mut values = fake_git_env(&fixture);
+        values.extend([
+            ("FAKE_BRIDGE_PR_VIEW", OsString::from(view.to_string())),
+            ("FAKE_BRIDGE_GH_LOG", log_path.clone().into_os_string()),
+            ("FAKE_BRIDGE_GH_STDIN", stdin_path.clone().into_os_string()),
+        ]);
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "edit_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "number": 42,
+                "body": "New body\n",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let payload: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["number"], 42);
+        assert_eq!(payload["url"], FAKE_URL);
+        assert!(
+            observer.read_pr("owner", "repo", 42).is_none(),
+            "a granted PR must not become bridge-recorded"
+        );
+        let args = fs::read_to_string(&log_path).unwrap();
+        assert!(args.contains("--body-file -"), "{args}");
+        assert!(!args.contains("New body"), "{args}");
+        assert_eq!(fs::read_to_string(&stdin_path).unwrap(), "New body\n");
+    }
+
+    #[test]
+    fn edit_pr_refuses_closed_fork_unreported_flag_and_changed_head() {
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let state = State::open_or_create(&fixture.base.join("provenance")).unwrap();
+        state
+            .write_pr(&PrRecord {
+                owner: "owner".to_owned(),
+                repo: "repo".to_owned(),
+                number: 42,
+                head: "feat/thing".to_owned(),
+            })
+            .unwrap();
+        fixture.context.provenance = Some(state);
+        let repo = path_text(&fixture.project);
+        let cases = [
+            (
+                json!({
+                    "number": 42,
+                    "url": FAKE_URL,
+                    "state": "CLOSED",
+                    "headRefName": "feat/thing",
+                    "baseRefName": "main",
+                    "isCrossRepository": false,
+                }),
+                "not open",
+            ),
+            (
+                json!({
+                    "number": 42,
+                    "url": FAKE_URL,
+                    "state": "OPEN",
+                    "headRefName": "feat/thing",
+                    "baseRefName": "main",
+                    "isCrossRepository": true,
+                }),
+                "fork",
+            ),
+            (
+                json!({
+                    "number": 42,
+                    "url": FAKE_URL,
+                    "state": "OPEN",
+                    "headRefName": "feat/thing",
+                    "baseRefName": "main",
+                }),
+                "whether the pull request is from a fork",
+            ),
+            (
+                json!({
+                    "number": 41,
+                    "url": FAKE_URL,
+                    "state": "OPEN",
+                    "headRefName": "feat/thing",
+                    "baseRefName": "main",
+                    "isCrossRepository": false,
+                }),
+                "different pull request",
+            ),
+            (
+                json!({
+                    "number": 42,
+                    "url": FAKE_URL,
+                    "state": "OPEN",
+                    "headRefName": "feat/other",
+                    "baseRefName": "main",
+                    "isCrossRepository": false,
+                }),
+                "head changed",
+            ),
+        ];
+        for (view, expected) in cases {
+            let mut values = fake_git_env(&fixture);
+            values.push(("FAKE_BRIDGE_PR_VIEW", OsString::from(view.to_string())));
+            let fake = FakePath::install(&bin, values);
+            let mut log = Vec::new();
+            let request = tool_call(
+                "edit_pr",
+                json!({"repo": repo, "number": 42, "title": "A new title"}),
+            );
+            let response =
+                handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+            drop(fake);
+            assert_eq!(
+                response["result"]["isError"], true,
+                "{expected}: {response}"
+            );
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn edit_pr_refuses_a_missing_base() {
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let state = State::open_or_create(&fixture.base.join("provenance")).unwrap();
+        state
+            .write_pr(&PrRecord {
+                owner: "owner".to_owned(),
+                repo: "repo".to_owned(),
+                number: 42,
+                head: "feat/thing".to_owned(),
+            })
+            .unwrap();
+        fixture.context.provenance = Some(state);
+        let view = json!({
+            "number": 42,
+            "url": FAKE_URL,
+            "state": "OPEN",
+            "headRefName": "feat/thing",
+            "baseRefName": "main",
+            "isCrossRepository": false,
+        });
+        let mut values = fake_git_env(&fixture);
+        values.push(("FAKE_BRIDGE_PR_VIEW", OsString::from(view.to_string())));
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "edit_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "number": 42,
+                "base": "missing",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("base branch does not exist on the remote: missing"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn edit_pr_refuses_missing_fields_unknown_fields_and_missing_provenance() {
+        let mut fixture = BridgeFixture::ready(true);
+        let repo = path_text(&fixture.project);
+        let mut log = Vec::new();
+
+        for (arguments, expected) in [
+            (
+                json!({"repo": repo, "number": 42}),
+                "requires at least one of title, body or base",
+            ),
+            (
+                json!({"repo": repo, "number": 42, "title": "A title", "extra": 1}),
+                "unknown argument(s): extra",
+            ),
+            (
+                json!({"repo": repo, "number": 42, "title": "A title"}),
+                "provenance state is unavailable",
+            ),
+        ] {
+            let request = tool_call("edit_pr", arguments);
+            let response =
+                handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn open_pr_without_provenance_refuses_an_existing_branch_without_pushing() {
+        const REMOTE_SHA: &str = "1111111111111111111111111111111111111111";
+        let mut fixture = BridgeFixture::ready(true);
+        assert!(fixture.context.provenance.is_none());
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let pushed_marker = fixture.base.join("pushed");
+        let mut values = fake_git_env(&fixture);
+        values.extend([
+            ("FAKE_BRIDGE_REMOTE_COMMIT", OsString::from(REMOTE_SHA)),
+            ("FAKE_BRIDGE_BASE", OsString::from("feat/thing")),
+            ("FAKE_BRIDGE_PUSHED", pushed_marker.clone().into_os_string()),
+        ]);
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "open_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "branch": "feat/thing",
+                "title": "A title",
+                "body": "A body\n",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("not pushed by the bridge"), "{text}");
+        assert!(!pushed_marker.exists(), "an unproven branch was pushed");
+    }
+
+    #[test]
+    fn a_granted_branch_refuses_a_base_missing_on_the_remote_without_pushing() {
+        const REMOTE_SHA: &str = "1111111111111111111111111111111111111111";
+        const LOCAL_SHA: &str = "2222222222222222222222222222222222222222";
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let state = State::open_or_create(&fixture.base.join("provenance")).unwrap();
+        state
+            .write_allow(&skybox_state::AllowRecord {
+                owner: "owner".to_owned(),
+                repo: "repo".to_owned(),
+                number: 42,
+            })
+            .unwrap();
+        fixture.context.provenance = Some(state);
+        let granted = json!([{
+            "number": 42,
+            "headRefName": "topic/thing",
+            "baseRefName": "main",
+            "isCrossRepository": false,
+        }]);
+        let pushed_marker = fixture.base.join("pushed");
+        let mut values = fake_git_env(&fixture);
+        values.extend([
+            ("FAKE_BRIDGE_COMMIT", OsString::from(LOCAL_SHA)),
+            ("FAKE_BRIDGE_REMOTE_COMMIT", OsString::from(REMOTE_SHA)),
+            ("FAKE_BRIDGE_BASE", OsString::from("topic/thing")),
+            (
+                "FAKE_BRIDGE_PR_LIST_HEAD",
+                OsString::from(granted.to_string()),
+            ),
+            ("FAKE_BRIDGE_PUSHED", pushed_marker.clone().into_os_string()),
+        ]);
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "open_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "branch": "topic/thing",
+                "title": "A title",
+                "body": "A body\n",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("base branch does not exist on the remote: main"),
+            "{text}"
+        );
+        assert!(!pushed_marker.exists());
     }
 }

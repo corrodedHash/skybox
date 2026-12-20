@@ -52,18 +52,23 @@ Add `crates/skybox-state` with no process or network I/O. Records live under
 `$XDG_STATE_HOME/skybox` (default `~/.local/state/skybox`), beside the existing
 `sessions/<session-id>/` tree:
 
-- `push/<owner>/<repo>/<sha256(branch)>.json` — last bridge-pushed commit and
-  optional PR number/base/url;
-- `pr/<owner>/<repo>/<number>.json` — PRs the bridge opened/found;
+- `push/<owner>/<repo>/<sha256(branch)>.json` — the last bridge-pushed
+  commit SHA;
+- `pr/<owner>/<repo>/<number>.json` — the head branch of a PR the bridge
+  opened;
 - `allow/<owner>/<repo>/<number>.json` — explicit human grants.
 
 Directories are `0700` and files `0600`; the root must be owned by the bridge
 user, opened with `O_NOFOLLOW`, and writes are atomic temp-file + rename.
 `lock_push` takes an exclusive `flock` per branch so `open_pr`'s
-read-ls-remote-push-write sequence is serialized. Names are validated
-(owner/repo safely bounded; branch stored hashed rather than as a path);
-records are re-parsed and key-matched on read so a corrupt/misplaced file fails
-closed. `list_allow` scans only the allow tree and returns sorted records.
+probe-push-record sequence is serialized. Names are validated (owner/repo
+safely bounded; branch stored hashed rather than as a path); records are
+re-parsed, key-matched, and fully validated on read so a corrupt/misplaced file
+fails closed. All state operations, including `list_allow`, are relative to
+opened directory fds with `O_NOFOLLOW`; `list_allow` scans only the allow tree,
+reports corrupt entries as errors, and returns sorted records. The crate also
+owns the shared host-side origin-snapshot reader used by the bridge and CLI,
+so both apply the same symlink, regular-file, and recorded-source checks.
 
 Keeping provenance outside `sessions/<session-id>/` makes it
 repository/PR-scoped and durable: `skybox unmount` preserves state and `skybox
@@ -78,15 +83,16 @@ directory containing `record.json`, `origins/`, `audit.log`, and bridge
 files. Overloading that name in the old branch would collide. Add a distinct
 optional `--provenance-dir <path>` flag (falling back to
 `skybox_state::default_dir()` from the environment when omitted). The launcher
-passes `Paths::state_home.join("skybox")` explicitly when starting a session
-bridge; tests can pass a temp directory.
+passes `Paths::provenance_root()` (`$XDG_STATE_HOME/skybox`) explicitly when
+starting a session bridge; tests can pass a temp directory.
 
-If the provenance directory is absent, unreadable, not owned by the user, or
+If the provenance directory is missing, unreadable, not owned by the user, or
 corrupt/unopenable, the bridge logs a warning and runs with provenance disabled:
 new-branch `open_pr` and the issue verbs still work; updating an existing
-branch and `edit_pr` are refused. A failed push/PR record write also fails
-safe—the next update sees a stale recorded SHA and refuses rather than adopting
-a branch.
+branch and `edit_pr` are refused. The bridge never creates the provenance
+directory itself (`State::open`, not `open_or_create`); the launcher and
+`skybox allow-pr` do. A failed push/PR record write also fails safe—the next
+update sees a stale recorded SHA and refuses rather than adopting a branch.
 
 ### 3. `open_pr` update rules and the grant gate
 
@@ -94,33 +100,41 @@ The `open_pr` flow keeps the 2.0 order where possible: resolve `repo` via the
 fresh session record and recorded origin; check git identity/url rewrites;
 authenticate `gh`; resolve local ref/commit. It then:
 
-1. Reads the default branch from the recorded remote with
+1. Checks `check-ref-format --branch <branch>` and full lexical branch syntax
+   before any remote probe uses the branch. The agent-prefix rule is applied
+   later after a grant can exempt the branch.
+2. Reads the default branch from the recorded remote with
    `git ls-remote --symref <remote-url> HEAD` and validates the symbolic result
    (`branch_name_is_safe`), never trusting the agent-writable local
    `refs/remotes/origin/HEAD`. Refuse pushing to the default branch.
-2. Checks `check-ref-format --branch <branch>` before remote probes. Probes the
-   recorded remote for the branch head.
-3. If the branch exists and differs from the recorded pushed SHA, looks up the
-   open same-repository PRs for that head branch with `gh pr list --head
-   <branch> --state open --json number,headRefName,baseRefName,isCrossRepository`
-   and keeps only numbers present in the `allow` state. If an explicit `base`
-   was supplied it must match one granted PR's base; otherwise exactly one
-   distinct granted base is required (ambiguity asks for `base`).
-4. Applies `validate_granted_branch` (no agent-prefix requirement, still
+3. Takes the per-branch push lock, then performs one authoritative
+   `ls-remote` probe of the branch head and one push-record read under that
+   lock. Authority is classified as new, bridge-owned (remote head matches the
+   recorded SHA), granted, or unowned.
+4. For a granted branch, looks up open same-repository PRs for that head branch
+   with `gh pr list --head <branch> --state open --json
+   number,headRefName,baseRefName,isCrossRepository`, requires the returned
+   head to match and `isCrossRepository == false`, and keeps only numbers
+   present in the `allow` state. If an explicit `base` was supplied it must
+   match one granted PR's base; otherwise exactly one distinct granted base is
+   required (ambiguity asks for `base`).
+5. Applies `validate_granted_branch` (no agent-prefix requirement, still
    refuses default branch and `branch == base`) to granted heads; otherwise
    `validate_branch_with_ref_check` requires the usual prefix and base rules.
-   The base (explicit or PR-derived or remote default) is validated normally
-   and an explicit base must exist on the recorded remote before any push.
-5. Holds the per-branch push lock, re-lists the branch and re-reads both the
-   push record and the grant (revocation or a concurrent move between early
-   probe and push must stop the write). If the remote SHA differs from the
-   local commit it pushes only when `record_matches || grant_matches`; the push
-   is always the existing non-force argv-only `skybox_egress::push`. If the
-   branch is new, it pushes as before.
-6. Records the pushed SHA only when the branch is bridge-owned (`record_matches
-   || remote_sha.is_none()`) and never when authority came solely from a grant.
-   PR fields are recorded when the bridge opens/finds the PR; a granted PR that
-   is no longer open refuses creating a duplicate PR.
+   The base (explicit or PR-derived or remote default) is validated normally;
+   an explicit base or a granted PR's base must exist on the recorded remote
+   before any push.
+6. Rechecks the grant immediately before pushing a granted branch. It pushes
+   only when the remote SHA differs from the local commit and authority is
+   bridge-owned or granted; the push is always the existing non-force
+   argv-only `skybox_egress::push`. An unowned existing branch is refused
+   without pushing or creating a PR. If the branch is new, it pushes as before.
+7. Records the pushed SHA only when the branch is bridge-owned (new or recorded
+   SHA match) and never when authority came solely from a grant. A PR record
+   is written when the bridge opens or finds the PR for a bridge-owned branch
+   (or creates it); a granted PR that is no longer open refuses creating a
+   duplicate PR. `open_pr` and `edit_pr` share one validated repository/remote
+   helper and the same expanded remote URL.
 
 ### 4. `edit_pr`: fixed verb with closed fields and provenance
 
@@ -135,12 +149,13 @@ parse the recorded GitHub SSH remote; enforce git identity and reject local
 `url.*` rewrites before remote `ls-remote`; parse number/fields via
 `skybox_policy::{parse_pr_number, require_edit_field, check_title, text_value,
 validate_base_with_ref_check}`. Require either a recorded PR or a matching
-allow grant. Run `gh pr view` and require OPEN state, same repository
-(`isCrossRepository != true`), valid head/url, and (when recorded) unchanged
-head. If `base` is supplied, validate it is not the head and exists on the
-recorded remote with `ls_remote_branch_at`; then run `gh pr edit` with title as
-argv, body via stdin (`--body-file -`), base as argv. Update the stored PR
-record's base/url on success; return `{number, url}`.
+allow grant. Run `gh pr view` and require the returned number to match, OPEN
+state, same repository (`isCrossRepository == false`, refusing missing or
+malformed values), valid head/url, and (when recorded) unchanged head. If
+`base` is supplied, validate it is not the head and exists on the recorded
+remote with `ls_remote_branch_at`; then run `gh pr edit` with title as argv,
+body via stdin (`--body-file -`), base as argv. Return `{number, url}`; the PR
+record stores only owner/repo/number/head, so no post-edit mutation is needed.
 
 ### 5. CLI `skybox allow-pr` uses the 2.0 session model
 
@@ -160,8 +175,10 @@ and the session's `origins/<export-name>` snapshot:
   changes on errors.
 - Malformed numbers, unknown/ambiguous targets, missing session/origin
   snapshots, and corrupt state exit non-zero with a diagnostic. The command
-  needs no Podman/container and works after a prior `skybox` launch created the
-  session record/origin snapshot (even if the bridge is stopped).
+  parses into a typed action (list/grant/remove) so flag conflicts and stray
+  positionals are rejected rather than reinterpreted. The command needs no
+  Podman/container and works after a prior `skybox` launch created the session
+  record/origin snapshot (even if the bridge is stopped).
 
 Bridge startup arguments add `--provenance-dir <Paths::state_home/skybox>` next
 to the existing `--state-dir <session_state_dir>`; update `bridge_launch_args`
@@ -234,9 +251,10 @@ container.
   `push`/`pr`/`allow`. Document that deleting a session leaves repository PR
   provenance/grants until manually removed or revoked.
 - **A granted branch's push authority is only as fresh as the lock-protected
-  grant re-read.** Revocation between an early probe and push is handled by
-  re-reading under the per-branch lock; revocation during an in-flight push
-  cannot undo a completed remote push, same as any remote write.
+  grant check.** The branch probe and grant lookup happen under the per-branch
+  push lock, and the grant is re-read immediately before the push; revocation
+  during an in-flight push cannot undo a completed remote push, same as any
+  remote write.
 - **Bridge runs as the human.** A bug or compromised bridge process has the
   human's authority; keep schemas closed, keep body/title/base argv-safe, and
   keep `skybox-state` small and filesystem-only.

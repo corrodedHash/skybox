@@ -1192,6 +1192,8 @@ mod tests {
             include_str!("grants.rs"),
             include_str!("../../skybox-state/src/lib.rs"),
             include_str!("../../skybox-bridge/src/main.rs"),
+            include_str!("../../skybox-bridge/src/pr.rs"),
+            include_str!("../../skybox-bridge/src/repo.rs"),
             include_str!("../../skybox-mcp/src/main.rs"),
             include_str!("../../skybox-policy/src/lib.rs"),
             include_str!("../../skybox-policy/src/export.rs"),

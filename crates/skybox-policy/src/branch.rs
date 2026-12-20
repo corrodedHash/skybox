@@ -29,6 +29,12 @@ pub fn validate_branch(branch: &str, base: &str) -> Result<(), Refusal> {
     validate_branch_checks(branch, base, None)
 }
 
+/// Validate a branch's lexical and `git check-ref-format` syntax, without the
+/// base or agent-prefix rules. Remote probes use this before resolving a grant.
+pub fn validate_branch_syntax(branch: &str, ref_format_ok: bool) -> Result<(), Refusal> {
+    check_branch_name(branch, Some(ref_format_ok))
+}
+
 /// Validate a branch, including the bridge's `git check-ref-format --branch`
 /// result. `ref_format_ok == false` keeps the Python message.
 pub fn validate_branch_with_ref_check(
@@ -39,20 +45,22 @@ pub fn validate_branch_with_ref_check(
     validate_branch_checks(branch, base, Some(ref_format_ok))
 }
 
+fn check_branch_name(branch: &str, ref_format_ok: Option<bool>) -> Result<(), Refusal> {
+    if branch.chars().count() > MAX_BRANCH {
+        return Err(Refusal::refused("branch is too long"));
+    }
+    if !branch_name_is_safe(branch) || ref_format_ok == Some(false) {
+        return Err(invalid_branch(branch));
+    }
+    Ok(())
+}
+
 fn validate_branch_checks(
     branch: &str,
     base: &str,
     ref_format_ok: Option<bool>,
 ) -> Result<(), Refusal> {
-    if branch.chars().count() > MAX_BRANCH {
-        return Err(Refusal::refused("branch is too long"));
-    }
-    if !branch_name_is_safe(branch) {
-        return Err(invalid_branch(branch));
-    }
-    if ref_format_ok == Some(false) {
-        return Err(invalid_branch(branch));
-    }
+    check_branch_name(branch, ref_format_ok)?;
     if branch == base {
         return Err(Refusal::refused(
             "refusing to open a PR from the default branch",
@@ -88,12 +96,7 @@ pub fn validate_granted_branch(
     default_branch: &str,
     ref_format_ok: bool,
 ) -> Result<(), Refusal> {
-    if branch.chars().count() > MAX_BRANCH {
-        return Err(Refusal::refused("branch is too long"));
-    }
-    if !branch_name_is_safe(branch) || !ref_format_ok {
-        return Err(invalid_branch(branch));
-    }
+    check_branch_name(branch, Some(ref_format_ok))?;
     if branch == base {
         return Err(Refusal::refused(
             "a pull request cannot target its own branch",
@@ -261,6 +264,9 @@ mod tests {
     fn uses_the_git_ref_check_result() {
         let refusal = validate_branch_with_ref_check("feat/ok", "main", false).unwrap_err();
         assert!(refusal.message.starts_with("invalid branch name:"));
+        let refusal = validate_branch_syntax("feat/ok", false).unwrap_err();
+        assert!(refusal.message.starts_with("invalid branch name:"));
+        validate_branch_syntax("topic/no-prefix", true).unwrap();
     }
 
     #[test]

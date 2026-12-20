@@ -25,7 +25,8 @@ pub mod text;
 
 pub use branch::{
     branch_name_is_safe, choose_default_branch, validate_base, validate_base_with_ref_check,
-    validate_branch, validate_branch_with_ref_check, validate_granted_branch,
+    validate_branch, validate_branch_syntax, validate_branch_with_ref_check,
+    validate_granted_branch,
 };
 pub use export::{
     check_git_identity, normalize_path, path_is_under, repos_under, resolve_export, ResolvedExport,
