@@ -17,11 +17,11 @@ use std::process::{Command, ExitStatus, Stdio};
 use serde_json::Value;
 
 use crate::config::Config;
+use crate::install;
 use crate::paths::parse_absolute_path;
 
 pub const BUILTIN_DEFAULT: &str = "default";
 pub const BUILTIN_IMAGES: &[&str] = &[BUILTIN_DEFAULT];
-pub const DEFAULT_IMAGES_DIR: &str = "/usr/share/skybox/images";
 const BASE_DIRECTIVE_PREFIX: &str = "skybox-base:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,11 +62,17 @@ impl BaseProfile {
     }
 }
 
-pub fn images_dir() -> PathBuf {
-    env::var_os("SKYBOX_IMAGES_DIR")
+fn images_dir_from(value: Option<OsString>) -> PathBuf {
+    value
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGES_DIR))
+        .unwrap_or_else(|| install::layout().images_dir())
+}
+
+/// Built-in image definitions directory from the compiled install layout;
+/// `SKYBOX_IMAGES_DIR` is a test/developer override.
+pub fn images_dir() -> PathBuf {
+    images_dir_from(env::var_os("SKYBOX_IMAGES_DIR"))
 }
 
 /// Local tag for built-in and user Containerfile images. Version-tagged so a
@@ -628,6 +634,17 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn images_dir_defaults_to_the_compiled_layout_and_accepts_override() {
+        let default = install::layout().images_dir();
+        assert_eq!(images_dir_from(None), default);
+        assert_eq!(images_dir_from(Some(OsString::from(""))), default);
+        assert_eq!(
+            images_dir_from(Some(OsString::from("/tmp/dev-images"))),
+            PathBuf::from("/tmp/dev-images")
+        );
     }
 
     #[test]

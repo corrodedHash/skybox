@@ -16,18 +16,24 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process, Pid, Signal};
 
+use crate::install;
 use crate::paths::Paths;
 use crate::podman::{find_in_path, is_executable};
 use crate::session::{ensure_private_dir, validate_export_name};
 
-pub const DEFAULT_BRIDGE: &str = "/usr/bin/skybox-bridge";
 pub const BRIDGE_SOCKET_NAME: &str = "bridge.sock";
 
-pub fn bridge_binary() -> PathBuf {
-    std::env::var_os("SKYBOX_BRIDGE")
+fn bridge_binary_from(value: Option<OsString>) -> PathBuf {
+    value
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_BRIDGE))
+        .unwrap_or_else(|| install::layout().skybox_bridge_binary())
+}
+
+/// Resolve `skybox-bridge` from the compiled install layout. `SKYBOX_BRIDGE`
+/// is a developer/test override, not user configuration.
+pub fn bridge_binary() -> PathBuf {
+    bridge_binary_from(std::env::var_os("SKYBOX_BRIDGE"))
 }
 
 pub fn bridge_socket_path(paths: &Paths, session_id: &str) -> PathBuf {
@@ -320,6 +326,17 @@ mod tests {
             config_home: temp.path().join("config"),
             runtime_home: temp.path().join("run"),
         }
+    }
+
+    #[test]
+    fn bridge_binary_defaults_to_the_compiled_layout_and_accepts_override() {
+        let default = install::layout().skybox_bridge_binary();
+        assert_eq!(bridge_binary_from(None), default);
+        assert_eq!(bridge_binary_from(Some(OsString::from(""))), default);
+        assert_eq!(
+            bridge_binary_from(Some(OsString::from("/tmp/dev-bridge"))),
+            PathBuf::from("/tmp/dev-bridge")
+        );
     }
 
     #[test]

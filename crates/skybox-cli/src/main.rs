@@ -13,6 +13,7 @@ mod agent;
 mod bridge;
 mod config;
 mod images;
+mod install;
 mod paths;
 mod podman;
 mod preflight;
@@ -30,8 +31,6 @@ use paths::{canonical_project, session_id, validate_project_path, Paths};
 use podman::{ContainerSpec, SharedLayer};
 use session::{BridgeState, SessionRecord};
 use skybox_types::session::{exports_descriptor, ExportEntry};
-
-const DEFAULT_VM: &str = "/usr/bin/skybox-vm";
 
 fn main() {
     let code = match run() {
@@ -189,7 +188,7 @@ fn is_vm_command(args: &[OsString]) -> bool {
 fn vm_binary_from(value: Option<OsString>) -> PathBuf {
     value
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_VM))
+        .unwrap_or_else(|| install::layout().skybox_vm_binary())
 }
 
 fn vm_binary_from_env(value: Option<OsString>) -> PathBuf {
@@ -1056,15 +1055,13 @@ mod tests {
 
     #[test]
     fn vm_binary_defaults_to_the_packaged_path() {
-        assert_eq!(vm_binary_from(None), PathBuf::from("/usr/bin/skybox-vm"));
+        let default = install::layout().skybox_vm_binary();
+        assert_eq!(vm_binary_from(None), default);
         assert_eq!(
             vm_binary_from(Some(OsString::from("/tmp/dev-vm"))),
             PathBuf::from("/tmp/dev-vm")
         );
-        assert_eq!(
-            vm_binary_from_env(Some(OsString::from(""))),
-            PathBuf::from("/usr/bin/skybox-vm")
-        );
+        assert_eq!(vm_binary_from_env(Some(OsString::from(""))), default);
         assert_eq!(
             vm_binary_from_env(Some(OsString::from("/tmp/dev-vm"))),
             PathBuf::from("/tmp/dev-vm")
@@ -1120,6 +1117,7 @@ mod tests {
             include_str!("paths.rs"),
             include_str!("config.rs"),
             include_str!("images.rs"),
+            include_str!("install.rs"),
             include_str!("session.rs"),
             include_str!("preflight.rs"),
             include_str!("podman.rs"),

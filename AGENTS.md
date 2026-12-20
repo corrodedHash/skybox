@@ -45,10 +45,12 @@ change's design says otherwise).
 
 - The boundary is rootless Podman namespaces + explicit bind mounts + the
   human-owned bridge, **not** systemd/OS-user hardening. Generate the mount list
-  in one place and never add host home, SSH, credential, `/usr` directory, or
-  toolchain mounts. The sole host `/usr` mount is the validated single
-  read-only `/usr/bin/skybox-mcp` file at `/usr/local/bin/skybox-mcp`. → D1
-  superseded
+  in one place and never add host home, SSH, credential, host `/usr` or prefix
+  directories, or toolchain mounts. The sole host system-prefix mount is the
+  validated single read-only `skybox-mcp` executable file at
+  `/usr/local/bin/skybox-mcp` (`/usr/bin/skybox-mcp` under the default `/usr`
+  prefix, otherwise `$prefix/bin/skybox-mcp` from the compiled `SKYBOX_PREFIX`).
+  → D1 superseded
 - Run rootless Podman only: one persistent container per session with
   `--userns=keep-id:uid=1000,gid=1000`, `--cap-drop=all`,
   `--security-opt=no-new-privileges`, `--pids-limit=2048`, and a private tmpfs
@@ -149,9 +151,11 @@ change's design says otherwise).
   scaffolding and OpenCode; the built-in `default` extends `arch-1` with
   `github-cli`/`ripgrep`. `skybox-mcp` is not baked into base/default/user
   images or required in user Containerfile contexts: the launcher validates the
-  statically linked host `/usr/bin/skybox-mcp` (`SKYBOX_MCP` dev/test override)
-  and mounts it read-only at `/usr/local/bin/skybox-mcp` in every persistent and
-  one-off container. Local tags are `localhost/skybox/<name>:<version>` and
+  statically linked host `skybox-mcp` executable (installed under the compiled
+  install prefix, `/usr/bin/skybox-mcp` by default; `SKYBOX_MCP` dev/test
+  override) and mounts it read-only at `/usr/local/bin/skybox-mcp` in every
+  persistent and one-off container. Local tags are
+  `localhost/skybox/<name>:<version>` and
   `localhost/skybox-base/<profile>:<version>` (`2.2.0` in this release); no
   baked credentials; failures refuse before project/session state changes.
 - No host toolchain mounts and no runtime system package installation (non-root,
@@ -166,8 +170,10 @@ change's design says otherwise).
 - The product version lives in the root `Cargo.toml`; `packaging/PKGBUILD`
   derives `pkgver` from it and owns only `pkgrel`. The package installs
   base-profile and default image definitions under
-  `/usr/share/skybox/images/{bases/<profile>,default}/` and `/usr/bin/skybox-mcp`
-  as a static executable; its `.install` cleanup removes old
+  `$prefix/share/skybox/images/{bases/<profile>,default}/` and
+  `$prefix/bin/skybox-mcp` as a static executable (`/usr` is the default
+  compiled prefix and the Arch package layout; `SKYBOX_PREFIX` changes the
+  compiled prefix); its `.install` cleanup removes old
   service/account/group/password/sidecar scaffolding on upgrade without deleting
   legacy `/var/lib/opencode-agent` (manual migration/cleanup instructions
   printed) and keeps VM data around on removal. → D17, D6 adapted

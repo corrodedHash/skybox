@@ -88,17 +88,22 @@ namespaces).
 
 The built-in `default` image is Arch-based (base profile `arch-1`) and includes
 OpenCode, `git`, OpenSSH, `gh`, and `ripgrep`; the credential-free `skybox-mcp`
-shim is not baked into images but bind-mounted read-only from
-`/usr/bin/skybox-mcp` into every container. Custom images can extend the
-`arch-1` base profile instead of repeating the agent recipe, or be defined as
-conventional image directories; toolchains belong in images. See
+shim is not baked into images but bind-mounted read-only from the installed
+`skybox-mcp` (`/usr/bin/skybox-mcp` under the default prefix) into every
+container. Custom images can extend the `arch-1` base profile instead of
+repeating the agent recipe, or be defined as conventional image directories;
+toolchains belong in images. See
 [Images, configuration, and tooling](#images-configuration-and-tooling).
 
 ---
 
 ## Install and upgrade
 
-The package installs under `/usr`:
+The package installs under `/usr`, the default install prefix and Arch package
+layout. The install prefix can be changed at build time with the
+`SKYBOX_PREFIX` environment variable; the compiled binary then resolves its
+installed binaries under `$SKYBOX_PREFIX/bin` and built-in image definitions
+under `$SKYBOX_PREFIX/share/skybox/images` instead of `/usr`.
 
 ```nu
 sudo pacman -U ./opencode-skybox-2.2.0-1-x86_64.pkg.tar.zst
@@ -296,10 +301,12 @@ The container gets `HOME=<session-dir>/home`, `PWD=<project>`, XDG bases inside
 the session home, `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`, and
 `SKYBOX_EXPORTS=<launcher descriptor JSON>`. It gets **no** host home, SSH keys,
 credentials, `/usr` directory, cargo/node/mise, or other host toolchain mounts.
-The single file `/usr/bin/skybox-mcp` is the only host `/usr` path mounted: it
-is validated as a regular executable before image/state changes and mounted
-read-only at `/usr/local/bin/skybox-mcp` for persistent and one-off containers
-alike. Container networking/egress is open (there is no egress filter).
+The single file `/usr/bin/skybox-mcp` under the default prefix (otherwise
+`$SKYBOX_PREFIX/bin/skybox-mcp`) is the only packaged binary mounted from a
+system prefix: it is validated as a regular executable before image/state
+changes and mounted read-only at `/usr/local/bin/skybox-mcp` for persistent
+and one-off containers alike. Container networking/egress is open (there is no
+egress filter).
 
 The persistent container runs `sleep infinity` detached. The chat command is a
 child of `skybox`:
@@ -469,10 +476,11 @@ running, it executes inside that container with
 it runs a one-off
 `podman run --rm --interactive [--tty]` container (using the session
 home/project/session/runtime mounts and exports descriptor for a known project,
-or the shared config/auth/global-`AGENTS.md` mounts plus the `/usr/bin/skybox-mcp`
-shim mount only from any other directory). It works with every session container stopped, creates or modifies
-no session record, and never runs host `opencode` or `sudo`. Arguments after
-`opencode` are passed to OpenCode unchanged.
+or the shared config/auth/global-`AGENTS.md` mounts plus the installed
+`skybox-mcp` shim mount only from any other directory). It works with every
+session container stopped, creates or modifies no session record, and never
+runs host `opencode` or `sudo`. Arguments after `opencode` are passed to
+OpenCode unchanged.
 
 ### `skybox vm <args>`
 
