@@ -14,7 +14,7 @@
 
 ## 3. Release metadata
 
-- [ ] 3.1 Bump the product version per D17 (`./scripts/release --pkgver <next>` or equivalent) and refresh `Cargo.toml`, `Cargo.lock`, and `packaging/PKGBUILD` checksums per the repository release policy; verify versions agree and packaging checks pass.
+- [ ] 3.1 Leave the product version untouched in this change (the release step `mise run release` derives it from conventional commits after merge); if packaging files change, refresh `packaging/PKGBUILD` checksums manually per the repository release policy; verify packaging checks pass.
 
 ## Workflow follow-up
 

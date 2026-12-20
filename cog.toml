@@ -1,0 +1,15 @@
+# Local release automation for `cog bump --auto` (see "Releasing" in README.md).
+# Conventional commits since the last `vX.Y.Z` tag pick the next SemVer version.
+# Packaging (PKGBUILD pkgrel/sha256sums) is intentionally not touched here.
+
+from_latest_tag = true
+ignore_merge_commits = true
+tag_prefix = "v"
+branch_whitelist = ["main"]
+disable_changelog = true
+
+pre_bump_hooks = [
+    # Update only [workspace.package].version in the root workspace manifest.
+    "sed -i -E '/^\\[workspace\\.package\\]/,/^\\[/ s/^version = \"[^\"]+\"/version = \"{{version}}\"/' Cargo.toml",
+    "cargo update --workspace --offline --quiet",
+]

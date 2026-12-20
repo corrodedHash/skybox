@@ -50,7 +50,7 @@ so a one-off image-only command would have to be duplicated or replaced later.
 - **Code:** `crates/skybox-cli` (CLI command dispatch, config parsing/writing
   and validation, project canonicalization, tests).
 - **Docs:** `README.md` configuration section and `skybox --help`; update the
-  change's design/tasks. Behavior change requires a product version bump per
-  the repository release policy.
+  change's design/tasks. PRs do not bump the product version; releases are cut
+  after merge with `mise run release` (conventional commits pick the version).
 - **No** changes to the sandbox boundary, mounts, bridge/MCP, egress crates,
   session state schema, or packaging beyond the normal version bump.

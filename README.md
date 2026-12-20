@@ -1003,26 +1003,32 @@ rm -rf $"($env.HOME)/.local/state/opencode-vm"
 
 The product version is `[workspace.package].version` in the root `Cargo.toml`;
 `packaging/PKGBUILD` derives `pkgver` from it and keeps only the Arch-specific
-`pkgrel` (D17). A **behavior change** bumps the Cargo version; a **packaging-only**
-change bumps `pkgrel`. `mise run release` does the bump and refreshes
-`sha256sums` in one step:
+`pkgrel` (D17). PRs do not change the version: write conventional commit
+subjects and the next SemVer version is derived from commits since the last
+`vX.Y.Z` tag. After changes land on `main`, cut the release locally:
 
 ```nu
 mise run release
-mise run release --pkgver 2.2.0
+git push --follow-tags
 ```
 
-`mise run release` refreshes sums and increments `pkgrel`; with `--pkgver X.Y.Z`
-it rewrites the workspace version in `Cargo.toml`, refreshes `Cargo.lock`, and
-resets `pkgrel` to 1. The task body is `scripts/release`, which uses
-`updpkgsums` so checksums stay positionally matched to `source=()`; it updates
-`packaging/PKGBUILD` only after makepkg succeeds. `source=()` names the
-canonical `images/default/Containerfile` and
-`Containerfile.base-arch-1::images/bases/arch-1/Containerfile`; because makepkg
-resolves local sources by basename in the packaging directory, the tracked
-`packaging/Containerfile` and `packaging/Containerfile.base-arch-1` symlinks
-point at them. Committing and tagging stay manual — the commit message is the
-release note.
+`mise run release` runs `cog bump --auto` with cocogitto configured by
+`cog.toml`. It updates `[workspace.package].version` in `Cargo.toml`, refreshes
+`Cargo.lock`, commits the bump, and creates the `vX.Y.Z` tag. A breaking commit
+(`fix!:`, `feat!:`, or a `BREAKING CHANGE:` footer) bumps the major version; a
+`feat:` bumps minor; a `fix:` bumps patch. The first run needs a baseline tag
+for the version already shipped: with 2.2.0 in `Cargo.toml`, create
+`git tag v2.2.0 7aa75f3` once before bumping.
+
+Packaging is separate and manual: `cog bump` does not touch `packaging/PKGBUILD`.
+Reset `pkgrel` to 1 for a new product version and refresh `sha256sums` by hand.
+A packaging-only change bumps `pkgrel` (`./scripts/packaging` can bump `pkgrel`
+and run `updpkgsums`); `source=()` names the canonical
+`images/default/Containerfile` and
+`Containerfile.base-arch-1::images/bases/arch-1/Containerfile`, and because
+makepkg resolves local sources by basename in the packaging directory, the
+tracked `packaging/Containerfile` and `packaging/Containerfile.base-arch-1`
+symlinks point at them.
 
 Built-in, base-profile, and user Containerfile image tags include the installed
 version (`localhost/skybox/<name>:2.2.0` and

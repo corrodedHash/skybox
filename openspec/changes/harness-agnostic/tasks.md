@@ -33,5 +33,5 @@
 ## 5. Release and verification
 
 - [ ] 5.1 Update `openspec/config.yaml` project context and `AGENTS.md` one-line invariants for harness selection, per-harness shared layers, and pi; verify `openspec validate --all --strict` passes with the change artifacts.
-- [ ] 5.2 Bump the product version from 2.1.0 to 2.2.0 and refresh packaging metadata (`Cargo.toml`, `Cargo.lock`, `packaging/PKGBUILD` `pkgver`/`pkgrel`/checksums, install list) per D17; verify by checking versions agree and the release script succeeds.
+- [ ] 5.2 Leave the product version untouched in this change (the release step `mise run release` derives it from conventional commits after merge); refresh packaging metadata manually (`packaging/PKGBUILD` `pkgrel`/checksums, install list) per D17; verify packaging checks pass.
 - [ ] 5.3 Run the full Rust workspace/container tests and packaging/OpenSpec checks: `cargo test --workspace`, `cargo test -p skybox-cli --test container_sessions`, `openspec validate --all --strict`, and `nu --ide-check` on documented nushell snippets; verify all pass.

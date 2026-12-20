@@ -1,13 +1,12 @@
 # mise tools and tasks — https://mise.jdx.dev/
 #
-# Purely a convenience: `scripts/release` is standalone, `vm/` is a normal
-# Cargo project, and the container integration tests use a fake Podman script.
-# Installed users run `skybox vm ...`; these tasks are the source-tree entry
-# points:
+# Purely a convenience: `scripts/packaging` is standalone packaging tooling,
+# `vm/` is a normal Cargo project, and the container integration tests use a
+# fake Podman script. Installed users run `skybox vm ...`; these tasks are the
+# source-tree entry points:
 #
 #   mise tasks                       # list what is here
-#   mise run release                 # refresh the sums, pkgrel + 1
-#   mise run release --pkgver 2.0.0  # a real version change (resets pkgrel)
+#   mise run release                 # bump Cargo version + create v-tag from conventional commits
 #   mise run test                    # Rust workspace tests
 #   mise run test-vm                 # vm/ crate tests
 #   mise run test-container          # fake-Podman container session tests
@@ -24,10 +23,12 @@
 # Pin the OpenSpec CLI for this repo's specs and skills; needs node/npm.
 # Run it with `mise exec -- openspec ...` or `openspec ...` when mise is active.
 "npm:@fission-ai/openspec" = "2.4.1"
+# Local conventional-commit release bumping (`mise run release`).
+"cocogitto" = "7.0.0"
 
 [tasks.release]
-description = "Bump the Cargo workspace version/pkgrel and refresh packaging/PKGBUILD"
-run = "./scripts/release"
+description = "Bump Cargo.toml/Cargo.lock and tag the next version from conventional commits"
+run = "cog bump --auto"
 
 [tasks.test]
 description = "Run the Rust workspace tests"

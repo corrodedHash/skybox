@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# packaging — bump the Arch pkgrel and refresh the source checksums.
+#
+#   scripts/packaging                pkgrel + 1 and updpkgsums
+#
+# The product version lives in the root Cargo.toml under
+# [workspace.package].version (D17) and is bumped by `mise run release`
+# (cocogitto, see cog.toml). packaging/PKGBUILD derives its pkgver from that
+# field and keeps only the Arch-specific pkgrel; reset pkgrel to 1 by hand for
+# a new product version. updpkgsums regenerates sha256sums in source=() order
+# and only writes the PKGBUILD after makepkg succeeds.
+set -euo pipefail
+root="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)"
+cd "$root/packaging"
+
+if (( $# > 0 )); then
+    echo "packaging: unexpected arguments: $*" >&2
+    exit 1
+fi
+
+sed -i "s/^pkgrel=.*/pkgrel=$(( $(sed -n 's/^pkgrel=//p' PKGBUILD) + 1 ))/" PKGBUILD
+updpkgsums
+git -C "$root" --no-pager diff --stat -- packaging/PKGBUILD

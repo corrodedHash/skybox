@@ -144,5 +144,5 @@ session override, without clearing it.
 ## Migration Plan
 
 No data migration is required. Existing config files remain valid; the command
-reads and preserves them. A behavior change bumps the product version per the
-repository release policy; no packaging changes beyond that.
+reads and preserves them. PRs do not bump the product version; the next SemVer
+version is derived from conventional commits by `mise run release` after merge.
