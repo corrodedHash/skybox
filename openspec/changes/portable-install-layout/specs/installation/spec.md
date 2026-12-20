@@ -15,7 +15,8 @@ definitions from one compile-time install prefix configured by `SKYBOX_PREFIX`,
 defaulting to `/usr` when unset or empty. For prefix `$prefix`, default paths
 MUST be `$prefix/bin/skybox`, `$prefix/bin/skybox-bridge`,
 `$prefix/bin/skybox-mcp`, `$prefix/bin/skybox-vm`, and
-`$prefix/share/skybox/images`.
+`$prefix/share/skybox/images`. A relative `SKYBOX_PREFIX` or one containing
+`.` or `..` path components MUST be rejected at build time.
 
 #### Scenario: Default prefix preserves packaged paths
 
@@ -34,6 +35,13 @@ MUST be `$prefix/bin/skybox`, `$prefix/bin/skybox-bridge`,
   resolves to `/nix/store/abc-skybox/bin/skybox-mcp`, and the built-in image
   definitions directory resolves to
   `/nix/store/abc-skybox/share/skybox/images`.
+
+#### Scenario: Invalid build prefix fails the build
+
+- **WHEN** skybox is built with a relative `SKYBOX_PREFIX` or a value
+  containing `.` or `..` path components
+- **THEN** the build fails with a diagnostic naming `SKYBOX_PREFIX` and the
+  invalid-prefix rule.
 
 ### Requirement: Runtime developer overrides
 

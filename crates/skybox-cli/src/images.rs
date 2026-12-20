@@ -8,7 +8,6 @@
 //! touched.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,17 +61,10 @@ impl BaseProfile {
     }
 }
 
-fn images_dir_from(value: Option<OsString>) -> PathBuf {
-    value
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| install::layout().images_dir())
-}
-
 /// Built-in image definitions directory from the compiled install layout;
 /// `SKYBOX_IMAGES_DIR` is a test/developer override.
 pub fn images_dir() -> PathBuf {
-    images_dir_from(env::var_os("SKYBOX_IMAGES_DIR"))
+    install::env_path_override_or("SKYBOX_IMAGES_DIR", || install::layout().images_dir())
 }
 
 /// Local tag for built-in and user Containerfile images. Version-tagged so a
@@ -634,17 +626,6 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, contents).unwrap();
-    }
-
-    #[test]
-    fn images_dir_defaults_to_the_compiled_layout_and_accepts_override() {
-        let default = install::layout().images_dir();
-        assert_eq!(images_dir_from(None), default);
-        assert_eq!(images_dir_from(Some(OsString::from(""))), default);
-        assert_eq!(
-            images_dir_from(Some(OsString::from("/tmp/dev-images"))),
-            PathBuf::from("/tmp/dev-images")
-        );
     }
 
     #[test]

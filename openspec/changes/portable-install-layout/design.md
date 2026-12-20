@@ -38,18 +38,20 @@ changing its wrapper.
 
 `crates/skybox-cli/src/install.rs` owns the only install-path derivation:
 
-- `InstallLayout::from_prefix(prefix)` is a pure constructor used by tests; it
-  derives `$prefix/bin/skybox`, `$prefix/bin/skybox-bridge`,
-  `$prefix/bin/skybox-mcp`, `$prefix/bin/skybox-vm`, and
-  `$prefix/share/skybox/images`.
+- `InstallLayout::from_prefix(prefix)` validates that the prefix is absolute
+  and free of `.`/`..` components, then derives `$prefix/bin/skybox`,
+  `$prefix/bin/skybox-bridge`, `$prefix/bin/skybox-mcp`,
+  `$prefix/bin/skybox-vm`, and `$prefix/share/skybox/images`.
 - `InstallLayout::compiled()` reads the compile-time `SKYBOX_PREFIX` via
   `option_env!`; unset or empty uses `/usr`. `layout()` returns it for the
-  launcher modules.
-- `main.rs`, `bridge.rs`, `podman.rs`, and `images.rs` use the layout for their
-  defaults while retaining the `SKYBOX_VM`, `SKYBOX_BRIDGE`, `SKYBOX_MCP`, and
-  `SKYBOX_IMAGES_DIR` non-empty overrides as developer/test hooks. Existing
-  `skybox-mcp` validation (regular non-symlink executable, canonicalized)
-  is unchanged.
+  launcher modules. The effective prefix is validated by a compile-time
+  assertion, so a relative or traversal prefix fails the build instead of
+  producing cwd-dependent paths.
+- One `install::env_path_override_or` helper resolves the `SKYBOX_VM`,
+  `SKYBOX_BRIDGE`, `SKYBOX_MCP`, and `SKYBOX_IMAGES_DIR` non-empty developer/test
+  overrides against the compiled defaults, keeping empty-string semantics
+  identical across all callers. Existing `skybox-mcp` validation (regular
+  non-symlink executable, canonicalized) is unchanged.
 - With no `SKYBOX_PREFIX`, every derived path is identical to the previous
   hardcoded `/usr/...` value, so the Arch package and user behavior do not
   change.

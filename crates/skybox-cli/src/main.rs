@@ -185,18 +185,8 @@ fn is_vm_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("vm")
 }
 
-fn vm_binary_from(value: Option<OsString>) -> PathBuf {
-    value
-        .map(PathBuf::from)
-        .unwrap_or_else(|| install::layout().skybox_vm_binary())
-}
-
-fn vm_binary_from_env(value: Option<OsString>) -> PathBuf {
-    vm_binary_from(value.filter(|value| !value.is_empty()))
-}
-
 fn vm_binary() -> PathBuf {
-    vm_binary_from_env(std::env::var_os("SKYBOX_VM"))
+    install::env_path_override_or("SKYBOX_VM", || install::layout().skybox_vm_binary())
 }
 
 fn vm_command(args: &[OsString]) -> Result<(), i32> {
@@ -1051,21 +1041,6 @@ mod tests {
             OsString::from("--bridge"),
             OsString::from("list")
         ]));
-    }
-
-    #[test]
-    fn vm_binary_defaults_to_the_packaged_path() {
-        let default = install::layout().skybox_vm_binary();
-        assert_eq!(vm_binary_from(None), default);
-        assert_eq!(
-            vm_binary_from(Some(OsString::from("/tmp/dev-vm"))),
-            PathBuf::from("/tmp/dev-vm")
-        );
-        assert_eq!(vm_binary_from_env(Some(OsString::from(""))), default);
-        assert_eq!(
-            vm_binary_from_env(Some(OsString::from("/tmp/dev-vm"))),
-            PathBuf::from("/tmp/dev-vm")
-        );
     }
 
     #[test]

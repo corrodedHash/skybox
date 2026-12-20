@@ -23,17 +23,10 @@ use crate::session::{ensure_private_dir, validate_export_name};
 
 pub const BRIDGE_SOCKET_NAME: &str = "bridge.sock";
 
-fn bridge_binary_from(value: Option<OsString>) -> PathBuf {
-    value
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| install::layout().skybox_bridge_binary())
-}
-
 /// Resolve `skybox-bridge` from the compiled install layout. `SKYBOX_BRIDGE`
 /// is a developer/test override, not user configuration.
 pub fn bridge_binary() -> PathBuf {
-    bridge_binary_from(std::env::var_os("SKYBOX_BRIDGE"))
+    install::env_path_override_or("SKYBOX_BRIDGE", || install::layout().skybox_bridge_binary())
 }
 
 pub fn bridge_socket_path(paths: &Paths, session_id: &str) -> PathBuf {
@@ -326,17 +319,6 @@ mod tests {
             config_home: temp.path().join("config"),
             runtime_home: temp.path().join("run"),
         }
-    }
-
-    #[test]
-    fn bridge_binary_defaults_to_the_compiled_layout_and_accepts_override() {
-        let default = install::layout().skybox_bridge_binary();
-        assert_eq!(bridge_binary_from(None), default);
-        assert_eq!(bridge_binary_from(Some(OsString::from(""))), default);
-        assert_eq!(
-            bridge_binary_from(Some(OsString::from("/tmp/dev-bridge"))),
-            PathBuf::from("/tmp/dev-bridge")
-        );
     }
 
     #[test]

@@ -84,19 +84,13 @@ fn validate_skybox_mcp(path: &Path) -> Result<PathBuf, String> {
     })
 }
 
-fn skybox_mcp_path(value: Option<OsString>) -> PathBuf {
-    value
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| install::layout().skybox_mcp_binary())
-}
-
 /// Resolve and validate the host `skybox-mcp` executable bind-mounted
 /// read-only at `/usr/local/bin/skybox-mcp` in every container. The default
 /// comes from the compiled install layout; `SKYBOX_MCP` is a test/developer
 /// override, not user configuration.
 pub fn skybox_mcp_binary() -> Result<PathBuf, String> {
-    let path = skybox_mcp_path(env::var_os("SKYBOX_MCP"));
+    let path =
+        install::env_path_override_or("SKYBOX_MCP", || install::layout().skybox_mcp_binary());
     validate_skybox_mcp(&path)
 }
 
@@ -871,17 +865,6 @@ mod tests {
         let mut changed = spec.clone();
         changed.mcp_binary = install::layout().binary_path("other-skybox-mcp");
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
-    }
-
-    #[test]
-    fn skybox_mcp_path_defaults_to_the_compiled_layout_and_accepts_override() {
-        let default = install::layout().skybox_mcp_binary();
-        assert_eq!(skybox_mcp_path(None), default);
-        assert_eq!(skybox_mcp_path(Some(OsString::from(""))), default);
-        assert_eq!(
-            skybox_mcp_path(Some(OsString::from("/tmp/dev-mcp"))),
-            PathBuf::from("/tmp/dev-mcp")
-        );
     }
 
     #[test]
