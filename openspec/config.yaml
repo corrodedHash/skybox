@@ -4,8 +4,9 @@ skillsScope: project
 # Project context (optional)
 # Add only constraints that should guide OpenSpec artifacts and workflows.
 context: |
-  opencode-skybox is an Arch Linux package and Rust workspace (crates/skybox-*
-  plus the separate vm/ Cargo project). It runs OpenCode and its MCP children in
+  opencode-skybox is an Arch Linux package, a Nix flake package/NixOS module
+  (flake.nix + nix/), and a Rust workspace (crates/skybox-* plus the separate
+  vm/ Cargo project). It runs OpenCode and its MCP children in
   one persistent rootless Podman container per canonical project directory with
   --userns=keep-id:uid=1000,gid=1000; the boundary is rootless Podman namespaces
   + explicit bind mounts + the human-owned bridge (D1 superseded; keep-id
@@ -47,7 +48,11 @@ context: |
   skybox-mcp and skybox-policy stay free of egress, and skybox-mcp and
   skybox-policy stay free of Command/network I/O (D14). The product version
   lives in root Cargo.toml's [workspace.package].version; packaging/PKGBUILD
-  derives pkgver and owns only pkgrel (D17). Shell commands in docs must be
+  derives pkgver and owns only pkgrel (D17); the Nix flake also derives the
+  version from Cargo.toml, compiles the store SKYBOX_PREFIX into regular files
+  (static skybox-mcp, x86_64-only skybox-vm), and its NixOS module adds only
+  the package plus virtualisation.podman.enable with no system services,
+  accounts, or groups. Shell commands in docs must be
   valid nushell: no backslash line continuations, no &&/||; use $env.NAME for
   environment variables and ```nu fences for examples. Do not reintroduce the
   retired OS-user/coding-root/account/service/sidecar/tmpfiles model; legacy

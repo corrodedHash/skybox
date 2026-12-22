@@ -168,12 +168,17 @@ change's design says otherwise).
   `skybox-mcp` and `skybox-policy` stay free of egress and `Command`/network I/O.
   → D14
 - The product version lives in the root `Cargo.toml`; `packaging/PKGBUILD`
-  derives `pkgver` from it and owns only `pkgrel`. The package installs
+  derives `pkgver` from it and owns only `pkgrel`, and `flake.nix`/`nix/` are
+  the NixOS packaging (also deriving the version from `Cargo.toml`, never
+  duplicating it). The package installs
   base-profile and default image definitions under
   `$prefix/share/skybox/images/{bases/<profile>,default}/` and
   `$prefix/bin/skybox-mcp` as a static executable (`/usr` is the default
-  compiled prefix and the Arch package layout; `SKYBOX_PREFIX` changes the
-  compiled prefix); its `.install` cleanup removes old
+  compiled prefix and the Arch package layout; the Nix package compiles the
+  store path as `SKYBOX_PREFIX` into regular files, including x86_64-only
+  `skybox-vm`, with no wrapper `SKYBOX_*` path overrides; the NixOS module adds
+  only packages plus `virtualisation.podman.enable` and never creates services,
+  accounts, or groups); its `.install` cleanup removes old
   service/account/group/password/sidecar scaffolding on upgrade without deleting
   legacy `/var/lib/opencode-agent` (manual migration/cleanup instructions
   printed) and keeps VM data around on removal. → D17, D6 adapted
@@ -189,8 +194,11 @@ change's design says otherwise).
 ## Versioning & releases
 
 The root `Cargo.toml`'s `[workspace.package].version` is the single product
-version (D17); `packaging/PKGBUILD` derives `pkgver` from it, and `pkgrel` is
-the Arch-only package revision.
+version (D17); `packaging/PKGBUILD` derives `pkgver` from it, `flake.nix`/`nix/`
+derive the Nix package version from it without duplication, and `pkgrel` is the
+Arch-only package revision. Nix packaging uses the compiled store `SKYBOX_PREFIX`
+layout (regular files, static `skybox-mcp`, x86_64-only `skybox-vm`) and its
+NixOS module must not add system services, accounts, or groups.
 
 - **PRs do not bump versions.** Use conventional commit subjects (`feat:`,
   `fix:`, `feat!:`) and leave `[workspace.package].version` and `pkgrel`
@@ -229,6 +237,7 @@ Each path has one job. Adding a second kind of content is what makes docs rot.
 | `openspec/changes/<id>/` | proposal, delta specs, design, and tasks for work in flight | editing, then archiving |
 | `openspec/changes/archive/` | completed changes and the baseline decision/architecture history | archiving |
 | `packaging/` | Arch package metadata, install cleanup hook, and built-in image definitions | editing with packaging/release updates |
+| `flake.nix`, `nix/` | Nix flake package and NixOS module for the same binaries and image definitions | editing with packaging/release updates |
 
 Open questions and in-flight work are open changes under `openspec/changes/`
 (for example `acceptance-pass`, `github-pr-access`) until decided. A decided
