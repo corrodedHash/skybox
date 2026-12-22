@@ -24,7 +24,7 @@ use crate::preflight::resolve_podman_binary;
 
 pub fn podman_binary() -> Result<PathBuf, String> {
     resolve_podman_binary().ok_or_else(|| {
-        "podman is not installed or not on PATH; install it with: sudo pacman -S podman".to_owned()
+        "podman is not installed or not on PATH; install rootless Podman and ensure `podman` is available on PATH".to_owned()
     })
 }
 

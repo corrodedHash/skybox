@@ -82,16 +82,14 @@ impl PreflightProbe for SystemProbe {
     }
 
     fn helper(&self, name: &str) -> Result<Option<HelperStatus>, String> {
-        let executable = find_in_path(name).or_else(|| {
-            let candidate = PathBuf::from("/usr/bin").join(name);
-            is_executable(&candidate).then_some(candidate)
-        });
-        let Some(executable) = executable else {
-            // A non-executable file is still a useful diagnostic.
-            for directory in ["/usr/bin", "/bin", "/usr/local/bin"] {
-                let candidate = Path::new(directory).join(name);
-                if fs::symlink_metadata(&candidate).is_ok() {
-                    return Err(format!("{} is not executable", candidate.display()));
+        let Some(executable) = find_in_path(name) else {
+            // A non-executable file on PATH is still a useful diagnostic.
+            if let Some(path) = env::var_os("PATH") {
+                for directory in env::split_paths(&path) {
+                    let candidate = directory.join(name);
+                    if !is_executable(&candidate) && fs::symlink_metadata(&candidate).is_ok() {
+                        return Err(format!("{} is not executable", candidate.display()));
+                    }
                 }
             }
             return Ok(None);
@@ -115,12 +113,6 @@ impl PreflightProbe for SystemProbe {
             "cap_setuid"
         };
         let has_cap = find_in_path("getcap")
-            .or_else(|| {
-                ["/usr/bin/getcap", "/usr/sbin/getcap"]
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .find(|path| is_executable(path))
-            })
             .map(|getcap| {
                 Command::new(getcap)
                     .arg(&executable)
@@ -270,7 +262,8 @@ pub fn check(probe: &impl PreflightProbe) -> Result<(), Vec<String>> {
             )),
         },
         None => errors.push(
-            "podman is not installed or not on PATH; install it with: sudo pacman -S podman"
+            "podman is not installed or not on PATH; install rootless Podman and ensure \
+             `podman` is available on PATH"
                 .to_owned(),
         ),
     }
@@ -278,26 +271,26 @@ pub fn check(probe: &impl PreflightProbe) -> Result<(), Vec<String>> {
     match probe.subuid() {
         Ok(text) if range_present(&text, &user, uid) => {}
         Ok(_) => errors.push(format!(
-            "no subordinate UID range for `{user}` in /etc/subuid; add one with: \
-             sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 {user} \
-             (choose a free range), then run: podman system migrate"
+            "no subordinate UID range for `{user}` in /etc/subuid; add a subordinate UID \
+             range for `{user}` in /etc/subuid and /etc/subgid (choose a free range), then \
+             run: podman system migrate"
         )),
         Err(error) => errors.push(format!(
             "could not verify subordinate UID ranges: {error}; ensure /etc/subuid contains a \
-             range for `{user}` (for example with usermod --add-subuids ...)"
+             subordinate UID range for `{user}`"
         )),
     }
 
     match probe.subgid() {
         Ok(text) if range_present(&text, &user, uid) => {}
         Ok(_) => errors.push(format!(
-            "no subordinate GID range for `{user}` in /etc/subgid; add one with: \
-             sudo usermod --add-subgids 165536-231071 {user} (choose a free range), then run: \
-             podman system migrate"
+            "no subordinate GID range for `{user}` in /etc/subgid; add a subordinate GID \
+             range for `{user}` in /etc/subuid and /etc/subgid (choose a free range), then \
+             run: podman system migrate"
         )),
         Err(error) => errors.push(format!(
             "could not verify subordinate GID ranges: {error}; ensure /etc/subgid contains a \
-             range for `{user}` (for example with usermod --add-subgids ...)"
+             subordinate GID range for `{user}`"
         )),
     }
 
@@ -306,14 +299,15 @@ pub fn check(probe: &impl PreflightProbe) -> Result<(), Vec<String>> {
             Ok(Some(status)) if status.privileged => {}
             Ok(Some(status)) => errors.push(format!(
                 "`{name}` at {} is not privileged ({}); it needs setuid-root or the \
-                 {capability} file capability (install the shadow package and refresh its \
-                 permissions)",
+                 {capability} file capability; install the shadow/uidmap package providing \
+                 `{name}` and make it setuid-root or grant it {capability}",
                 status.path.display(),
                 status.mechanism
             )),
             Ok(None) => errors.push(format!(
-                "`{name}` is not installed or not executable; install the shadow package \
-                 (sudo pacman -S shadow)"
+                "`{name}` is not installed or not executable on PATH; install the \
+                 shadow/uidmap package providing `{name}` and make it setuid-root or grant \
+                 it {capability}"
             )),
             Err(error) => errors.push(format!("`{name}` check failed: {error}")),
         }
@@ -321,8 +315,9 @@ pub fn check(probe: &impl PreflightProbe) -> Result<(), Vec<String>> {
 
     match probe.unprivileged_userns() {
         UsernsStatus::Disabled(detail) => errors.push(format!(
-            "unprivileged user namespaces are disabled ({detail}); enable them, for example: \
-             sudo sysctl kernel.unprivileged_userns_clone=1"
+            "unprivileged user namespaces are disabled ({detail}); enable unprivileged user \
+             namespaces as appropriate for your kernel (for example by changing the kernel \
+             setting reported above)"
         )),
         UsernsStatus::Unknown => errors.push(
             "could not verify unprivileged user namespace support (missing \
@@ -434,8 +429,10 @@ mod tests {
         let errors = check(&probe).unwrap_err();
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("no subordinate UID range for `alice`"));
-        assert!(errors[0].contains("usermod --add-subuids"));
+        assert!(errors[0].contains("add a subordinate UID range for `alice`"));
         assert!(errors[0].contains("podman system migrate"));
+        assert!(!errors[0].contains("usermod"));
+        assert!(!errors[0].contains("pacman"));
     }
 
     #[test]
@@ -464,7 +461,8 @@ mod tests {
         probe.podman = None;
         let errors = check(&probe).unwrap_err();
         assert!(errors[0].contains("podman is not installed"), "{errors:?}");
-        assert!(errors[0].contains("pacman -S podman"));
+        assert!(errors[0].contains("install rootless Podman"), "{errors:?}");
+        assert!(!errors[0].contains("pacman"), "{errors:?}");
     }
 
     #[test]
@@ -479,9 +477,12 @@ mod tests {
         let errors = check(&probe).unwrap_err();
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors[0].contains("newuidmap"));
-        assert!(errors[0].contains("shadow"));
+        assert!(errors[0].contains("shadow/uidmap"));
+        assert!(!errors[0].contains("pacman"));
         assert!(errors[1].contains("newgidmap"));
         assert!(errors[1].contains("cap_setgid"));
+        assert!(errors[1].contains("setuid-root"));
+        assert!(!errors[1].contains("pacman"));
     }
 
     #[test]
@@ -491,7 +492,8 @@ mod tests {
         let errors = check(&probe).unwrap_err();
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("unprivileged user namespaces"));
-        assert!(errors[0].contains("sysctl"));
+        assert!(errors[0].contains("enable unprivileged user namespaces"));
+        assert!(!errors[0].contains("sysctl"));
 
         probe.userns = UsernsStatus::Unknown;
         let errors = check(&probe).unwrap_err();
