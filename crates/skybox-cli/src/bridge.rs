@@ -16,18 +16,17 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process, Pid, Signal};
 
+use crate::install;
 use crate::paths::Paths;
 use crate::podman::{find_in_path, is_executable};
 use crate::session::{ensure_private_dir, validate_export_name};
 
-pub const DEFAULT_BRIDGE: &str = "/usr/bin/skybox-bridge";
 pub const BRIDGE_SOCKET_NAME: &str = "bridge.sock";
 
+/// Resolve `skybox-bridge` from the compiled install layout. `SKYBOX_BRIDGE`
+/// is a developer/test override, not user configuration.
 pub fn bridge_binary() -> PathBuf {
-    std::env::var_os("SKYBOX_BRIDGE")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_BRIDGE))
+    install::env_path_override_or("SKYBOX_BRIDGE", || install::layout().skybox_bridge_binary())
 }
 
 pub fn bridge_socket_path(paths: &Paths, session_id: &str) -> PathBuf {

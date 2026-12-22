@@ -19,9 +19,8 @@ use skybox_types::session::{BRIDGE_SOCKET_PATH, EXPORTS_ENV};
 
 use crate::agent::CONTAINER_MCP_PATH;
 use crate::images::PreparedImage;
+use crate::install;
 use crate::preflight::resolve_podman_binary;
-
-pub const DEFAULT_SKYBOX_MCP: &str = "/usr/bin/skybox-mcp";
 
 pub fn podman_binary() -> Result<PathBuf, String> {
     resolve_podman_binary().ok_or_else(|| {
@@ -86,13 +85,12 @@ fn validate_skybox_mcp(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// Resolve and validate the host `skybox-mcp` executable bind-mounted
-/// read-only at `/usr/local/bin/skybox-mcp` in every container. `SKYBOX_MCP`
-/// is a test/developer override.
+/// read-only at `/usr/local/bin/skybox-mcp` in every container. The default
+/// comes from the compiled install layout; `SKYBOX_MCP` is a test/developer
+/// override, not user configuration.
 pub fn skybox_mcp_binary() -> Result<PathBuf, String> {
-    let path = env::var_os("SKYBOX_MCP")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SKYBOX_MCP));
+    let path =
+        install::env_path_override_or("SKYBOX_MCP", || install::layout().skybox_mcp_binary());
     validate_skybox_mcp(&path)
 }
 
@@ -594,7 +592,7 @@ mod tests {
             home: session_dir.join("home"),
             workdir: project.to_path_buf(),
             shared: shared.clone(),
-            mcp_binary: PathBuf::from("/usr/bin/skybox-mcp"),
+            mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
             exports_descriptor: exports_descriptor(&exports).to_string(),
         }
@@ -795,7 +793,7 @@ mod tests {
             home: PathBuf::from("/home/agent"),
             workdir: PathBuf::from("/home/agent"),
             shared,
-            mcp_binary: PathBuf::from("/usr/bin/skybox-mcp"),
+            mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: None,
             exports_descriptor: r#"{"exports":[]}"#.to_owned(),
         };
@@ -865,7 +863,7 @@ mod tests {
         };
         let spec = spec(&project, &session, &shared);
         let mut changed = spec.clone();
-        changed.mcp_binary = PathBuf::from("/usr/bin/other-skybox-mcp");
+        changed.mcp_binary = install::layout().binary_path("other-skybox-mcp");
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
     }
 

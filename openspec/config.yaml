@@ -30,10 +30,14 @@ context: |
   the built-in default image extends arch-1 and ships OpenCode
   (git/ssh/gh/ripgrep on Arch); base profiles carry the agent user/mount-target
   scaffolding and OpenCode; none of them bake skybox-mcp; the launcher validates
-  and bind-mounts the static host /usr/bin/skybox-mcp read-only at
+  and bind-mounts the static host skybox-mcp executable read-only at
   /usr/local/bin/skybox-mcp into every persistent and one-off container (the
-  only host /usr path mount), with no host toolchain directory mounts, no baked
-  credentials, no runtime system package installs. Capability calls go through
+  only host system-prefix mount and never a /usr directory; /usr/bin/skybox-mcp
+  is the default-prefix/Arch path, otherwise $prefix/bin/skybox-mcp from the
+  compile-time SKYBOX_PREFIX), with no host toolchain directory mounts, no
+  baked credentials, no runtime system package installs. Installed binaries and
+  built-in image definitions resolve from that same compile-time prefix
+  ($prefix/bin and $prefix/share/skybox/images). Capability calls go through
   skybox-bridge only, with fixed validated verbs, argv-only execution, the
   host-only recorded export allowlist re-read every call, the host-recorded
   remote.origin.url snapshot checked every call, and socket-only exposure; the

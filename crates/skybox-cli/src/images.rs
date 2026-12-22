@@ -8,7 +8,6 @@
 //! touched.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,11 +16,11 @@ use std::process::{Command, ExitStatus, Stdio};
 use serde_json::Value;
 
 use crate::config::Config;
+use crate::install;
 use crate::paths::parse_absolute_path;
 
 pub const BUILTIN_DEFAULT: &str = "default";
 pub const BUILTIN_IMAGES: &[&str] = &[BUILTIN_DEFAULT];
-pub const DEFAULT_IMAGES_DIR: &str = "/usr/share/skybox/images";
 const BASE_DIRECTIVE_PREFIX: &str = "skybox-base:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,11 +61,10 @@ impl BaseProfile {
     }
 }
 
+/// Built-in image definitions directory from the compiled install layout;
+/// `SKYBOX_IMAGES_DIR` is a test/developer override.
 pub fn images_dir() -> PathBuf {
-    env::var_os("SKYBOX_IMAGES_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGES_DIR))
+    install::env_path_override_or("SKYBOX_IMAGES_DIR", || install::layout().images_dir())
 }
 
 /// Local tag for built-in and user Containerfile images. Version-tagged so a
