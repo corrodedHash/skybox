@@ -73,6 +73,7 @@ rules:
     - Describe observable behavior; structural and security invariants may be stated only when they are part of the contract or enforced by checks.
   tasks:
     - Every task states how completion is verified (test, command, or observable behavior).
+    - Keep verification tasks scoped to files the change touches; state explicitly when packaging/ or release metadata is untouched instead of requiring packaging checks.
 
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.

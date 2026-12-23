@@ -20,6 +20,8 @@
 # after the task name to `run`, so arguments reach the program unchanged.
 
 [tools]
+# Node runtime for the OpenSpec CLI (mise does not pull it in with the npm backend).
+node = "22.24.0"
 # Pin the OpenSpec CLI for this repo's specs and skills; needs node/npm.
 # Run it with `mise exec -- openspec ...` or `openspec ...` when mise is active.
 "npm:@fission-ai/openspec" = "2.4.1"
