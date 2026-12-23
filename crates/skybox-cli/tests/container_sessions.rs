@@ -1172,6 +1172,7 @@ fn cli_help_version_and_argument_rejection() {
         "{help}"
     );
     assert!(help.contains("skybox session delete"), "{help}");
+    assert!(help.contains("skybox config get|set|unset"), "{help}");
     assert!(help.contains("skybox opencode"), "{help}");
 
     let version = assert_ok(&env.skybox(&project, &["--version"]));
@@ -1345,6 +1346,279 @@ fn project_path_guard_refuses_root_home_system_and_managed_paths() {
     // `skybox opencode` standalone remains allowed from a protected directory.
     let output = env.skybox(Path::new("/tmp"), &["opencode", "--help"]);
     assert_ok(&output);
+}
+
+fn discovered_image(env: &FakeEnv, name: &str) {
+    let directory = env.config.join("skybox/images").join(name);
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("Containerfile"), "FROM scratch\n").unwrap();
+}
+
+fn snapshot_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &Path, directory: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let relative = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if path.is_dir() {
+                out.push((format!("{relative}/"), Vec::new()));
+                walk(base, &path, out);
+            } else {
+                out.push((relative, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn config_command_sets_gets_unsets_images_without_session_side_effects() {
+    let env = FakeEnv::new();
+    let project = env.project("config-app");
+    let subdir = project.join("crates/a");
+    fs::create_dir_all(&subdir).unwrap();
+    discovered_image(&env, "rust");
+    discovered_image(&env, "node");
+    let config_path = env.config.join("skybox/config.json");
+
+    let initial_get = assert_ok(&env.skybox(&project, &["config", "get", "image"]));
+    assert_eq!(initial_get.trim(), "default");
+    assert!(!config_path.exists());
+
+    let set = env.skybox(&project, &["config", "set", "image", "rust"]);
+    assert_ok(&set);
+    assert_eq!(stdout(&set), "");
+    assert_eq!(stderr(&set), "");
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(document["projects"][project.display().to_string()], "rust");
+    assert!(document.get("default_image").is_none());
+    assert!(env.podman_invocations().is_empty());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "image"])).trim(),
+        "rust"
+    );
+    assert_eq!(
+        assert_ok(&env.skybox(&subdir, &["config", "get", "image"])).trim(),
+        "rust"
+    );
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "--global", "image"])).trim(),
+        "default"
+    );
+
+    assert_ok(&env.skybox(&project, &["config", "set", "--global", "image", "node"]));
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(document["default_image"], "node");
+    assert_eq!(document["projects"][project.display().to_string()], "rust");
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "image"])).trim(),
+        "rust"
+    );
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "--global", "image"])).trim(),
+        "node"
+    );
+
+    assert_ok(&env.skybox(&project, &["config", "unset", "image"]));
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert!(document["projects"].as_object().unwrap().is_empty());
+    assert_eq!(document["default_image"], "node");
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "image"])).trim(),
+        "node"
+    );
+    assert_ok(&env.skybox(&project, &["config", "unset", "--global", "image"]));
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "image"])).trim(),
+        "default"
+    );
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "--global", "image"])).trim(),
+        "default"
+    );
+
+    let before = fs::read(&config_path).unwrap();
+    let unknown_image = env.skybox(&project, &["config", "set", "image", "does-not-exist"]);
+    assert!(!unknown_image.status.success());
+    assert!(
+        stderr(&unknown_image).contains("unknown image `does-not-exist`"),
+        "{}",
+        stderr(&unknown_image)
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    let unknown_setting = env.skybox(&project, &["config", "get", "nope"]);
+    assert_eq!(unknown_setting.status.code(), Some(2));
+    assert!(
+        stderr(&unknown_setting).contains("unknown config setting `nope`"),
+        "{}",
+        stderr(&unknown_setting)
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    let unknown_flag = env.skybox(&project, &["config", "get", "--wat", "image"]);
+    assert_eq!(unknown_flag.status.code(), Some(2));
+    assert!(
+        stderr(&unknown_flag).contains("unknown flag `--wat`"),
+        "{}",
+        stderr(&unknown_flag)
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    let protected = env.skybox(&env.home, &["config", "set", "image", "rust"]);
+    assert!(!protected.status.success());
+    assert!(
+        stderr(&protected).contains("refusing to export protected host path"),
+        "{}",
+        stderr(&protected)
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    let help = assert_ok(&env.skybox(&project, &["config", "--help"]));
+    assert!(help.contains("skybox config get|set|unset"), "{help}");
+    assert!(env.podman_invocations().is_empty());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+}
+
+#[test]
+fn config_command_inherited_prefix_unset_and_malformed_refusal() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let sibling = env.project("sibling");
+    discovered_image(&env, "rust");
+    discovered_image(&env, "node");
+    let config_path = env.config.join("skybox/config.json");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    let project_root = env.project_root.canonicalize().unwrap();
+    let initial = serde_json::json!({
+        "projects": {
+            project_root.display().to_string(): "node",
+            project.display().to_string(): "rust"
+        }
+    });
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&initial).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "image"])).trim(),
+        "rust"
+    );
+    assert_eq!(
+        assert_ok(&env.skybox(&sibling, &["config", "get", "image"])).trim(),
+        "node"
+    );
+    assert_ok(&env.skybox(&project, &["config", "unset", "image"]));
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    let projects = document["projects"].as_object().unwrap();
+    assert!(!projects.contains_key(&project.display().to_string()));
+    assert_eq!(projects[&project_root.display().to_string()], "node");
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "image"])).trim(),
+        "node"
+    );
+
+    let malformed_cases: &[(&str, &[&str], &str)] = &[
+        (
+            "not json",
+            &["config", "set", "image", "rust"],
+            "invalid JSON",
+        ),
+        (
+            r#"{"bogus":1}"#,
+            &["config", "set", "--global", "image", "rust"],
+            "unknown field `bogus`",
+        ),
+    ];
+    for (content, args, needle) in malformed_cases {
+        fs::write(&config_path, content).unwrap();
+        let output = env.skybox(&project, args);
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(needle), "{}", stderr(&output));
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), *content);
+    }
+
+    let invalid_entry = serde_json::json!({
+        "projects": { project.display().to_string(): "missing" }
+    });
+    let invalid_text = serde_json::to_string_pretty(&invalid_entry).unwrap();
+    fs::write(&config_path, &invalid_text).unwrap();
+    let output = env.skybox(&project, &["config", "unset", "image"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("unknown image `missing`"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), invalid_text);
+    assert!(env.podman_invocations().is_empty());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+}
+
+#[test]
+fn config_command_notes_and_preserves_existing_session_override() {
+    let env = FakeEnv::new();
+    let project = env.project("override-app");
+    discovered_image(&env, "rust");
+    assert_ok(&env.skybox(&project, &["--image", "default"]));
+    let (_, _, state_dir, _) = env.session_dirs(&project);
+    let record_path = state_dir.join("record.json");
+    let record_before = fs::read(&record_path).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record_before).unwrap();
+    assert_eq!(record["image_override"], "default");
+    let container_name = record["container_name"].as_str().unwrap();
+    let container_dir = env.fake.join("containers").join(container_name);
+    let container_before = snapshot_tree(&container_dir);
+    let podman_before = env.podman_invocations().len();
+
+    let set = env.skybox(&project, &["config", "set", "image", "rust"]);
+    assert_ok(&set);
+    assert_eq!(stdout(&set), "");
+    let note = stderr(&set);
+    assert!(note.contains("note:"), "{note}");
+    assert!(note.contains("override `default`"), "{note}");
+    assert_eq!(fs::read(&record_path).unwrap(), record_before);
+    assert_eq!(snapshot_tree(&container_dir), container_before);
+    assert_eq!(env.podman_invocations().len(), podman_before);
+
+    let config_path = env.config.join("skybox/config.json");
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(document["projects"][project.display().to_string()], "rust");
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "image"])).trim(),
+        "rust"
+    );
+    let list = assert_ok(&env.skybox(&project, &["list"]));
+    assert!(list.contains("default"), "{list}");
+    assert!(!list.contains("rust"), "{list}");
+
+    assert_ok(&env.skybox(&project, &["config", "unset", "image"]));
+    assert_eq!(fs::read(&record_path).unwrap(), record_before);
+    assert_eq!(snapshot_tree(&container_dir), container_before);
 }
 
 mod session {

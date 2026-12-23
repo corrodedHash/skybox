@@ -247,6 +247,8 @@ skybox [--bridge] [--image <name>]    start or attach this project's session
 skybox list                            list sessions
 skybox unmount [project|id]            close a session, keep its state
 skybox session delete [project|id]     delete a session's container and state
+skybox config get|set|unset [--global] <setting> [<value>]
+                                       inspect or update logical configuration settings
 skybox opencode <...>                  run the agent-side OpenCode CLI
 skybox vm <...>                        manage the disposable test VM
 ```
@@ -467,6 +469,7 @@ skybox [--bridge] [--image <name>]
 skybox list
 skybox unmount [project|id]
 skybox session delete [project|id]
+skybox config get|set|unset [--global] <setting> [<value>]
 skybox opencode <...>
 skybox vm <...>
 skybox --help | -h
@@ -635,6 +638,44 @@ rule overrides `/src`. Image resolution precedence is:
 per-session override (`skybox --image <name>`)
   > project-tree selection (`projects` longest prefix)
   > `default_image` (default `"default"`)
+```
+
+### Changing configuration (`skybox config`)
+
+`skybox config get|set|unset [--global] <setting> [<value>]` reads and edits
+logical settings in `config.json`; `--global` may appear before or after the
+verb. `image` is the current logical setting and supports both scopes:
+
+- **Project scope (default):** `get` reports the image selected for the current
+  project tree by the longest-prefix rule, falling back to the global default;
+  `set` writes the canonical absolute project path under `projects`; `unset`
+  removes only that exact project entry (revealing any inherited prefix rule or
+  the global default) and refuses when no exact entry exists.
+- **Global scope (`--global`):** `get` reports `default_image` or the built-in
+  `default`; `set` writes `default_image`; `unset` removes it and refuses when
+  it is not explicitly configured.
+
+Project-scope commands require the current directory to be a valid,
+non-protected project path. Config updates load the existing JSON or start
+empty, mutate only the targeted value, validate the complete candidate with the
+session-launch rules (including unknown image names and image definitions), and
+replace the file atomically via a temporary file in the same directory.
+Existing symlinked regular files are resolved and updated at their target;
+non-regular config paths are refused. Failed commands leave the file untouched,
+and a missing config file is created only after a successful update. Config
+commands never run Podman or create, change, or remove session records,
+containers, or state directories. An existing session's `--image` override
+still takes precedence; project-scope `set`/`unset` prints an informational
+stderr note when the current project has such an override and leaves the record
+and container unchanged.
+
+```nu
+skybox config get image                    # effective image for this project
+skybox config set image rust-mise          # set this project's exact image
+skybox config unset image                  # remove this project's exact entry
+skybox config get --global image           # configured default or "default"
+skybox config set --global image rust-mise # set default_image
+skybox config unset --global image         # restore built-in default
 ```
 
 ### Built-in and user images
