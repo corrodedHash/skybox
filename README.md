@@ -1039,8 +1039,10 @@ rule, and installs the new containerized binaries and image definitions. It
 **never deletes the legacy directory `/var/lib/opencode-agent`**. Old scratch
 data under `/var/lib/opencode-agent/coding` is not migrated; old host-side
 credentials/config stay in that directory until you migrate or remove them
-manually. `pacman -R` also keeps the legacy directory and prints the manual
-cleanup instructions.
+manually. Install/upgrade and `pacman -R` print the legacy migration/cleanup
+instructions only while `/var/lib/opencode-agent` exists; once you remove the
+directory, later package operations stay silent about legacy data. `pacman -R`
+never deletes the legacy directory.
 
 To migrate old agent configuration and provider auth into the new shared layer
 manually (inspect first; merge rather than blindly overwrite if you already have
@@ -1088,9 +1090,9 @@ sudo pacman -R opencode-skybox
 
 Removal deletes the installed binaries and image definitions and runs the
 install hook cleanup; it does not delete legacy `/var/lib/opencode-agent` data
-and prints the manual cleanup command. Rootless session containers are managed
-by you, not a system service, and are not removed by `pacman -R`. Stop and clean
-them first if desired:
+and prints its manual cleanup command only if that directory still exists.
+Rootless session containers are managed by you, not a system service, and are
+not removed by `pacman -R`. Stop and clean them first if desired:
 
 ```nu
 skybox list
