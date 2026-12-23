@@ -17,6 +17,11 @@ rejected alternatives go in the change's `design.md`.
 - OpenSpec is pinned in `mise.toml`. Validate with
   `mise exec -- openspec validate --all --strict` (or `openspec` directly when
   mise is active). Archive a change only after its tasks are ticked.
+- If `mise exec -- openspec ...` fails with `node: not found`, run
+  `mise exec node -- openspec ...` (node is not pinned in `mise.toml`).
+- Validate the active change with `openspec validate <change> --strict`;
+  `openspec validate --all --strict` currently reports pre-existing warnings
+  for `image-discovery-base-profiles` and `runtime-skybox-mcp-mount`.
 - Externally observable behavior belongs in the specs. Structural and security
   invariants stay in code, tests, and this file.
 
@@ -119,7 +124,8 @@ change's design says otherwise).
   or write path. → D12/D20 adapted
 - The launcher passes a read-only image descriptor in `SKYBOX_IMAGE` (image
   name/reference/kind, context, ordered base+top-level Containerfiles with
-  bounded content and one editable target, snapshot digest, optional
+  bounded content (4 KiB per file, 96 KiB serialized descriptor below Linux
+  `MAX_ARG_STRLEN`) and one editable target, snapshot digest, optional
   known-session suggestion path); `skybox-mcp` exposes it only as the read-only
   `skybox://containerfile` resource and may write one `suggest_containerfile`
   proposal inside the session data `suggestions/` path. Only human-run
@@ -224,7 +230,10 @@ NixOS module must not add system services, accounts, or groups.
   `packaging/PKGBUILD`; reset `pkgrel` to 1 for a new product version and
   refresh `sha256sums` by hand. A **packaging-only change** (dependencies,
   build/install hooks, checksum refresh, or an implementation-only rewrite)
-  bumps `pkgrel` via `./scripts/packaging` or manually. The Rust workspace is
+  bumps `pkgrel` via `./scripts/packaging` or manually. `./scripts/packaging`
+  has no check/dry-run mode: it increments `pkgrel` and runs `updpkgsums`, so
+  run it only when intentionally bumping a packaging revision, not to verify a
+  code/docs-only change. The Rust workspace is
   copied in `prepare()` and is not in `source=()`; edits to the `.install` hook
   or built-in image definitions under `packaging/images/` (including the
   `packaging/Containerfile{,.base-arch-1}` symlinks) still need a revision,
@@ -262,3 +271,5 @@ must be valid `nu`: no `\` line continuations, no `&&`/`||` (use `;` and
 `try { } catch { }`), and `$env.NAME` for environment variables. Put shell
 examples in ` ```nu ` blocks and parse-check them (for example
 `nu --ide-check 100 <file>` and ensure no error diagnostics) before committing.
+`nu` is not pinned in `mise.toml`; run `mise exec nu -- nu --ide-check 100
+<file>` when `nu` is not on `PATH`.

@@ -58,13 +58,15 @@ planned image, alongside `SKYBOX_EXPORTS`. It contains:
   location under session data.
 
 The descriptor content is read on the host from the same plan `prepare_image`
-uses, bounded (for example 256 KiB per Containerfile) so a pathological file
-cannot grow the container environment without limit; oversized definitions
-report no inline content rather than blocking launch. Add the descriptor to
-`ContainerSpec` and hash it into `spec_fingerprint`, so a recreated container
-always receives the current snapshot. `skybox-mcp` parses it strictly and lists
-`skybox://containerfile` as a second read-only resource next to
-`skybox://exports`; reading it returns the JSON descriptor. It needs no bridge
+uses, bounded to 4 KiB per Containerfile and 96 KiB for the whole serialized
+descriptor so JSON escaping and both base+top-level entries still fit safely
+below Linux `MAX_ARG_STRLEN` (~128 KiB) for the `--env SKYBOX_IMAGE=...` argv
+string. Oversized or over-budget definitions report no inline content rather
+than blocking launch. Add the descriptor to `ContainerSpec` and hash it into
+`spec_fingerprint`, so a recreated container always receives the current
+snapshot. `skybox-mcp` parses it strictly and lists `skybox://containerfile` as
+a second read-only resource next to `skybox://exports`; reading it returns the
+JSON descriptor. It needs no bridge
 and no credential. Prebuilt images return the reference and an empty
 `containerfiles` list. One-off `skybox opencode` containers get the descriptor
 for visibility, but only known-session contexts include a suggestion target.
@@ -132,8 +134,11 @@ project path, session id; unknown or ambiguous targets refuse). Suggestion
 JSON validation rejects symlinks, non-regular files, unknown fields, missing
 fields, and oversized fields. `suggestions` lists all pending entries across
 session records; `diff` prints the summary, target image, destination rule, and
-a unified-style line diff of the top-level Containerfile without writing.
-`reject` removes only the suggestion.
+a unified-style line diff of the top-level Containerfile without writing. A
+stale proposal (current image, reference, source path, or snapshot digest no
+longer matches) still renders in `diff` with an explicit stale/current-mismatch
+warning so the human can inspect it; `approve` refuses stale suggestions without
+changes. `reject` removes only the suggestion.
 
 `approve` runs entirely on the host and does not invoke Podman:
 
@@ -189,8 +194,10 @@ Reopen if users want to promote a materialized image to project/global config
 
 - **Stale suggestion after image edits** -> approval re-plans and compares
   target/source/digest; refuses and keeps the suggestion for inspection.
-- **Descriptor environment size** -> bounded Containerfile sizes; oversized
-  content is reported as unavailable instead of blocking session launch.
+- **Descriptor environment size** -> bounded Containerfile content (4 KiB per
+  file, 96 KiB serialized descriptor, safely below the ~128 KiB argv/env
+  argument limit); oversized or over-budget content is reported as unavailable
+  instead of blocking session launch.
 - **Single pending suggestion per session; latest tool call overwrites** ->
   simple state and tests; the human always inspects the current diff before
   approval, and reject clears it.

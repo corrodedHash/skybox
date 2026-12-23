@@ -10,17 +10,22 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod atomic;
 mod bridge;
 mod config;
+mod image_cli;
+mod image_descriptor;
+mod image_suggestion;
 mod images;
 mod install;
+mod line_diff;
 mod paths;
 mod podman;
 mod preflight;
 mod session;
+mod table;
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -31,9 +36,7 @@ use images::PreparedImage;
 use paths::{canonical_project, session_id, validate_project_path, Paths};
 use podman::{ContainerSpec, SharedLayer};
 use session::{BridgeState, SessionRecord};
-use skybox_types::session::{
-    exports_descriptor, format_image_descriptor, ContainerfileSuggestion, ExportEntry, ImageKind,
-};
+use skybox_types::session::{exports_descriptor, ExportEntry};
 
 fn main() {
     let code = match run() {
@@ -66,7 +69,7 @@ fn run() -> Result<(), i32> {
         return opencode_command(&args[1..]);
     }
     if is_image_command(&args) {
-        return image_command(&args[1..]);
+        return image_cli::image_command(&args[1..]);
     }
 
     let mut positional = args;
@@ -303,7 +306,7 @@ fn list_command(args: &[OsString]) -> Result<(), i32> {
         return Ok(());
     }
     let podman = preflight::resolve_podman_binary();
-    let rows: Vec<(String, String, String, String)> = records
+    let rows: Vec<Vec<String>> = records
         .iter()
         .map(|record| {
             let project = record
@@ -317,56 +320,10 @@ fn list_command(args: &[OsString]) -> Result<(), i32> {
                 Some(podman) => podman::container_state(podman, &record.container_name),
                 None => "stopped",
             };
-            (project, record.session_id.clone(), image, state.to_owned())
+            vec![project, record.session_id.clone(), image, state.to_owned()]
         })
         .collect();
-    let headers = ("PROJECT", "SESSION", "IMAGE", "STATE");
-    let widths = [
-        rows.iter()
-            .map(|row| row.0.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.0.len()),
-        rows.iter()
-            .map(|row| row.1.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.1.len()),
-        rows.iter()
-            .map(|row| row.2.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.2.len()),
-        rows.iter()
-            .map(|row| row.3.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.3.len()),
-    ];
-    println!(
-        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}",
-        headers.0,
-        headers.1,
-        headers.2,
-        headers.3,
-        w0 = widths[0],
-        w1 = widths[1],
-        w2 = widths[2],
-        w3 = widths[3]
-    );
-    for row in &rows {
-        println!(
-            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}",
-            row.0,
-            row.1,
-            row.2,
-            row.3,
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2],
-            w3 = widths[3]
-        );
-    }
+    table::print_table(&["PROJECT", "SESSION", "IMAGE", "STATE"], &rows);
     println!("close one: skybox unmount <project|id>");
     Ok(())
 }
@@ -708,13 +665,7 @@ fn launch(flags: &Flags) -> Result<(), i32> {
     })?;
     let (prepared_image, image_plan) =
         images::prepare_image_with_plan(&podman, &config, &effective_image, &images_dir, version)?;
-
-    let (data_dir, _home, layer) = ensure_session_directories(&paths, &session_id, &project)
-        .map_err(|error| {
-            eprintln!("skybox: {error}");
-            1
-        })?;
-    let descriptor = images::describe_image(
+    let image_descriptor = image_descriptor::describe_image_text(
         &config,
         &effective_image,
         &image_plan,
@@ -724,7 +675,12 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         eprintln!("skybox: {error}");
         1
     })?;
-    let image_descriptor = format_image_descriptor(&descriptor);
+
+    let (data_dir, _home, layer) = ensure_session_directories(&paths, &session_id, &project)
+        .map_err(|error| {
+            eprintln!("skybox: {error}");
+            1
+        })?;
     session::ensure_private_dir(&state_dir).map_err(|error| {
         eprintln!("skybox: {error}");
         1
@@ -907,6 +863,19 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
 
     let (prepared_image, image_plan) =
         images::prepare_image_with_plan(&podman, &config, &effective_image, &images_dir, version)?;
+    let suggestion_path = record_opt
+        .as_ref()
+        .map(|record| session::suggestion_path(&paths, &record.session_id));
+    let image_descriptor = image_descriptor::describe_image_text(
+        &config,
+        &effective_image,
+        &image_plan,
+        suggestion_path.as_deref(),
+    )
+    .map_err(|error| {
+        eprintln!("skybox: {error}");
+        1
+    })?;
 
     layer.initialize().map_err(|error| {
         eprintln!("skybox: {error}");
@@ -921,17 +890,6 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                     1
                 })?
                 .0;
-            let descriptor = images::describe_image(
-                &config,
-                &effective_image,
-                &image_plan,
-                Some(&session::suggestion_path(&paths, &record.session_id)),
-            )
-            .map_err(|error| {
-                eprintln!("skybox: {error}");
-                1
-            })?;
-            let image_descriptor = format_image_descriptor(&descriptor);
             let runtime_dir =
                 ensure_session_runtime(&paths, &record.session_id).map_err(|error| {
                     eprintln!("skybox: {error}");
@@ -952,15 +910,10 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                 mcp_binary: mcp_binary.clone(),
                 runtime_dir: Some(runtime_dir),
                 exports_descriptor: descriptor_for(&record),
-                image_descriptor,
+                image_descriptor: image_descriptor.clone(),
             }
         }
         None => {
-            let descriptor = images::describe_image(&config, &effective_image, &image_plan, None)
-                .map_err(|error| {
-                    eprintln!("skybox: {error}");
-                    1
-                })?;
             ContainerSpec {
                 container_name: None,
                 session_id: None,
@@ -974,7 +927,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                 mcp_binary,
                 runtime_dir: None,
                 exports_descriptor: exports_descriptor(&[]).to_string(),
-                image_descriptor: format_image_descriptor(&descriptor),
+                image_descriptor,
             }
         }
     };
@@ -989,640 +942,6 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     } else {
         1
     })
-}
-
-fn print_image_usage() {
-    println!(
-        "skybox image — review and approve or discard pending Containerfile suggestions\n\
-         \n\
-         Usage:\n\
-         \x20\x20skybox image suggestions                     list pending suggestions across sessions\n\
-         \x20\x20skybox image diff [project|id]               show a pending suggestion and line diff\n\
-         \x20\x20skybox image approve [project|id] [--as <name>]  apply a pending suggestion on the host\n\
-         \x20\x20skybox image reject [project|id]              discard a pending suggestion\n\
-         \n\
-         Agent tool `suggest_containerfile` records a proposal in the session's data\n\
-         directory; only these human-run host commands modify image definitions. Approval\n\
-         does not run Podman or build an image: the next `skybox` launch does."
-    );
-}
-
-fn image_command(args: &[OsString]) -> Result<(), i32> {
-    let Some(subcommand) = args.first() else {
-        eprintln!(
-            "skybox: `skybox image` requires a subcommand (`suggestions`, `diff`, `approve`, `reject`)"
-        );
-        return Err(2);
-    };
-    if wants_help(subcommand) {
-        print_image_usage();
-        return Ok(());
-    }
-    match subcommand.to_str() {
-        Some("suggestions") => image_suggestions_command(&args[1..]),
-        Some("diff") => image_diff_command(&args[1..]),
-        Some("approve") => image_approve_command(&args[1..]),
-        Some("reject") => image_reject_command(&args[1..]),
-        Some(other) => {
-            eprintln!(
-                "skybox: unknown image subcommand `{other}` — use `skybox image suggestions|diff|approve|reject`"
-            );
-            Err(2)
-        }
-        None => {
-            eprintln!("skybox: image subcommand must be valid UTF-8");
-            Err(2)
-        }
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ImageTargetArgs {
-    target: Option<OsString>,
-    as_name: Option<String>,
-    help: bool,
-}
-
-fn parse_image_target_args(args: &[OsString], allow_as: bool) -> Result<ImageTargetArgs, String> {
-    let mut parsed = ImageTargetArgs::default();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        match arg.to_str() {
-            Some("--help") | Some("-h") => {
-                parsed.help = true;
-                index += 1;
-            }
-            Some("--as") if allow_as => {
-                if parsed.as_name.is_some() {
-                    return Err("`--as` may be given only once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("`--as` requires an image name".to_owned());
-                };
-                let Some(text) = value.to_str().filter(|text| !text.is_empty()) else {
-                    return Err("`--as` requires a non-empty UTF-8 image name".to_owned());
-                };
-                parsed.as_name = Some(text.to_owned());
-                index += 2;
-            }
-            Some(text) if allow_as && text.starts_with("--as=") => {
-                if parsed.as_name.is_some() {
-                    return Err("`--as` may be given only once".to_owned());
-                }
-                let value = &text["--as=".len()..];
-                if value.is_empty() {
-                    return Err("`--as` requires a non-empty image name".to_owned());
-                }
-                parsed.as_name = Some(value.to_owned());
-                index += 1;
-            }
-            Some(text) if text.starts_with('-') => {
-                return Err(format!("unknown option `{text}`"));
-            }
-            _ => {
-                if parsed.target.is_some() {
-                    return Err("takes at most one project or session id".to_owned());
-                }
-                parsed.target = Some(arg.clone());
-                index += 1;
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-fn image_suggestions_command(args: &[OsString]) -> Result<(), i32> {
-    if let Some(first) = args.first() {
-        if wants_help(first) && args.len() == 1 {
-            print_image_usage();
-            return Ok(());
-        }
-    }
-    if !args.is_empty() {
-        eprintln!("skybox: `skybox image suggestions` takes no arguments");
-        return Err(2);
-    }
-    let paths = load_paths()?;
-    let records = session::list_records(&paths).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    let mut rows: Vec<(String, String, String, String)> = Vec::new();
-    for record in &records {
-        let Some(suggestion) =
-            session::load_pending_suggestion(&paths, &record.session_id).map_err(|error| {
-                eprintln!("skybox: {error}");
-                1
-            })?
-        else {
-            continue;
-        };
-        let project = record
-            .projects
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let summary = suggestion
-            .summary
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        rows.push((
-            project,
-            record.session_id.clone(),
-            suggestion.target.name.clone(),
-            summary,
-        ));
-    }
-    if rows.is_empty() {
-        println!("skybox: no pending Containerfile suggestions");
-        return Ok(());
-    }
-    let headers = ("PROJECT", "SESSION", "IMAGE", "SUMMARY");
-    let widths = [
-        rows.iter()
-            .map(|row| row.0.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.0.len()),
-        rows.iter()
-            .map(|row| row.1.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.1.len()),
-        rows.iter()
-            .map(|row| row.2.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.2.len()),
-        rows.iter()
-            .map(|row| row.3.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(headers.3.len()),
-    ];
-    println!(
-        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}",
-        headers.0,
-        headers.1,
-        headers.2,
-        headers.3,
-        w0 = widths[0],
-        w1 = widths[1],
-        w2 = widths[2],
-        w3 = widths[3]
-    );
-    for row in &rows {
-        println!(
-            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}",
-            row.0,
-            row.1,
-            row.2,
-            row.3,
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2],
-            w3 = widths[3]
-        );
-    }
-    println!(
-        "inspect: skybox image diff <project|id>; apply: skybox image approve <project|id>"
-    );
-    Ok(())
-}
-
-struct ResolvedSessionImage {
-    descriptor: skybox_types::session::ImageDescriptor,
-    images_dir: PathBuf,
-}
-
-fn resolve_session_image(
-    config: &Config,
-    record: &SessionRecord,
-) -> Result<ResolvedSessionImage, String> {
-    let project = record
-        .projects
-        .first()
-        .ok_or_else(|| "session record has no project path".to_owned())?;
-    let effective_image = match &record.image_override {
-        Some(name) => {
-            config.validate_image_name(name)?;
-            name.clone()
-        }
-        None => config.resolve_name(None, project)?,
-    };
-    let images_dir = images::images_dir();
-    let version = env!("CARGO_PKG_VERSION");
-    let plan = images::plan_image(config, &effective_image, &images_dir, version)?;
-    let descriptor = images::describe_image(config, &effective_image, &plan, None)?;
-    Ok(ResolvedSessionImage {
-        descriptor,
-        images_dir,
-    })
-}
-
-fn load_suggestion_for(record: &SessionRecord, paths: &Paths) -> Result<ContainerfileSuggestion, i32> {
-    match session::load_pending_suggestion(paths, &record.session_id) {
-        Ok(Some(suggestion)) => Ok(suggestion),
-        Ok(None) => {
-            eprintln!(
-                "skybox: no pending Containerfile suggestion for session {}",
-                record.session_id
-            );
-            Err(1)
-        }
-        Err(error) => {
-            eprintln!("skybox: {error}");
-            Err(1)
-        }
-    }
-}
-
-fn validate_current_suggestion(
-    suggestion: &ContainerfileSuggestion,
-    resolved: &ResolvedSessionImage,
-) -> Result<(), String> {
-    let editable = resolved.descriptor.editable_path().map(str::to_owned);
-    if suggestion.target.name != resolved.descriptor.name
-        || suggestion.target.reference != resolved.descriptor.reference
-        || suggestion.target.kind != resolved.descriptor.kind
-        || suggestion.target.source != editable
-        || suggestion.digest != resolved.descriptor.digest
-    {
-        return Err(
-            "pending Containerfile suggestion is stale (the session image, definition, or content \
-             changed) — discard it with `skybox image reject` and ask the agent to suggest again"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-enum SuggestionDestination {
-    InPlace(PathBuf),
-    NewUserImage { name: String, path: PathBuf },
-}
-
-fn suggestion_destination(
-    config: &Config,
-    paths: &Paths,
-    suggestion: &ContainerfileSuggestion,
-    resolved: &ResolvedSessionImage,
-    as_name: Option<&str>,
-    validate_new_image: bool,
-) -> Result<SuggestionDestination, String> {
-    match resolved.descriptor.kind {
-        ImageKind::Containerfile => {
-            if as_name.is_some() {
-                return Err(
-                    "`--as` is only used when approving a built-in or prebuilt image suggestion"
-                        .to_owned(),
-                );
-            }
-            let source = suggestion
-                .target
-                .source
-                .as_deref()
-                .ok_or_else(|| "pending suggestion has no editable Containerfile path".to_owned())?;
-            Ok(SuggestionDestination::InPlace(PathBuf::from(source)))
-        }
-        ImageKind::Builtin | ImageKind::Prebuilt => {
-            let name = match as_name {
-                Some(name) => name.to_owned(),
-                None => format!("{}-custom", resolved.descriptor.name),
-            };
-            if validate_new_image {
-                images::validate_new_user_image_name(config, &paths.user_images_dir(), &name)?;
-            }
-            let path = paths.user_images_dir().join(&name).join("Containerfile");
-            Ok(SuggestionDestination::NewUserImage { name, path })
-        }
-    }
-}
-
-fn image_diff_command(args: &[OsString]) -> Result<(), i32> {
-    let parsed = parse_image_target_args(args, false).map_err(|error| {
-        eprintln!("skybox: `skybox image diff` {error}");
-        2
-    })?;
-    if parsed.help {
-        print_image_usage();
-        return Ok(());
-    }
-    let (paths, config) = load_paths_and_config()?;
-    let record = resolve_target_record(&paths, parsed.target.as_deref())?;
-    let suggestion = load_suggestion_for(&record, &paths)?;
-    let resolved = resolve_session_image(&config, &record).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    validate_current_suggestion(&suggestion, &resolved).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    let destination =
-        suggestion_destination(&config, &paths, &suggestion, &resolved, None, false).map_err(
-            |error| {
-                eprintln!("skybox: {error}");
-                1
-            },
-        )?;
-
-    let editable_entry = resolved
-        .descriptor
-        .containerfiles
-        .iter()
-        .find(|entry| entry.editable);
-    let old_content = editable_entry.and_then(|entry| entry.content.as_deref());
-    let old_label = editable_entry
-        .map(|entry| entry.path.as_str())
-        .unwrap_or("/dev/null");
-    let new_label = match &destination {
-        SuggestionDestination::InPlace(path) => path.display().to_string(),
-        SuggestionDestination::NewUserImage { path, .. } => path.display().to_string(),
-    };
-
-    println!(
-        "target image: {} ({}, {})",
-        resolved.descriptor.name,
-        resolved.descriptor.reference,
-        resolved.descriptor.kind.as_str()
-    );
-    match &destination {
-        SuggestionDestination::InPlace(path) => {
-            println!("destination: replace {} in place", path.display());
-        }
-        SuggestionDestination::NewUserImage { name, path } => {
-            println!(
-                "destination: new user image `{name}` at {}",
-                path.display()
-            );
-        }
-    }
-    println!("summary: {}", suggestion.summary);
-    if old_content.is_none() && editable_entry.is_some() {
-        println!(
-            "note: the current editable Containerfile content is unavailable (exceeds the inline bound)"
-        );
-    }
-    print!(
-        "{}",
-        render_line_diff(
-            old_content.unwrap_or_default(),
-            &suggestion.containerfile,
-            old_label,
-            &new_label
-        )
-    );
-    Ok(())
-}
-
-fn image_reject_command(args: &[OsString]) -> Result<(), i32> {
-    let parsed = parse_image_target_args(args, false).map_err(|error| {
-        eprintln!("skybox: `skybox image reject` {error}");
-        2
-    })?;
-    if parsed.help {
-        print_image_usage();
-        return Ok(());
-    }
-    let paths = load_paths()?;
-    let record = resolve_target_record(&paths, parsed.target.as_deref())?;
-    let _suggestion = load_suggestion_for(&record, &paths)?;
-    let removed = session::remove_pending_suggestion(&paths, &record.session_id).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    if !removed {
-        eprintln!(
-            "skybox: no pending Containerfile suggestion for session {}",
-            record.session_id
-        );
-        return Err(1);
-    }
-    println!(
-        "skybox: rejected pending Containerfile suggestion for session {} (no image files changed)",
-        record.session_id
-    );
-    Ok(())
-}
-
-fn image_approve_command(args: &[OsString]) -> Result<(), i32> {
-    let parsed = parse_image_target_args(args, true).map_err(|error| {
-        eprintln!("skybox: `skybox image approve` {error}");
-        2
-    })?;
-    if parsed.help {
-        print_image_usage();
-        return Ok(());
-    }
-    let (paths, config) = load_paths_and_config()?;
-    let record = resolve_target_record(&paths, parsed.target.as_deref())?;
-    let suggestion = load_suggestion_for(&record, &paths)?;
-    let resolved = resolve_session_image(&config, &record).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    validate_current_suggestion(&suggestion, &resolved).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    images::validate_containerfile_proposal(&suggestion.containerfile, &resolved.images_dir)
-        .map_err(|error| {
-            eprintln!("skybox: invalid proposed Containerfile: {error}");
-            1
-        })?;
-    let destination = suggestion_destination(
-        &config,
-        &paths,
-        &suggestion,
-        &resolved,
-        parsed.as_name.as_deref(),
-        true,
-    )
-    .map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-
-    match destination {
-        SuggestionDestination::InPlace(path) => {
-            images::replace_user_containerfile(&path, &suggestion.containerfile).map_err(
-                |error| {
-                    eprintln!("skybox: {error}");
-                    1
-                },
-            )?;
-            session::remove_pending_suggestion(&paths, &record.session_id).map_err(|error| {
-                eprintln!(
-                    "skybox: Containerfile was updated, but the pending suggestion could not be removed: {error}"
-                );
-                1
-            })?;
-            println!(
-                "skybox: approved Containerfile suggestion for session {}: updated {}",
-                record.session_id,
-                path.display()
-            );
-            println!(
-                "skybox: the next `skybox` launch rebuilds the image and recreates the container if needed"
-            );
-            Ok(())
-        }
-        SuggestionDestination::NewUserImage { name, .. } => {
-            let created = images::materialize_user_image(
-                &paths.user_images_dir(),
-                &name,
-                &suggestion.containerfile,
-            )
-            .map_err(|error| {
-                eprintln!("skybox: {error}");
-                1
-            })?;
-            let state_dir = paths.session_state_dir(&record.session_id);
-            let mut updated = record.clone();
-            updated.image_override = Some(name.clone());
-            if let Err(error) = session::write_record(&state_dir, &updated) {
-                if let Some(directory) = created.parent() {
-                    let _ = fs::remove_dir_all(directory);
-                }
-                eprintln!(
-                    "skybox: could not record session image override: {error} — removed {}",
-                    created
-                        .parent()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "the new image directory".to_owned())
-                );
-                return Err(1);
-            }
-            session::remove_pending_suggestion(&paths, &record.session_id).map_err(|error| {
-                eprintln!(
-                    "skybox: new user image `{name}` was created and recorded, but the pending suggestion could not be removed: {error}"
-                );
-                1
-            })?;
-            println!(
-                "skybox: approved Containerfile suggestion for session {}: created new user image `{name}` at {}",
-                record.session_id,
-                created.display()
-            );
-            println!(
-                "skybox: this session's image is now `{name}` (stored as image_override); the next `skybox` launch builds it and recreates the container if needed"
-            );
-            Ok(())
-        }
-    }
-}
-
-enum DiffOp {
-    Equal(String),
-    Delete(String),
-    Add(String),
-}
-
-fn line_diff(old: &[&str], new: &[&str]) -> Vec<DiffOp> {
-    let mut prefix = 0;
-    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < old.len() - prefix
-        && suffix < new.len() - prefix
-        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let old_mid = &old[prefix..old.len() - suffix];
-    let new_mid = &new[prefix..new.len() - suffix];
-    let mut ops: Vec<DiffOp> = old[..prefix]
-        .iter()
-        .map(|line| DiffOp::Equal((*line).to_owned()))
-        .collect();
-
-    let cells = (old_mid.len() + 1)
-        .checked_mul(new_mid.len() + 1)
-        .unwrap_or(usize::MAX);
-    if cells <= 4_000_000 {
-        let rows = old_mid.len() + 1;
-        let cols = new_mid.len() + 1;
-        let mut table = vec![0u32; rows * cols];
-        for i in (0..old_mid.len()).rev() {
-            for j in (0..new_mid.len()).rev() {
-                table[i * cols + j] = if old_mid[i] == new_mid[j] {
-                    table[(i + 1) * cols + (j + 1)] + 1
-                } else {
-                    table[(i + 1) * cols + j].max(table[i * cols + (j + 1)])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < old_mid.len() && j < new_mid.len() {
-            if old_mid[i] == new_mid[j] {
-                ops.push(DiffOp::Equal(old_mid[i].to_owned()));
-                i += 1;
-                j += 1;
-            } else if table[(i + 1) * cols + j] >= table[i * cols + (j + 1)] {
-                ops.push(DiffOp::Delete(old_mid[i].to_owned()));
-                i += 1;
-            } else {
-                ops.push(DiffOp::Add(new_mid[j].to_owned()));
-                j += 1;
-            }
-        }
-        while i < old_mid.len() {
-            ops.push(DiffOp::Delete(old_mid[i].to_owned()));
-            i += 1;
-        }
-        while j < new_mid.len() {
-            ops.push(DiffOp::Add(new_mid[j].to_owned()));
-            j += 1;
-        }
-    } else {
-        for line in old_mid {
-            ops.push(DiffOp::Delete((*line).to_owned()));
-        }
-        for line in new_mid {
-            ops.push(DiffOp::Add((*line).to_owned()));
-        }
-    }
-    for line in &old[old.len() - suffix..] {
-        ops.push(DiffOp::Equal((*line).to_owned()));
-    }
-    ops
-}
-
-fn render_line_diff(old: &str, new: &str, old_label: &str, new_label: &str) -> String {
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    let mut out = String::new();
-    out.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
-    out.push_str(&format!(
-        "@@ -1,{} +1,{} @@\n",
-        old_lines.len(),
-        new_lines.len()
-    ));
-    for op in line_diff(&old_lines, &new_lines) {
-        match op {
-            DiffOp::Equal(line) => {
-                out.push(' ');
-                out.push_str(&line);
-                out.push('\n');
-            }
-            DiffOp::Delete(line) => {
-                out.push('-');
-                out.push_str(&line);
-                out.push('\n');
-            }
-            DiffOp::Add(line) => {
-                out.push('+');
-                out.push_str(&line);
-                out.push('\n');
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1706,6 +1025,7 @@ mod tests {
         assert!(is_vm_command(&[OsString::from("vm"), OsString::from("up")]));
         assert!(is_opencode_command(&[OsString::from("opencode")]));
         assert!(is_list_command(&[OsString::from("list")]));
+        assert!(is_image_command(&[OsString::from("image")]));
         assert!(is_unmount_command(&[OsString::from("unmount")]));
         assert!(is_session_command(&[
             OsString::from("session"),
@@ -1769,6 +1089,12 @@ mod tests {
     fn runtime_source_has_no_retired_machinery() {
         let sources = [
             include_str!("main.rs"),
+            include_str!("atomic.rs"),
+            include_str!("image_cli.rs"),
+            include_str!("image_descriptor.rs"),
+            include_str!("image_suggestion.rs"),
+            include_str!("line_diff.rs"),
+            include_str!("table.rs"),
             include_str!("paths.rs"),
             include_str!("config.rs"),
             include_str!("images.rs"),
@@ -1780,9 +1106,14 @@ mod tests {
             include_str!("bridge.rs"),
             include_str!("../../skybox-bridge/src/main.rs"),
             include_str!("../../skybox-mcp/src/main.rs"),
+            include_str!("../../skybox-mcp/src/image.rs"),
+            include_str!("../../skybox-mcp/src/suggestion.rs"),
             include_str!("../../skybox-policy/src/lib.rs"),
             include_str!("../../skybox-policy/src/export.rs"),
             include_str!("../../skybox-types/src/lib.rs"),
+            include_str!("../../skybox-types/src/session/mod.rs"),
+            include_str!("../../skybox-types/src/session/image.rs"),
+            include_str!("../../skybox-types/src/session/suggestion.rs"),
             include_str!("../../skybox-proto/src/lib.rs"),
             include_str!("../../skybox-egress/src/lib.rs"),
         ];
@@ -1805,52 +1136,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn line_diff_renders_unified_style_changes() {
-        let diff = render_line_diff(
-            "FROM scratch\nRUN echo old\n",
-            "FROM scratch\nRUN echo new\n",
-            "/config/Containerfile",
-            "/config/Containerfile",
-        );
-        assert!(diff.starts_with("--- /config/Containerfile\n+++ /config/Containerfile\n"));
-        assert!(diff.contains("@@ -1,2 +1,2 @@"), "{diff}");
-        assert!(diff.contains(" FROM scratch\n"), "{diff}");
-        assert!(diff.contains("-RUN echo old\n"), "{diff}");
-        assert!(diff.contains("+RUN echo new\n"), "{diff}");
-
-        let added = render_line_diff("", "FROM scratch\n", "/dev/null", "/new/Containerfile");
-        assert!(added.contains("+FROM scratch\n"), "{added}");
-    }
-
-    #[test]
-    fn image_target_args_parse_as_and_reject_extra_or_unknown_arguments() {
-        let parsed = parse_image_target_args(
-            &[
-                OsString::from("my-app-0123456789ab"),
-                OsString::from("--as"),
-                OsString::from("custom"),
-            ],
-            true,
-        )
-        .unwrap();
-        assert_eq!(parsed.target, Some(OsString::from("my-app-0123456789ab")));
-        assert_eq!(parsed.as_name.as_deref(), Some("custom"));
-        assert!(!parsed.help);
-
-        let equals = parse_image_target_args(&[OsString::from("--as=other")], true).unwrap();
-        assert_eq!(equals.as_name.as_deref(), Some("other"));
-        assert!(parse_image_target_args(&[OsString::from("--as")], true).is_err());
-        assert!(
-            parse_image_target_args(&[OsString::from("--as"), OsString::from("a")], false)
-                .unwrap_err()
-                .contains("unknown option")
-        );
-        assert!(parse_image_target_args(
-            &[OsString::from("one"), OsString::from("two")],
-            true
-        )
-        .unwrap_err()
-        .contains("at most one"));
-    }
 }

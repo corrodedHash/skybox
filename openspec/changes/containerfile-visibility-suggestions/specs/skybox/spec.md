@@ -1,5 +1,10 @@
 # Spec Delta
 
+## Purpose
+
+Define the human host commands for reviewing, applying, or discarding pending
+session-scoped Containerfile suggestions safely.
+
 ## ADDED Requirements
 
 ### Requirement: Review and approve Containerfile suggestions
@@ -13,6 +18,10 @@
 #### Scenario: Show a pending suggestion diff
 - **WHEN** the user runs `skybox image diff` in a session project or with a listed project/session identifier that has a pending suggestion
 - **THEN** the command prints the target image, the source path or new user image name, the summary, and the change to the top-level Containerfile without modifying anything.
+
+#### Scenario: Stale suggestion remains inspectable
+- **WHEN** the session's effective image definition changed after a suggestion was recorded and the user runs `skybox image diff`
+- **THEN** the command still prints the pending proposal and target with an explicit stale/current-mismatch warning, while `skybox image approve` refuses it non-zero without changing anything.
 
 #### Scenario: Approve and reject commands
 - **WHEN** the user runs `skybox image approve` or `skybox image reject` for a pending suggestion

@@ -11,10 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+mod image;
+mod suggestion;
+
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -26,13 +29,14 @@ use skybox_proto::{
     error, parse_frame, read_frame, result, tool_failure, write_frame, DEFAULT_PROTOCOL,
     SUPPORTED_PROTOCOLS,
 };
-use skybox_types::session::{self, ContainerfileSuggestion, ExportEntry, ImageDescriptor};
+use skybox_types::session::{self, ExportEntry};
 use skybox_types::{limits, CAPABILITIES};
+
+use crate::image::{containerfile_resource, ImageSource, CONTAINERFILE_URI};
 
 // The product version is inherited from the workspace Cargo.toml (D17).
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXPORTS_URI: &str = "skybox://exports";
-const CONTAINERFILE_URI: &str = "skybox://containerfile";
 const RESOURCE_MIME: &str = "application/json";
 const MAX_RESPONSE: usize = 1_048_576;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -125,55 +129,6 @@ fn exports_resource() -> Value {
         "description": "Read-only list of the session's exported projects: project name, path visible in the container, and host source. Session worktrees are not exports.",
         "mimeType": RESOURCE_MIME,
     })
-}
-
-fn containerfile_resource() -> Value {
-    json!({
-        "uri": CONTAINERFILE_URI,
-        "name": "containerfile",
-        "title": "Session image definition",
-        "description": "Read-only snapshot of the effective sandbox image definition: image name, reference, kind, build context, ordered base-profile and top-level Containerfiles, snapshot digest, and optional session suggestion location. Prebuilt images have no local Containerfile.",
-        "mimeType": RESOURCE_MIME,
-    })
-}
-
-/// Read-only view of the session's effective image definition.
-///
-/// The launcher passes the descriptor through `SKYBOX_IMAGE`; the shim never
-/// asks a bridge and never reads host image files.
-pub struct ImageSource {
-    descriptor: Option<String>,
-}
-
-impl ImageSource {
-    pub fn from_env() -> Self {
-        match std::env::var(session::IMAGE_ENV) {
-            Ok(value) if !value.is_empty() => Self::from_descriptor(value),
-            _ => Self { descriptor: None },
-        }
-    }
-
-    pub fn from_descriptor(text: impl Into<String>) -> Self {
-        Self {
-            descriptor: Some(text.into()),
-        }
-    }
-
-    fn descriptor(&self) -> Result<ImageDescriptor, String> {
-        match self.descriptor.as_deref() {
-            None | Some("") => Err(format!(
-                "missing {} image descriptor from the launcher",
-                session::IMAGE_ENV
-            )),
-            Some(text) => session::parse_image_descriptor(text)
-                .map_err(|err| format!("invalid {} image descriptor: {err}", session::IMAGE_ENV)),
-        }
-    }
-
-    fn payload(&self) -> Result<Value, String> {
-        let descriptor = self.descriptor()?;
-        Ok(session::image_descriptor_to_json(&descriptor))
-    }
 }
 
 /// Connects to the fixed session bridge socket, lazily, on every call.
@@ -397,185 +352,6 @@ fn content_text(tool_result: &Value) -> String {
     parts.join("\n")
 }
 
-fn validate_suggestion_path(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() {
-        return Err(format!(
-            "session suggestion path {} must be absolute",
-            path.display()
-        ));
-    }
-    if path.file_name().and_then(|name| name.to_str()) != Some(session::SUGGESTION_FILE_NAME) {
-        return Err(format!(
-            "session suggestion path {} must name {}",
-            path.display(),
-            session::SUGGESTION_FILE_NAME
-        ));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("session suggestion path {} has no parent", path.display()))?;
-    if parent.file_name().and_then(|name| name.to_str()) != Some(session::SUGGESTION_DIR_NAME) {
-        return Err(format!(
-            "session suggestion path {} must be inside the session's `{}` directory",
-            path.display(),
-            session::SUGGESTION_DIR_NAME
-        ));
-    }
-    let parent_metadata = fs::symlink_metadata(parent).map_err(|error| {
-        format!(
-            "session suggestion directory {} is unavailable: {error}",
-            parent.display()
-        )
-    })?;
-    if parent_metadata.file_type().is_symlink() {
-        return Err(format!(
-            "session suggestion directory {} must not be a symlink",
-            parent.display()
-        ));
-    }
-    if !parent_metadata.is_dir() {
-        return Err(format!(
-            "session suggestion directory {} is not a directory",
-            parent.display()
-        ));
-    }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "pending suggestion {} must not be a symlink",
-                    path.display()
-                ));
-            }
-            if !metadata.is_file() {
-                return Err(format!(
-                    "pending suggestion {} is not a regular file",
-                    path.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("could not stat {}: {error}", path.display())),
-    }
-    Ok(())
-}
-
-fn write_suggestion_file(
-    path: &Path,
-    suggestion: &ContainerfileSuggestion,
-) -> Result<(), String> {
-    validate_suggestion_path(path)?;
-    let mut text = session::format_containerfile_suggestion(suggestion);
-    text.push('\n');
-    if text.len() > session::MAX_SUGGESTION_BYTES {
-        return Err(format!(
-            "suggestion file would exceed {} bytes",
-            session::MAX_SUGGESTION_BYTES
-        ));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("session suggestion path {} has no parent", path.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("session suggestion path {} has no UTF-8 name", path.display()))?;
-    let temporary = parent.join(format!(".{file_name}.skybox-tmp-{}", std::process::id()));
-    match fs::symlink_metadata(&temporary) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!("{} must not be a symlink", temporary.display()))
-        }
-        Ok(metadata) if metadata.is_file() => {
-            fs::remove_file(&temporary).map_err(|error| {
-                format!("could not remove stale {}: {error}", temporary.display())
-            })?;
-        }
-        Ok(_) => {
-            return Err(format!(
-                "{} is not a regular file",
-                temporary.display()
-            ))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!("could not stat {}: {error}", temporary.display()))
-        }
-    }
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-    };
-    if let Err(error) = write() {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not write pending suggestion {}: {error}",
-            path.display()
-        ));
-    }
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not publish pending suggestion {}: {error}",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn suggest_containerfile(arguments: &Value, image: &ImageSource) -> Result<Value, String> {
-    let descriptor = image.descriptor()?;
-    let Some(object) = arguments.as_object() else {
-        return Err("arguments must be an object".to_owned());
-    };
-    for key in object.keys() {
-        if !matches!(key.as_str(), "containerfile" | "summary") {
-            return Err(format!("unexpected argument `{key}`"));
-        }
-    }
-    let Some(containerfile) = object.get("containerfile").and_then(Value::as_str) else {
-        return Err("missing string argument `containerfile`".to_owned());
-    };
-    let Some(summary) = object.get("summary").and_then(Value::as_str) else {
-        return Err("missing string argument `summary`".to_owned());
-    };
-    let suggestion =
-        session::containerfile_suggestion_from_descriptor(&descriptor, containerfile, summary)?;
-    let Some(suggestion_path) = descriptor.suggestion_path.as_deref() else {
-        return Err(
-            "suggestions are unavailable in this container because it has no known skybox session"
-                .to_owned(),
-        );
-    };
-    write_suggestion_file(Path::new(suggestion_path), &suggestion)?;
-    let suggestion_json = session::containerfile_suggestion_to_json(&suggestion);
-    Ok(json!({
-        "status": "pending_human_approval",
-        "message": concat!(
-            "Suggestion recorded in this session's data directory; host image configuration ",
-            "is unchanged. A human must review it with `skybox image diff` and apply it with ",
-            "`skybox image approve` (or discard it with `skybox image reject`) on the host. ",
-            "Approval does not build or start anything; the next `skybox` launch rebuilds the ",
-            "image and recreates the container if needed."
-        ),
-        "target": suggestion_json["target"].clone(),
-        "summary": suggestion.summary,
-        "digest": suggestion.digest,
-    }))
-}
-
-fn local_tool_success(payload: &Value) -> Value {
-    json!({
-        "content": [{"type": "text", "text": payload.to_string()}],
-        "isError": false,
-    })
-}
-
 /// Answer one JSON-RPC message. `None` means "notification: no response".
 pub fn handle_request(request: &Value, client: &dyn BridgeClient) -> Option<Value> {
     handle_request_full(
@@ -662,8 +438,8 @@ fn handle_request_full(
                 return Some(error(Some(id), -32602, "arguments must be an object", None));
             };
             if local {
-                return match suggest_containerfile(arguments, image) {
-                    Ok(payload) => Some(result(Some(id), local_tool_success(&payload))),
+                return match suggestion::suggest_containerfile(arguments, image) {
+                    Ok(payload) => Some(result(Some(id), suggestion::local_tool_success(&payload))),
                     Err(message) => Some(tool_failure(Some(id), &message)),
                 };
             }
@@ -890,34 +666,34 @@ mod tests {
         }
     }
 
-    struct FakeClient {
+    pub(crate) struct FakeClient {
         response: Result<Value, ToolError>,
         seen: RefCell<Option<(String, Value)>>,
     }
 
     impl FakeClient {
-        fn ok(response: Value) -> Self {
+        pub(crate) fn ok(response: Value) -> Self {
             Self {
                 response: Ok(response),
                 seen: RefCell::new(None),
             }
         }
 
-        fn err(message: &str) -> Self {
+        pub(crate) fn err(message: &str) -> Self {
             Self {
                 response: Err(ToolError::new(message)),
                 seen: RefCell::new(None),
             }
         }
 
-        fn seen(&self) -> Option<Value> {
+        pub(crate) fn seen(&self) -> Option<Value> {
             self.seen
                 .borrow()
                 .as_ref()
                 .map(|(_name, arguments)| arguments.clone())
         }
 
-        fn seen_call(&self) -> Option<(String, Value)> {
+        pub(crate) fn seen_call(&self) -> Option<(String, Value)> {
             self.seen.borrow().clone()
         }
     }
@@ -1220,304 +996,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response["error"]["code"], -32602);
-    }
-
-    fn sample_image_descriptor(
-        suggestion_path: Option<&Path>,
-        kind: session::ImageKind,
-    ) -> ImageDescriptor {
-        let digest =
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
-        match kind {
-            session::ImageKind::Prebuilt => ImageDescriptor {
-                name: "node".to_owned(),
-                reference: "docker.io/library/node:24".to_owned(),
-                kind,
-                context: None,
-                containerfiles: Vec::new(),
-                digest,
-                suggestion_path: suggestion_path.map(|path| path.display().to_string()),
-            },
-            _ => ImageDescriptor {
-                name: "rust".to_owned(),
-                reference: "localhost/skybox/rust:1.2.3".to_owned(),
-                kind,
-                context: Some("/config/skybox/images/rust".to_owned()),
-                containerfiles: vec![
-                    session::ImageContainerfile {
-                        role: session::ContainerfileRole::Base,
-                        profile: Some("arch-1".to_owned()),
-                        path: "/usr/share/skybox/images/bases/arch-1/Containerfile".to_owned(),
-                        content: Some("FROM scratch\n".to_owned()),
-                        editable: false,
-                    },
-                    session::ImageContainerfile {
-                        role: session::ContainerfileRole::Image,
-                        profile: None,
-                        path: "/config/skybox/images/rust/Containerfile".to_owned(),
-                        content: Some(
-                            "# skybox-base: arch-1\nARG SKYBOX_BASE\nFROM ${SKYBOX_BASE}\n"
-                                .to_owned(),
-                        ),
-                        editable: true,
-                    },
-                ],
-                digest,
-                suggestion_path: suggestion_path.map(|path| path.display().to_string()),
-            },
-        }
-    }
-
-    fn empty_exports() -> ExportSource {
-        ExportSource::from_descriptor(r#"{"exports":[]}"#)
-    }
-
-    fn read_containerfile(
-        client: &dyn BridgeClient,
-        image: &ImageSource,
-    ) -> Value {
-        handle_request_with_image(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 12,
-                "method": "resources/read",
-                "params": {"uri": CONTAINERFILE_URI},
-            }),
-            client,
-            &empty_exports(),
-            image,
-        )
-        .unwrap()
-    }
-
-    fn call_suggest(
-        client: &dyn BridgeClient,
-        image: &ImageSource,
-        arguments: Value,
-    ) -> Value {
-        handle_request_with_image(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 13,
-                "method": "tools/call",
-                "params": {"name": session::SUGGEST_CONTAINERFILE_TOOL, "arguments": arguments},
-            }),
-            client,
-            &empty_exports(),
-            image,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn containerfile_resource_reads_local_chain_and_prebuilt_without_a_bridge() {
-        let client = FakeClient::err("resources/read must not call the bridge");
-        let descriptor = sample_image_descriptor(None, session::ImageKind::Containerfile);
-        let image =
-            ImageSource::from_descriptor(session::format_image_descriptor(&descriptor));
-        let response = read_containerfile(&client, &image);
-        assert!(response.get("error").is_none());
-        assert_eq!(response["result"]["contents"][0]["uri"], CONTAINERFILE_URI);
-        assert_eq!(
-            response["result"]["contents"][0]["mimeType"],
-            RESOURCE_MIME
-        );
-        let payload: Value =
-            serde_json::from_str(response["result"]["contents"][0]["text"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(payload["name"], "rust");
-        assert_eq!(payload["reference"], "localhost/skybox/rust:1.2.3");
-        assert_eq!(payload["kind"], "containerfile");
-        assert_eq!(payload["context"], "/config/skybox/images/rust");
-        assert_eq!(payload["containerfiles"].as_array().unwrap().len(), 2);
-        assert_eq!(payload["containerfiles"][0]["role"], "base");
-        assert_eq!(payload["containerfiles"][0]["profile"], "arch-1");
-        assert_eq!(payload["containerfiles"][1]["role"], "image");
-        assert_eq!(payload["containerfiles"][1]["editable"], true);
-        assert!(payload["suggestion_path"].is_null());
-        assert!(client.seen().is_none());
-
-        let prebuilt = sample_image_descriptor(None, session::ImageKind::Prebuilt);
-        let image = ImageSource::from_descriptor(session::format_image_descriptor(&prebuilt));
-        let response = read_containerfile(&client, &image);
-        let payload: Value =
-            serde_json::from_str(response["result"]["contents"][0]["text"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(payload["kind"], "prebuilt");
-        assert_eq!(payload["reference"], "docker.io/library/node:24");
-        assert_eq!(payload["containerfiles"], json!([]));
-        assert!(payload["context"].is_null());
-        assert!(client.seen().is_none());
-    }
-
-    #[test]
-    fn containerfile_resource_reports_missing_or_invalid_descriptor() {
-        let client = FakeClient::err("must not call the bridge");
-        let missing = read_containerfile(&client, &ImageSource::from_descriptor(""));
-        assert_eq!(missing["error"]["code"], -32603);
-        let message = missing["error"]["message"].as_str().unwrap();
-        assert!(message.contains(session::IMAGE_ENV), "{message}");
-        assert!(message.contains("missing"), "{message}");
-
-        for bad in ["not json", "{}", r#"{"version":1}"#] {
-            let invalid = read_containerfile(&client, &ImageSource::from_descriptor(bad));
-            assert_eq!(invalid["error"]["code"], -32603, "{bad}");
-            let message = invalid["error"]["message"].as_str().unwrap();
-            assert!(message.contains(session::IMAGE_ENV), "{message}");
-            assert!(message.contains("descriptor"), "{message}");
-        }
-        assert!(client.seen().is_none());
-    }
-
-    #[test]
-    fn suggest_containerfile_writes_a_pending_suggestion_without_a_bridge() {
-        let temp = tempfile::tempdir().unwrap();
-        let suggestions_dir = temp.path().join("suggestions");
-        fs::create_dir_all(&suggestions_dir).unwrap();
-        let path = suggestions_dir.join(session::SUGGESTION_FILE_NAME);
-        let descriptor = sample_image_descriptor(Some(&path), session::ImageKind::Containerfile);
-        let image = ImageSource::from_descriptor(session::format_image_descriptor(&descriptor));
-        let client = FakeClient::err("suggest_containerfile must not call the bridge");
-
-        let proposed = "# skybox-base: arch-1\nARG SKYBOX_BASE\nFROM ${SKYBOX_BASE}\nRUN true\n";
-        let response = call_suggest(
-            &client,
-            &image,
-            json!({"containerfile": proposed, "summary": "add a build step"}),
-        );
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        let payload: Value =
-            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(payload["status"], "pending_human_approval");
-        assert!(
-            payload["message"]
-                .as_str()
-                .unwrap()
-                .contains("skybox image approve"),
-            "{payload}"
-        );
-        assert_eq!(payload["target"]["name"], "rust");
-        assert_eq!(payload["summary"], "add a build step");
-        assert!(client.seen().is_none());
-
-        let text = fs::read_to_string(&path).unwrap();
-        let stored = session::parse_containerfile_suggestion(&text).unwrap();
-        assert_eq!(stored.target.name, "rust");
-        assert_eq!(
-            stored.target.reference,
-            "localhost/skybox/rust:1.2.3"
-        );
-        assert_eq!(stored.target.kind, session::ImageKind::Containerfile);
-        assert_eq!(
-            stored.target.source.as_deref(),
-            Some("/config/skybox/images/rust/Containerfile")
-        );
-        assert_eq!(stored.digest, descriptor.digest);
-        assert_eq!(stored.summary, "add a build step");
-        assert_eq!(stored.containerfile, proposed);
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    #[test]
-    fn suggest_containerfile_rejects_invalid_input_and_keeps_prior_suggestion() {
-        let temp = tempfile::tempdir().unwrap();
-        let suggestions_dir = temp.path().join("suggestions");
-        fs::create_dir_all(&suggestions_dir).unwrap();
-        let path = suggestions_dir.join(session::SUGGESTION_FILE_NAME);
-        let descriptor = sample_image_descriptor(Some(&path), session::ImageKind::Containerfile);
-        let image = ImageSource::from_descriptor(session::format_image_descriptor(&descriptor));
-        let client = FakeClient::err("unused");
-
-        let first = call_suggest(
-            &client,
-            &image,
-            json!({"containerfile": "FROM scratch\n", "summary": "first"}),
-        );
-        assert_eq!(first["result"]["isError"], false);
-        let before = fs::read_to_string(&path).unwrap();
-
-        let cases = [
-            json!({"containerfile": "", "summary": "empty"}),
-            json!({"containerfile": "  \n", "summary": "blank"}),
-            json!({"containerfile": "FROM scratch\n", "summary": ""}),
-            json!({"containerfile": "FROM scratch\n", "summary": "x".repeat(session::MAX_SUMMARY_BYTES + 1)}),
-            json!({"containerfile": "x".repeat(session::MAX_CONTAINERFILE_BYTES + 1), "summary": "big"}),
-            json!({"containerfile": "FROM scratch\n"}),
-            json!({"summary": "missing file"}),
-            json!({"containerfile": "FROM scratch\n", "summary": "ok", "extra": true}),
-        ];
-        for arguments in cases {
-            let response = call_suggest(&client, &image, arguments);
-            assert_eq!(response["result"]["isError"], true, "{response}");
-            assert_eq!(
-                fs::read_to_string(&path).unwrap(),
-                before,
-                "invalid input must leave the prior suggestion intact"
-            );
-        }
-        assert!(client.seen().is_none());
-    }
-
-    #[test]
-    fn suggest_containerfile_requires_a_known_session_and_safe_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let client = FakeClient::err("unused");
-
-        let no_session =
-            sample_image_descriptor(None, session::ImageKind::Containerfile);
-        let image = ImageSource::from_descriptor(session::format_image_descriptor(&no_session));
-        let response = call_suggest(
-            &client,
-            &image,
-            json!({"containerfile": "FROM scratch\n", "summary": "no session"}),
-        );
-        assert_eq!(response["result"]["isError"], true);
-        assert!(
-            response["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("no known skybox session"),
-            "{response}"
-        );
-
-        // Symlinked suggestion directory is refused.
-        let elsewhere = temp.path().join("elsewhere");
-        fs::create_dir_all(&elsewhere).unwrap();
-        let link = temp.path().join("suggestions");
-        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-        let path = link.join(session::SUGGESTION_FILE_NAME);
-        let descriptor = sample_image_descriptor(Some(&path), session::ImageKind::Containerfile);
-        let image = ImageSource::from_descriptor(session::format_image_descriptor(&descriptor));
-        let response = call_suggest(
-            &client,
-            &image,
-            json!({"containerfile": "FROM scratch\n", "summary": "escape"}),
-        );
-        assert_eq!(response["result"]["isError"], true);
-        assert!(
-            response["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("symlink"),
-            "{response}"
-        );
-        assert!(!elsewhere.join(session::SUGGESTION_FILE_NAME).exists());
-
-        // A missing/invalid launcher descriptor is a tool error, not a write.
-        let missing = call_suggest(
-            &client,
-            &ImageSource::from_descriptor(""),
-            json!({"containerfile": "FROM scratch\n", "summary": "x"}),
-        );
-        assert_eq!(missing["result"]["isError"], true);
-        assert!(missing["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(session::IMAGE_ENV));
     }
 
     #[test]

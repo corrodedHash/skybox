@@ -32,6 +32,15 @@
 - [x] 5.1 Extend the fake-Podman container integration tests to cover a session receiving the image descriptor and a suggestion round trip (agent writes suggestion, host approves user Containerfile in place, next launch rebuilds/recreates while preserving state); verify `cargo test -p skybox-cli --test container_sessions` passes.
 - [x] 5.2 Run `cargo test --workspace`, `mise run check-egress`, and `mise exec -- openspec validate containerfile-visibility-suggestions --strict`; verify all pass and `skybox-mcp`/`skybox-cli` introduce no egress or `Command`/network I/O in `skybox-mcp`.
 
+## 6. Review follow-up
+
+- [x] Split image descriptor/suggestion types and tests, CLI descriptor/approval/diff/table/atomic helpers, MCP image/suggestion modules, and suggestion integration tests into focused files under the 1k-boundary guidance; verified with `cargo test --workspace`.
+- [x] Lower inline descriptor content bound to 4 KiB per Containerfile and cap the serialized descriptor at 96 KiB below Linux `MAX_ARG_STRLEN`, with boundary tests; oversize/over-budget content omits inline content while preserving the full-file digest.
+- [x] Make `skybox image diff` render stale suggestions with an explicit stale/current-mismatch warning while `skybox image approve` still refuses them; verified by integration tests.
+- [x] Compute descriptor validation before session directory/state creation in `launch` and `opencode_command` so failures remain before-state-change refusals.
+- [x] Restore `AGENTS.md` OpenSpec/node/nu/packaging guidance, add delta spec `## Purpose` sections, and update README/design bounds and stale-diff contract.
+- [x] Deduplicate resolved pending-suggestion context/destination handling, shared bounded content reading, shared atomic write/replace helper, shared table formatting, and remove the unused `prepare_image` wrapper.
+
 ## Workflow follow-up
 
 - Archive the change after review and implementation are complete.

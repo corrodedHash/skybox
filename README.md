@@ -572,7 +572,9 @@ directory and never modifies host configuration (see
   (project, session ID, image, summary) or reports that none are pending.
 - `skybox image diff [project|id]` prints the target image, destination rule,
   summary, and a unified-style line diff of the proposed top-level
-  Containerfile without writing anything.
+  Containerfile without writing anything. A stale proposal is still shown with
+  an explicit stale/current-mismatch warning so you can inspect it before
+  rejecting it; `approve` refuses stale proposals.
 - `skybox image approve [project|id] [--as <name>]` revalidates the session's
   effective image and snapshot digest, then applies the proposal. A user
   Containerfile is replaced atomically in place; a built-in or prebuilt image
@@ -743,8 +745,10 @@ MCP resource `skybox://containerfile` (JSON), with no bridge or credential:
 - the resolved build context path for local builds;
 - an ordered `containerfiles` list: an optional `base` profile entry followed by
   the top-level `image` entry, with the top-level entry marked `editable`
-  (each file's inline content is bounded to 256 KiB; an oversized definition
-  reports `content: null` instead of blocking launch);
+  (each file's inline content is bounded to 4 KiB and the whole serialized
+  descriptor to 96 KiB, safely below Linux's per-argument `MAX_ARG_STRLEN`
+  even with JSON escaping; oversized or over-budget content reports
+  `content: null` instead of blocking launch);
 - a SHA-256 snapshot digest of the editable top-level Containerfile content (or
   of the reference for a prebuilt image);
 - the path-identical session suggestion file location
@@ -779,7 +783,8 @@ skybox image reject my-app-0123456789ab
 ```
 
 Approval re-plans the target session's effective image and refuses as stale if
-the image, reference, source path, or snapshot digest changed. It validates the
+the image, reference, source path, or snapshot digest changed (while `diff`
+still renders the proposal with a stale warning). It validates the
 proposed top-level Containerfile (including any `# skybox-base:` directive and
 resolvable base profile), then atomically replaces the planned user Containerfile
 in place, or for a built-in/prebuilt suggestion creates a new user image under

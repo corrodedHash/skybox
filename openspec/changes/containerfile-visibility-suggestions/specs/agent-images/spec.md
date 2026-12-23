@@ -1,5 +1,10 @@
 # Spec Delta
 
+## Purpose
+
+Define how agents can inspect the effective sandbox image definition and record
+session-scoped Containerfile suggestions without host write authority.
+
 ## ADDED Requirements
 
 ### Requirement: Read-only Containerfile visibility for agents

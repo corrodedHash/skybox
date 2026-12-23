@@ -309,38 +309,7 @@ pub fn write_record(state_dir: &Path, record: &SessionRecord) -> Result<(), Stri
     let text = record_to_json(record)?;
     let temporary = state_dir.join("record.json.tmp");
     let target = record_path(state_dir);
-    if let Ok(metadata) = fs::symlink_metadata(&temporary) {
-        if metadata.file_type().is_symlink() {
-            return Err(format!("{} must not be a symlink", temporary.display()));
-        }
-        let _ = fs::remove_file(&temporary);
-    }
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-    };
-    if let Err(error) = write() {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not write session record {}: {error}",
-            target.display()
-        ));
-    }
-    if let Err(error) = fs::rename(&temporary, &target) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not publish session record {}: {error}",
-            target.display()
-        ));
-    }
-    Ok(())
+    crate::atomic::replace_file(&target, &temporary, &text, 0o600, "session record")
 }
 
 /// List every readable session record under the state sessions root in stable

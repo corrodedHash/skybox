@@ -50,7 +50,10 @@ context: |
   a read-only image definition descriptor in `SKYBOX_IMAGE`;
   `skybox-mcp` exposes it as the read-only `skybox://containerfile` resource and
   may write only one pending `suggest_containerfile` proposal under the session
-  data `suggestions/` path. Only the human-run host command `skybox image
+  data `suggestions/` path. Descriptor content is bounded per file and in total
+  so it stays below Linux `MAX_ARG_STRLEN`; over-budget content is omitted
+  without blocking launch, and `skybox image diff` still shows stale proposals
+  with a warning while approval refuses them. Only the human-run host command `skybox image
   approve` writes image/config files (user Containerfiles in place, or
   built-in/prebuilt suggestions as a new user image and session image_override);
   base profiles/package files remain immutable, with no new mount, bridge verb,
