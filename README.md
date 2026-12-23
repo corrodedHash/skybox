@@ -248,6 +248,10 @@ skybox list                            list sessions
 skybox unmount [project|id]            close a session, keep its state
 skybox session delete [project|id]     delete a session's container and state
 skybox opencode <...>                  run the agent-side OpenCode CLI
+skybox image suggestions               list pending Containerfile suggestions
+skybox image diff [project|id]         show a pending Containerfile suggestion
+skybox image approve [project|id] [--as <name>]  apply a suggestion on the host
+skybox image reject [project|id]       discard a pending suggestion
 skybox vm <...>                        manage the disposable test VM
 ```
 
@@ -368,8 +372,9 @@ The complete bind-mount list is:
 | session runtime dir `<runtime-dir>` | `/run/skybox` | `ro` |
 
 The container gets `HOME=<session-dir>/home`, `PWD=<project>`, XDG bases inside
-the session home, `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`, and
-`SKYBOX_EXPORTS=<launcher descriptor JSON>`. It gets **no** host home, SSH keys,
+the session home, `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`,
+`SKYBOX_EXPORTS=<launcher descriptor JSON>`, and
+`SKYBOX_IMAGE=<launcher image descriptor JSON>`. It gets **no** host home, SSH keys,
 credentials, `/usr` directory, cargo/node/mise, or other host toolchain mounts.
 The single file `$prefix/bin/skybox-mcp` (default `/usr/bin/skybox-mcp`) is
 the only packaged binary mounted from a system prefix: it is validated as a
@@ -468,6 +473,10 @@ skybox list
 skybox unmount [project|id]
 skybox session delete [project|id]
 skybox opencode <...>
+skybox image suggestions
+skybox image diff [project|id]
+skybox image approve [project|id] [--as <name>]
+skybox image reject [project|id]
 skybox vm <...>
 skybox --help | -h
 skybox --version | -V
@@ -550,6 +559,35 @@ or the shared config/auth/global-`AGENTS.md` mounts plus the installed
 session container stopped, creates or modifies no session record, and never
 runs host `opencode` or `sudo`. Arguments after `opencode` are passed to
 OpenCode unchanged.
+
+### `skybox image <suggestions|diff|approve|reject>`
+
+Review and approve agent-proposed Containerfile changes on the host. Only these
+human-run commands can write image definitions; the agent-side
+`suggest_containerfile` tool records a proposal inside the session's data
+directory and never modifies host configuration (see
+[Containerfile visibility and suggestions](#containerfile-visibility-and-suggestions)).
+
+- `skybox image suggestions` lists every session with a pending suggestion
+  (project, session ID, image, summary) or reports that none are pending.
+- `skybox image diff [project|id]` prints the target image, destination rule,
+  summary, and a unified-style line diff of the proposed top-level
+  Containerfile without writing anything.
+- `skybox image approve [project|id] [--as <name>]` revalidates the session's
+  effective image and snapshot digest, then applies the proposal. A user
+  Containerfile is replaced atomically in place; a built-in or prebuilt image
+  proposal creates a new user image
+  `$XDG_CONFIG_HOME/skybox/images/<name>/Containerfile` (`--as <name>` or
+  `<image>-custom`) and records it as that session's `image_override`. Base
+  profiles and package-installed definitions are never modified.
+- `skybox image reject [project|id]` removes only the pending proposal.
+
+Targets resolve like `skybox unmount`/`session delete` (cwd/subdirectory,
+session ID, project path, or unambiguous basename). Unknown, ambiguous, or
+suggestion-less targets and unsupported arguments refuse non-zero without
+changing anything. Approval does not invoke Podman or build/start anything; the
+next `skybox` launch builds the image (relying on Podman's cache) and recreates
+the session container as needed.
 
 ### `skybox vm <args>`
 
@@ -692,6 +730,65 @@ absent. Build/pull output is shown; a failure refuses the session with a clear
 diagnostic **before** project or session state is created or modified. Images
 must not bake in host credentials; the built-in images contain none.
 
+### Containerfile visibility and suggestions
+
+`skybox` passes each session container (and every one-off `skybox opencode`
+container) a trusted read-only image descriptor in `SKYBOX_IMAGE`. It is built
+from the same planned image definition used to prepare the image and is part of
+the container configuration fingerprint, so a recreated container receives the
+updated snapshot. The in-container `skybox-mcp` shim exposes it as the read-only
+MCP resource `skybox://containerfile` (JSON), with no bridge or credential:
+
+- image name, reference, and kind (`builtin`, `containerfile`, or `prebuilt`);
+- the resolved build context path for local builds;
+- an ordered `containerfiles` list: an optional `base` profile entry followed by
+  the top-level `image` entry, with the top-level entry marked `editable`
+  (each file's inline content is bounded to 256 KiB; an oversized definition
+  reports `content: null` instead of blocking launch);
+- a SHA-256 snapshot digest of the editable top-level Containerfile content (or
+  of the reference for a prebuilt image);
+- the path-identical session suggestion file location
+  `<session-dir>/suggestions/containerfile.json` for known sessions only.
+
+Prebuilt images report the reference, a null context, and an empty
+`containerfiles` list; no local Containerfile exists for them.
+
+`skybox-mcp` also exposes the local `suggest_containerfile` tool (arguments
+`containerfile` and `summary`). It needs no bridge or credential, validates and
+bounds the input, and atomically writes one pending proposal to the session's
+`suggestions/containerfile.json` with the target identity and snapshot digest
+the agent saw. It works without `skybox --bridge`; in a one-off container with
+no known session it returns a tool error and writes nothing. Empty, oversized,
+malformed, or symlink-escaping input is refused without replacing an existing
+pending suggestion. The tool never modifies host image configuration, base
+profiles, or project files; only a human-run `skybox image` command can apply a
+proposal.
+
+```nu
+skybox image suggestions
+skybox image diff
+skybox image approve
+```
+
+Or explicitly target a session and materialize a named user image:
+
+```nu
+skybox image diff my-app-0123456789ab
+skybox image approve my-app-0123456789ab --as my-app-custom
+skybox image reject my-app-0123456789ab
+```
+
+Approval re-plans the target session's effective image and refuses as stale if
+the image, reference, source path, or snapshot digest changed. It validates the
+proposed top-level Containerfile (including any `# skybox-base:` directive and
+resolvable base profile), then atomically replaces the planned user Containerfile
+in place, or for a built-in/prebuilt suggestion creates a new user image under
+`$XDG_CONFIG_HOME/skybox/images/<name>/` (`--as <name>` or `<image>-custom`) and
+records it as that session's `image_override`. Base profiles and package-installed
+definitions remain read-only and are never modified. Approval does not invoke
+Podman or build/start anything; the next `skybox` launch runs the normal
+cache-aware local build and recreates the container if its configuration changed.
+
 ### Tooling rules
 
 - **No host toolchain mounts.** Host `/usr` directories, cargo, node, mise,
@@ -817,11 +914,11 @@ with `base` set to the parent. GitHub retargets the child onto the parent's base
 when the parent branch is deleted after its PR merges; if the parent is
 squashed, the child may still need a rebase before review.
 
-### `skybox://exports` MCP resource
+### `skybox://exports` and `skybox://containerfile` MCP resources
 
-The in-container shim also serves one read-only MCP resource, `skybox://exports`.
-The launcher passes the session's exported project descriptor in the
-`SKYBOX_EXPORTS` environment variable, and the resource returns JSON:
+The in-container shim serves two read-only MCP resources, needing no bridge or
+credential. `skybox://exports` uses the session's exported project descriptor
+passed in `SKYBOX_EXPORTS` and returns JSON:
 
 ```json
 {
@@ -839,6 +936,14 @@ It lists the session's exported project(s), not session worktrees. It reads no
 bridge, needs no credential, serves no write verb (D20), and returns an empty
 list when no descriptor is present (for example in a standalone `skybox opencode`
 container). A malformed descriptor is reported as a resource error.
+`skybox://containerfile` serves the `SKYBOX_IMAGE` image definition descriptor
+(see [Containerfile visibility and suggestions](#containerfile-visibility-and-suggestions))
+and reports a resource error when the descriptor is missing or malformed.
+
+The local `suggest_containerfile` MCP tool is not a bridge verb: it requires no
+socket/credential and only writes the pending proposal under the session data
+`suggestions/` path. Applying it requires the human host command
+`skybox image approve`.
 
 ### Enable it
 
@@ -968,6 +1073,11 @@ restart.
   metadata valid. A project path symlink inside the project cannot escape the
   mounted roots to expose host files, but paths you deliberately mount are
   visible.
+- **Containerfile suggestions stay session-scoped.** The agent can read its
+  effective image definition through `skybox://containerfile` and record a
+  pending proposal under its session data. Only a human-run `skybox image
+  approve` writes image definitions, and base profiles/package files stay
+  immutable; approval does not invoke Podman.
 - **Capability trust:** the bridge trusts `remote.origin.url` as of session
   launch, requires a GitHub SSH remote, accepts only the session's recorded
   exported project(s), and never hands the agent a GitHub/SSH credential. The

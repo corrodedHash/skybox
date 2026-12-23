@@ -46,7 +46,15 @@ context: |
   gh_api/git(args) or a shell to the bridge (D12, D21, D22). Remote egress lives
   only in skybox-egress, and only skybox-bridge may depend on it; skybox-cli,
   skybox-mcp and skybox-policy stay free of egress, and skybox-mcp and
-  skybox-policy stay free of Command/network I/O (D14). The product version
+  skybox-policy stay free of Command/network I/O (D14). The launcher also passes
+  a read-only image definition descriptor in `SKYBOX_IMAGE`;
+  `skybox-mcp` exposes it as the read-only `skybox://containerfile` resource and
+  may write only one pending `suggest_containerfile` proposal under the session
+  data `suggestions/` path. Only the human-run host command `skybox image
+  approve` writes image/config files (user Containerfiles in place, or
+  built-in/prebuilt suggestions as a new user image and session image_override);
+  base profiles/package files remain immutable, with no new mount, bridge verb,
+  or egress. The product version
   lives in root Cargo.toml's [workspace.package].version; packaging/PKGBUILD
   derives pkgver and owns only pkgrel (D17); the Nix flake also derives the
   version from Cargo.toml, compiles the store SKYBOX_PREFIX into regular files

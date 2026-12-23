@@ -11,7 +11,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use skybox_types::session::RECORD_VERSION;
+use skybox_types::session::{
+    parse_containerfile_suggestion, ContainerfileSuggestion, MAX_SUGGESTION_BYTES, RECORD_VERSION,
+    SUGGESTION_DIR_NAME, SUGGESTION_FILE_NAME,
+};
 
 use crate::paths::{
     container_name, export_name, normalize_or_canonical, validate_session_id, Paths,
@@ -380,6 +383,152 @@ pub fn list_records(paths: &Paths) -> Result<Vec<SessionRecord>, String> {
     Ok(records)
 }
 
+fn check_owned_by_euid(uid: u32, euid: u32, path: &Path) -> Result<(), String> {
+    if uid != euid {
+        return Err(format!(
+            "{} is not owned by the invoking user",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Session data directory holding pending Containerfile suggestions.
+pub fn suggestion_dir(paths: &Paths, session_id: &str) -> PathBuf {
+    paths
+        .session_data_dir(session_id)
+        .join(SUGGESTION_DIR_NAME)
+}
+
+/// Pending suggestion file inside the path-identical session data directory.
+pub fn suggestion_path(paths: &Paths, session_id: &str) -> PathBuf {
+    suggestion_dir(paths, session_id).join(SUGGESTION_FILE_NAME)
+}
+
+fn validate_suggestion_dir(dir: &Path) -> Result<bool, String> {
+    let metadata = match fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("could not stat {}: {error}", dir.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "suggestion directory {} must not be a symlink",
+            dir.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!(
+            "suggestion directory {} is not a directory",
+            dir.display()
+        ));
+    }
+    check_owned_by_euid(
+        metadata.uid(),
+        rustix::process::geteuid().as_raw(),
+        dir,
+    )?;
+    Ok(true)
+}
+
+fn validate_suggestion_file(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "pending suggestion {} must not be a symlink",
+            path.display()
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(format!(
+            "pending suggestion {} is not a regular file",
+            path.display()
+        ));
+    }
+    check_owned_by_euid(
+        metadata.uid(),
+        rustix::process::geteuid().as_raw(),
+        path,
+    )?;
+    if metadata.len() > MAX_SUGGESTION_BYTES as u64 {
+        return Err(format!(
+            "pending suggestion {} exceeds {MAX_SUGGESTION_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Create the private session suggestion location and reject symlinked or
+/// foreign-owned paths. Only known sessions get a suggestion location.
+pub fn ensure_suggestion_location(paths: &Paths, session_id: &str) -> Result<PathBuf, String> {
+    let dir = suggestion_dir(paths, session_id);
+    ensure_private_dir(&dir)?;
+    let file = dir.join(SUGGESTION_FILE_NAME);
+    match fs::symlink_metadata(&file) {
+        Ok(metadata) => validate_suggestion_file(&file, &metadata)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not stat {}: {error}", file.display())),
+    }
+    Ok(file)
+}
+
+/// Load and strictly validate the pending suggestion for a session. Missing
+/// files return `Ok(None)`; corrupt, oversized, symlinked, or foreign-owned
+/// files fail rather than being silently ignored.
+pub fn load_pending_suggestion(
+    paths: &Paths,
+    session_id: &str,
+) -> Result<Option<ContainerfileSuggestion>, String> {
+    let dir = suggestion_dir(paths, session_id);
+    if !validate_suggestion_dir(&dir)? {
+        return Ok(None);
+    }
+    let path = dir.join(SUGGESTION_FILE_NAME);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("could not stat {}: {error}", path.display())),
+    };
+    validate_suggestion_file(&path, &metadata)?;
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    if text.len() > MAX_SUGGESTION_BYTES {
+        return Err(format!(
+            "pending suggestion {} exceeds {MAX_SUGGESTION_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let suggestion = parse_containerfile_suggestion(&text).map_err(|error| {
+        format!(
+            "corrupt pending Containerfile suggestion {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(Some(suggestion))
+}
+
+/// Remove only the pending suggestion file for a session.
+pub fn remove_pending_suggestion(paths: &Paths, session_id: &str) -> Result<bool, String> {
+    let dir = suggestion_dir(paths, session_id);
+    if !validate_suggestion_dir(&dir)? {
+        return Ok(false);
+    }
+    let path = dir.join(SUGGESTION_FILE_NAME);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("could not stat {}: {error}", path.display())),
+    };
+    validate_suggestion_file(&path, &metadata)?;
+    fs::remove_file(&path).map_err(|error| {
+        format!(
+            "could not remove pending suggestion {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(true)
+}
+
 /// Remove a session directory (state, data or runtime) without following a
 /// symlink at the leaf.
 pub fn remove_dir_leaf(path: &Path) -> Result<(), String> {
@@ -733,5 +882,87 @@ mod tests {
         remove_dir_leaf(&link).unwrap();
         assert!(!link.exists());
         assert!(target.join("file").exists());
+    }
+
+    fn sample_suggestion() -> ContainerfileSuggestion {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        ContainerfileSuggestion {
+            target: skybox_types::session::SuggestionTarget {
+                name: "rust".to_owned(),
+                reference: "localhost/skybox/rust:1.2.3".to_owned(),
+                kind: skybox_types::session::ImageKind::Containerfile,
+                source: Some("/images/rust/Containerfile".to_owned()),
+            },
+            digest: digest.to_owned(),
+            summary: "add a package".to_owned(),
+            containerfile: "FROM scratch\nRUN true\n".to_owned(),
+        }
+    }
+
+    #[test]
+    fn pending_suggestions_load_and_remove_with_strict_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&temp);
+        let id = "app-0123456789ab";
+        let path = ensure_suggestion_location(&paths, id).unwrap();
+        assert_eq!(path, suggestion_path(&paths, id));
+        assert_eq!(load_pending_suggestion(&paths, id).unwrap(), None);
+
+        let suggestion = sample_suggestion();
+        let text = skybox_types::session::format_containerfile_suggestion(&suggestion);
+        fs::write(&path, &text).unwrap();
+        assert_eq!(
+            load_pending_suggestion(&paths, id).unwrap(),
+            Some(suggestion)
+        );
+        assert!(remove_pending_suggestion(&paths, id).unwrap());
+        assert_eq!(load_pending_suggestion(&paths, id).unwrap(), None);
+        assert!(!remove_pending_suggestion(&paths, id).unwrap());
+    }
+
+    #[test]
+    fn corrupt_oversized_and_symlinked_suggestions_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = temp_paths(&temp);
+        let id = "app-0123456789ab";
+        let path = ensure_suggestion_location(&paths, id).unwrap();
+        fs::write(&path, "not json").unwrap();
+        assert!(load_pending_suggestion(&paths, id)
+            .unwrap_err()
+            .contains("corrupt pending Containerfile suggestion"));
+
+        fs::write(&path, "x".repeat(MAX_SUGGESTION_BYTES + 1)).unwrap();
+        assert!(load_pending_suggestion(&paths, id)
+            .unwrap_err()
+            .contains("exceeds"));
+
+        // Symlinked file is refused without following it.
+        let elsewhere = temp.path().join("elsewhere.json");
+        fs::write(&elsewhere, "{}").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&elsewhere, &path).unwrap();
+        let error = load_pending_suggestion(&paths, id).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        let error = ensure_suggestion_location(&paths, id).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+
+        // Symlinked suggestion directory is refused too.
+        fs::remove_file(&path).unwrap();
+        let target = temp.path().join("target-suggestions");
+        fs::create_dir_all(&target).unwrap();
+        fs::remove_dir(suggestion_dir(&paths, id)).unwrap();
+        symlink(&target, suggestion_dir(&paths, id)).unwrap();
+        let error = load_pending_suggestion(&paths, id).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        let error = ensure_suggestion_location(&paths, id).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn foreign_ownership_is_refused_by_the_shared_check() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(check_owned_by_euid(1000, 1000, temp.path()).is_ok());
+        let error = check_owned_by_euid(1000, 1001, temp.path()).unwrap_err();
+        assert!(error.contains("not owned by the invoking user"), "{error}");
     }
 }

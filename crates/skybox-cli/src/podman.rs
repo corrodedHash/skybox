@@ -15,7 +15,7 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use skybox_types::session::{BRIDGE_SOCKET_PATH, EXPORTS_ENV};
+use skybox_types::session::{BRIDGE_SOCKET_PATH, EXPORTS_ENV, IMAGE_ENV};
 
 use crate::agent::CONTAINER_MCP_PATH;
 use crate::images::PreparedImage;
@@ -124,6 +124,8 @@ pub struct ContainerSpec {
     /// it contains only the bridge socket.
     pub runtime_dir: Option<PathBuf>,
     pub exports_descriptor: String,
+    /// Read-only image definition snapshot passed as `SKYBOX_IMAGE`.
+    pub image_descriptor: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +171,7 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.mcp_binary));
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
+    hash_field(&mut hasher, spec.image_descriptor.as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -253,6 +256,7 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
         ),
         ("SKYBOX_BRIDGE_SOCKET", BRIDGE_SOCKET_PATH.to_owned()),
         (EXPORTS_ENV, spec.exports_descriptor.clone()),
+        (IMAGE_ENV, spec.image_descriptor.clone()),
     ];
     for (key, value) in env_pairs {
         push_pair(&mut args, "--env", format!("{key}={value}"));
@@ -595,6 +599,9 @@ mod tests {
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
             exports_descriptor: exports_descriptor(&exports).to_string(),
+            image_descriptor:
+                r#"{"name":"default","reference":"localhost/skybox/default:1.2.3"}"#
+                    .to_owned(),
         }
     }
 
@@ -686,6 +693,7 @@ mod tests {
         assert!(envs.contains(&format!("PWD={project_s}").as_str()));
         assert!(envs.contains(&format!("SKYBOX_BRIDGE_SOCKET={BRIDGE_SOCKET_PATH}").as_str()));
         assert!(envs.contains(&format!("{EXPORTS_ENV}={}", spec.exports_descriptor).as_str()));
+        assert!(envs.contains(&format!("{IMAGE_ENV}={}", spec.image_descriptor).as_str()));
         let labels = value_after(&args, "--label");
         assert!(labels.contains(&"skybox.session=project-0123456789ab"));
         assert!(labels.contains(&"skybox.image=default"));
@@ -796,6 +804,7 @@ mod tests {
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: None,
             exports_descriptor: r#"{"exports":[]}"#.to_owned(),
+            image_descriptor: r#"{"name":"default","suggestion_path":null}"#.to_owned(),
         };
         let args = strings(&run_args(
             &spec,
@@ -852,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_fingerprint_includes_the_mcp_binary_path() {
+    fn spec_fingerprint_includes_the_mcp_binary_path_and_image_descriptor() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("work/project");
         let session = temp.path().join("data/project-id");
@@ -865,6 +874,14 @@ mod tests {
         let mut changed = spec.clone();
         changed.mcp_binary = install::layout().binary_path("other-skybox-mcp");
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
+
+        let mut changed_descriptor = spec.clone();
+        changed_descriptor.image_descriptor =
+            r#"{"name":"default","reference":"localhost/skybox/default:other"}"#.to_owned();
+        assert_ne!(
+            spec_fingerprint(&spec),
+            spec_fingerprint(&changed_descriptor)
+        );
     }
 
     #[test]

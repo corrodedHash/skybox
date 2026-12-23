@@ -117,6 +117,17 @@ change's design says otherwise).
   `SKYBOX_EXPORTS` descriptor, listing the session's exported project(s) and
   not worktrees; it needs no bridge or credential and must never become a tool
   or write path. → D12/D20 adapted
+- The launcher passes a read-only image descriptor in `SKYBOX_IMAGE` (image
+  name/reference/kind, context, ordered base+top-level Containerfiles with
+  bounded content and one editable target, snapshot digest, optional
+  known-session suggestion path); `skybox-mcp` exposes it only as the read-only
+  `skybox://containerfile` resource and may write one `suggest_containerfile`
+  proposal inside the session data `suggestions/` path. Only human-run
+  `skybox image approve` (host CLI, no Podman/build) writes image/config files:
+  user Containerfiles atomically in place, or built-in/prebuilt proposals
+  materialized as a new user image `<name>-custom`/`--as <name>` plus the
+  session `image_override`; base profiles and package-installed files stay
+  immutable. No new host mount, bridge verb, or egress. → D12/D20 narrowed
 - `skybox` opens the chat as a child (`podman exec -it <container> opencode`) so
   it stays the foreground process-group leader with host cwd for terminal cwd
   tracking; it forwards no OpenCode flags and rejects them with the
