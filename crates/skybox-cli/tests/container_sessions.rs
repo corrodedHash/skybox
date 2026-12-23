@@ -201,19 +201,16 @@ impl FakeEnv {
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
 
         let podman = bin.join("podman");
-        fs::write(&podman, PODMAN_SCRIPT).unwrap();
-        chmod(&podman);
+        write_executable(&podman, PODMAN_SCRIPT);
 
         let getcap = bin.join("getcap");
-        fs::write(
+        write_executable(
             &getcap,
             "#!/bin/sh\ncase \"$1\" in *newgidmap) echo \"$1 cap_setgid=ep\";; *) echo \"$1 cap_setuid=ep\";; esac\n",
-        )
-        .unwrap();
-        chmod(&getcap);
+        );
 
         let setsid = bin.join("setsid");
-        fs::write(
+        write_executable(
             &setsid,
             r#"#!/bin/sh
 state="$FAKE_PODMAN_STATE"
@@ -235,17 +232,13 @@ if [ -n "$gate_dir" ]; then
 fi
 exit 0
 "#,
-        )
-        .unwrap();
-        chmod(&setsid);
+        );
 
         let bridge = bin.join("skybox-bridge");
-        fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
-        chmod(&bridge);
+        write_executable(&bridge, "#!/bin/sh\nexit 0\n");
 
         let skybox_mcp = bin.join("skybox-mcp");
-        fs::write(&skybox_mcp, "#!/bin/sh\nexit 0\n").unwrap();
-        chmod(&skybox_mcp);
+        write_executable(&skybox_mcp, "#!/bin/sh\nexit 0\n");
 
         let images = root.join("images");
         let base = images.join("bases/arch-1");
@@ -393,8 +386,29 @@ exit 0
     }
 }
 
-fn chmod(path: &Path) {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+// Close the file before renaming so it is never executable while open for writing.
+fn write_executable(path: &Path, contents: &str) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap();
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    fs::rename(&temporary, path).unwrap();
 }
 
 fn sha256_prefix(project: &Path) -> String {

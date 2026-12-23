@@ -353,6 +353,43 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn podman_rootless_retrying(podman: &Path) -> Result<bool, String> {
+        for attempt in 0..100 {
+            match podman_rootless(podman) {
+                Err(error) if error.contains("Text file busy") && attempt < 99 => {
+                    std::thread::yield_now();
+                }
+                result => return result,
+            }
+        }
+        unreachable!("bounded retry loop returns or panics")
+    }
+
+    // Close the file before renaming so it is never executable while open for writing.
+    fn write_executable(path: &Path, contents: &str) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = path.parent().unwrap();
+        let temporary = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            path.file_name().unwrap().to_string_lossy(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .unwrap();
+            file.write_all(contents.as_bytes()).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        fs::rename(&temporary, path).unwrap();
+    }
+
     struct FakeProbe {
         podman: Option<PathBuf>,
         rootless: Result<bool, String>,
@@ -514,15 +551,14 @@ mod tests {
     fn fake_podman_info_script_is_parsed() {
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("podman");
-        fs::write(&script, "#!/bin/sh\nprintf 'true\\n'\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(podman_rootless(&script), Ok(true));
+        write_executable(&script, "#!/bin/sh\nprintf 'true\\n'\n");
+        assert_eq!(podman_rootless_retrying(&script), Ok(true));
 
-        fs::write(&script, "#!/bin/sh\necho 'nope' >&2\nexit 1\n").unwrap();
-        let error = podman_rootless(&script).unwrap_err();
+        write_executable(&script, "#!/bin/sh\necho 'nope' >&2\nexit 1\n");
+        let error = podman_rootless_retrying(&script).unwrap_err();
         assert!(error.contains("nope"), "{error}");
 
-        fs::write(&script, "#!/bin/sh\nprintf 'false\\n'\n").unwrap();
-        assert_eq!(podman_rootless(&script), Ok(false));
+        write_executable(&script, "#!/bin/sh\nprintf 'false\\n'\n");
+        assert_eq!(podman_rootless_retrying(&script), Ok(false));
     }
 }

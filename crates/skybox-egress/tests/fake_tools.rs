@@ -40,9 +40,29 @@ fi
 exit "${FAKE_EXIT:-0}"
 "#;
 
+// Close the file before renaming so it is never executable while open for writing.
 fn write_script(path: &Path) {
-    fs::write(path, SCRIPT).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap();
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .unwrap();
+        file.write_all(SCRIPT.as_bytes()).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    fs::rename(&temporary, path).unwrap();
 }
 
 struct FakeTools {
