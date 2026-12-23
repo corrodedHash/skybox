@@ -29,7 +29,7 @@ pkgver=$(awk -F'"' '
     in_package && /^version[[:space:]]*=/ { print $2; exit }
 ' "$startdir/../Cargo.toml")
 : "${pkgver:?cannot read [workspace.package].version from ../Cargo.toml}"
-pkgrel=1
+pkgrel=2
 pkgdesc="OpenCode in rootless Podman session containers with the skybox CLI, a human-owned capability bridge, and a disposable test VM"
 arch=('x86_64' 'aarch64')
 url='https://github.com/corrodedHash/configs'

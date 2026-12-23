@@ -3,10 +3,11 @@
 #
 # Containerized skybox has no system service, system account, group, or
 # password. post_install / post_upgrade clean up legacy scaffolding idempotently
-# and print manual migration/cleanup instructions; legacy /var/lib/opencode-agent
-# data is never removed automatically. pre_remove stops any legacy service and
-# warns about VM domains; post_remove repeats the idempotent cleanup and reports
-# preserved legacy/VM data and per-user session cleanup.
+# and print manual migration/cleanup instructions only while legacy
+# /var/lib/opencode-agent data exists; that data is never removed automatically.
+# pre_remove stops any legacy service and warns about VM domains; post_remove
+# repeats the idempotent cleanup and reports preserved legacy/VM data only when
+# present, plus per-user session cleanup.
 
 stop_legacy_service() {
     if command -v systemctl >/dev/null 2>&1; then
@@ -78,13 +79,17 @@ EOF
 post_install() {
     cleanup_legacy
     echo "opencode-skybox: installed containerized skybox (rootless Podman sessions)"
-    print_migration_instructions
+    if [ -d /var/lib/opencode-agent ]; then
+        print_migration_instructions
+    fi
 }
 
 post_upgrade() {
     cleanup_legacy
     echo "opencode-skybox: upgraded containerized skybox (rootless Podman sessions)"
-    print_migration_instructions
+    if [ -d /var/lib/opencode-agent ]; then
+        print_migration_instructions
+    fi
 }
 
 pre_remove() {
@@ -109,8 +114,10 @@ post_remove() {
     cleanup_legacy
 
     # Legacy data is intentionally preserved; never delete it from a hook.
-    echo "opencode-skybox: legacy data /var/lib/opencode-agent preserved (config, credentials, legacy workspace); clean up deliberately with:"
-    echo "  sudo rm -rf /var/lib/opencode-agent"
+    if [ -d /var/lib/opencode-agent ]; then
+        echo "opencode-skybox: legacy data /var/lib/opencode-agent preserved (config, credentials, legacy workspace); clean up deliberately with:"
+        echo "  sudo rm -rf /var/lib/opencode-agent"
+    fi
 
     # VM images/overlays/logs live outside the package dir. Keep them like the
     # legacy data and print the deliberate cleanup.

@@ -181,7 +181,8 @@ change's design says otherwise).
   accounts, or groups); its `.install` cleanup removes old
   service/account/group/password/sidecar scaffolding on upgrade without deleting
   legacy `/var/lib/opencode-agent` (manual migration/cleanup instructions
-  printed) and keeps VM data around on removal. → D17, D6 adapted
+  printed only while that directory exists) and keeps VM data around on
+  removal. → D17, D6 adapted
 - Each `vm/` guest is a disposable test box, **not** the skybox boundary: no host
   mounts, no host credentials, one key per run, and `skybox vm up`/`down` stay
   human-run (the sandbox has no `/dev/kvm`). Runs are independent — own key,
