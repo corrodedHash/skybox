@@ -198,8 +198,10 @@ nix build .#skybox-mcp
 ```
 
 `skybox vm` is x86_64-only and opt-in: install libvirt, QEMU,
-cloud-image-utils, and passt, and set `VM_AGENT_USER`/`VM_AGENT_HOME` as
-documented in `vm/README.md` (no legacy `opencode-agent` account is created).
+cloud-image-utils, and passt. It defaults its SSH owner/identity to the
+invoking user and keeps host-only state under `$XDG_STATE_HOME/skybox/vm` and
+SSH material under `$XDG_DATA_HOME/skybox/vm/ssh` (see `vm/README.md`); no
+legacy `opencode-agent` account is created or required.
 
 ---
 
@@ -555,12 +557,16 @@ OpenCode unchanged.
 
 Unchanged host-side dispatcher to `$prefix/bin/skybox-vm` (default
 `/usr/bin/skybox-vm`, or the `SKYBOX_VM` override), as a human-run tool
-independent of session containers. The VM
-driver still provisions its SSH files for `VM_AGENT_USER` / `VM_AGENT_HOME`
-(defaulting to the legacy `opencode-agent` account/home); container-to-VM
-bridging is deferred, so on a fresh containerized install set those variables
-to a suitable account/home or keep the legacy account if you use `skybox vm`.
-See [Disposable test VMs](#disposable-test-vms).
+independent of session containers. The VM driver defaults its SSH
+owner/identity to the invoking user, keeps host-only state under
+`$XDG_STATE_HOME/skybox/vm` (per-run original keys, registry, lock, last-id),
+and keeps SSH material (copied per-run keys, `known_hosts`, status, generated
+config) under `$XDG_DATA_HOME/skybox/vm/ssh`; the generated config is included
+from the user's `~/.ssh/config` through a managed `Include` block. `VM_STATE`,
+`VM_AGENT_USER`, and `VM_AGENT_HOME` remain explicit overrides, but the
+defaults need no `opencode-agent` account. Container-to-VM bridging is
+deferred; VM host credentials never live under `skybox/agent/` or
+`skybox/sessions/`. See [Disposable test VMs](#disposable-test-vms).
 
 ---
 
@@ -1027,7 +1033,8 @@ podman ps -a --filter 'label=skybox.managed=true'
 ```
 
 Close them with `skybox unmount` and delete state with `skybox session delete`.
-VM data `/var/lib/opencode-vm` and `~/.local/state/opencode-vm` are kept on
+VM data `/var/lib/opencode-vm` and the skybox XDG VM trees
+(`$XDG_STATE_HOME/skybox/vm` and `$XDG_DATA_HOME/skybox/vm`) are kept on
 package removal as before.
 
 ---
@@ -1066,13 +1073,28 @@ rm -rf $"($state_home)/skybox"
 ```
 
 VM data is kept as before: `/var/lib/opencode-vm` (base image, overlays, serial
-logs) and `~/.local/state/opencode-vm` (per-run keys, registry, lock). Run
+logs) and the skybox XDG VM trees — `$XDG_STATE_HOME/skybox/vm` (per-run
+original keys, registry, lock, last-id) and `$XDG_DATA_HOME/skybox/vm/ssh`
+(copied keys, `known_hosts`, status, generated config). Run
 `skybox vm down --all` before removing the package, then clean up deliberately:
 
 ```nu
 skybox vm down --all
 sudo rm -rf /var/lib/opencode-vm
-rm -rf $"($env.HOME)/.local/state/opencode-vm"
+let data_home = (if "XDG_DATA_HOME" in $env { $env.XDG_DATA_HOME } else { $env.HOME + "/.local/share" })
+let state_home = (if "XDG_STATE_HOME" in $env { $env.XDG_STATE_HOME } else { $env.HOME + "/.local/state" })
+rm -rf $"($state_home)/skybox/vm" $"($data_home)/skybox/vm"
+```
+
+Legacy VM data from older layouts is not migrated or deleted automatically:
+`$XDG_STATE_HOME/opencode-vm` (default `~/.local/state/opencode-vm`) and
+`~/.ssh/opencode-vm`. Old managed `opencode-vm` blocks in `~/.ssh/config` are
+stripped on the next `skybox vm up` or `down` and replaced by the managed
+`Include`; remove the legacy directories manually when you no longer need them:
+
+```nu
+let state_home = (if "XDG_STATE_HOME" in $env { $env.XDG_STATE_HOME } else { $env.HOME + "/.local/state" })
+rm -rf $"($state_home)/opencode-vm" $"($env.HOME)/.ssh/opencode-vm"
 ```
 
 ---
@@ -1241,20 +1263,29 @@ key, bakes the public half into a cloud-init seed, and defines a libvirt domain
 (`qemu:///system`, KVM, 4G, ssh forwarded to the first free loopback port from
 4097) booting a pinned Debian 13 cloud image. QEMU runs as libvirt's own
 `libvirt-qemu` account, so there is no extra user to create and no `kvm` group
-change. It then installs that key plus a `Host vm-<id>` block into the SSH
-config; `Host vm` is a convenience alias for the newest guest. You can run
-`ssh vm-<id>`, copy work in with `rsync -az -e ssh ./ vm-<id>:/srv/ws/`, and
-test there. `skybox vm down <id>` powers that guest off, undefines the domain,
-and removes its run dir and key; `skybox vm down --all` stops every guest it can
-find. With exactly one run, plain `skybox vm down` still works.
+change. It then keeps host-only state under `$XDG_STATE_HOME/skybox/vm`,
+copies the per-run key and `known_hosts` to `$XDG_DATA_HOME/skybox/vm/ssh`, and
+renders `Host vm-<id>` plus `Host vm` blocks (with absolute paths) into
+`$XDG_DATA_HOME/skybox/vm/ssh/config`; your `~/.ssh/config` gets a managed
+`Include` for that file while other config content is preserved. The default
+SSH owner/identity is the invoking user (`VM_AGENT_USER` and `VM_AGENT_HOME`
+remain explicit compatibility overrides, and `VM_STATE` overrides the state
+directory). You can run `ssh vm-<id>`, copy work in with
+`rsync -az -e ssh ./ vm-<id>:/srv/ws/`, and test there. `skybox vm down <id>`
+powers that guest off, undefines the domain, and removes its run dir, copied
+key, and managed SSH entry (removing the `Include` when the last run goes);
+`skybox vm down --all` stops every guest it can find. With exactly one run,
+plain `skybox vm down` still works.
 
 This does not change the skybox boundary: each guest has no host filesystem, no
 host credentials, and its own per-run key that dies with it. It is a test box,
 not a network jail — guest egress is open for `apt`/Docker. Inside a session
 container the sandbox has no `/dev/kvm` and no host sudo, so `skybox vm up`/`down`
-are human steps on the host. The VM subsystem is otherwise unchanged and still
-uses `VM_AGENT_USER`/`VM_AGENT_HOME` (see `vm/README.md`) for its SSH
-provisioning; set those on a fresh containerized install if you use `skybox vm`.
+are human steps on the host. VM SSH material stays under
+`$XDG_DATA_HOME/skybox/vm/ssh` (never under `skybox/agent/` or
+`skybox/sessions/`, which session containers mount), and no legacy
+`opencode-agent` account is used by default. Legacy VM state and keys from
+older layouts are left in place for manual cleanup (see [Remove](#remove)).
 Build layout and failure notes: `vm/README.md`.
 
 For development, `mise run vm:build` builds `vm/target/release/vm` and

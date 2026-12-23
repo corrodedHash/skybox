@@ -99,13 +99,15 @@ impl Up {
         } else {
             say!("ready: {}", self.name);
         }
-        say!("agent:  ssh {}", self.alias);
+        say!("ssh:    ssh {}", self.alias);
         say!("latest: ssh vm");
-        say!(
-            "human:  sudo -u {} -H ssh {}",
-            self.cfg.agent_user,
-            self.alias
-        );
+        if !self.cfg.ssh_owner_self {
+            say!(
+                "owner:  sudo -u {} -H ssh {}",
+                self.cfg.agent_user,
+                self.alias
+            );
+        }
         say!("copy:   rsync -az -e ssh ./ {}:/srv/ws/", self.alias);
         say!("stop:   skybox vm down {}", self.id);
         say!("list:   skybox vm list");
@@ -172,8 +174,26 @@ fn preflight(up: &mut Up) -> Result<()> {
         fail(
             &cfg,
             format!(
-                "user '{}' does not exist (is the opencode-agent package installed?)",
+                "user '{}' does not exist (check the passwd account or VM_AGENT_USER)",
                 cfg.agent_user
+            ),
+        )?;
+    }
+    if !cfg.ssh_owner_self && !getent_ok(&["group", cfg.agent_group.as_str()]) {
+        fail(
+            &cfg,
+            format!(
+                "group '{}' for VM_AGENT_USER '{}' does not exist",
+                cfg.agent_group, cfg.agent_user
+            ),
+        )?;
+    }
+    if !cfg.ssh_dir_is_host_only() {
+        fail(
+            &cfg,
+            format!(
+                "VM SSH directory {} is inside a container-mounted skybox tree; keep it host-only",
+                cfg.ssh_dir.display()
             ),
         )?;
     }
@@ -579,10 +599,10 @@ fn wait_for_ssh(up: &mut Up) -> Result<()> {
 fn agent_access(up: &mut Up) -> Result<()> {
     let cfg = up.cfg.clone();
 
-    // The boot may have lasted longer than sudo's timestamp. Warm it here,
-    // before reading the agent's config through sudo, so the read is not a
-    // silently failed `test` whose result would drop the existing config.
-    if !cfg.dry_run {
+    // The boot may have lasted longer than sudo's timestamp. Only an explicit
+    // non-invoking owner needs sudo for SSH files; the default self-owned path
+    // writes directly as the invoking user.
+    if !cfg.dry_run && !cfg.ssh_owner_self {
         warm_sudo(&cfg)?;
     }
 
@@ -621,18 +641,20 @@ fn agent_access(up: &mut Up) -> Result<()> {
         let mut records = state::load_records(&cfg).unwrap_or_default();
         records.retain(|record| record.id != up.id);
         records.push(record);
-        let (config, _status) = access::render_config(&cfg, &records, "");
+        let rendered = access::render_config(&cfg, &records, "");
         say!("--- ssh config ---");
-        print!("{config}");
+        print!("{}", rendered.generated);
         say!("--- end ssh config ---");
-        detail!("would write {}", cfg.agent_status_all().display());
+        detail!("would write {}", cfg.generated_ssh_config().display());
+        detail!("would update {}", cfg.user_ssh_config().display());
+        detail!("would write {}", cfg.ssh_status_all().display());
         return Ok(());
     }
 
-    access::ensure_agent_dirs(&cfg)?;
+    access::ensure_ssh_dirs(&cfg)?;
     access::ensure_run_dir(&cfg, &up.id)?;
-    access::install_file(&cfg, &up.key, &cfg.agent_key(&up.id), "0600")?;
-    access::install_file(&cfg, &known_hosts, &cfg.agent_known_hosts(&up.id), "0644")?;
+    access::install_file(&cfg, &up.key, &cfg.ssh_key(&up.id), "0600")?;
+    access::install_file(&cfg, &known_hosts, &cfg.ssh_known_hosts(&up.id), "0644")?;
 
     let mut record = match state::load_record(&cfg, &up.id)? {
         Some(record) => record,
@@ -645,13 +667,13 @@ fn agent_access(up: &mut Up) -> Result<()> {
 
     let staged_status = up.tmp.path().join("run-status");
     write_text(&staged_status, &record.status_text())?;
-    access::install_file(&cfg, &staged_status, &cfg.agent_status(&up.id), "0644")?;
+    access::install_file(&cfg, &staged_status, &cfg.ssh_status(&up.id), "0644")?;
     state::save_record(&cfg, &record)?;
 
     let records = state::load_records(&cfg)?;
     let existing = access::read_existing(&cfg)?;
-    let (config, status) = access::render_config(&cfg, &records, &existing);
-    access::install_config(&cfg, &config, &status, up.tmp.path())?;
+    let rendered = access::render_config(&cfg, &records, &existing);
+    access::install_config(&cfg, &rendered, up.tmp.path())?;
     state::write_last_id(
         &cfg,
         state::latest_ready(&records).map(|record| record.id.as_str()),

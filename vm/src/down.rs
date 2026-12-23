@@ -180,9 +180,10 @@ fn domain(down: &mut Down) -> Result<()> {
 fn agent_access(down: &mut Down) -> Result<()> {
     let cfg = down.cfg.clone();
 
-    // The domain may have taken a while to power off; keep the read of the
-    // agent's config from depending on a stale sudo timestamp.
-    if !cfg.dry_run {
+    // The domain may have taken a while to power off; an explicit non-invoking
+    // SSH owner still needs sudo for its config. The default self-owned path
+    // reads and writes directly.
+    if !cfg.dry_run && !cfg.ssh_owner_self {
         warm_sudo(&cfg)?;
     }
 
@@ -196,8 +197,8 @@ fn agent_access(down: &mut Down) -> Result<()> {
     access::remove_run_dir(&cfg, &down.id)?;
 
     let existing = access::read_existing(&cfg)?;
-    let (config, status) = access::render_config(&cfg, &records, &existing);
-    access::install_config(&cfg, &config, &status, down.tmp.path())?;
+    let rendered = access::render_config(&cfg, &records, &existing);
+    access::install_config(&cfg, &rendered, down.tmp.path())?;
     access::remove_legacy(&cfg)?;
     Ok(())
 }
