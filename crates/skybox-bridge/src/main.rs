@@ -2877,12 +2877,30 @@ esac
         }
     }
 
+    // Close each file before renaming so it is never executable while open for writing.
     fn write_fake_tools(bin: &Path) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir(bin).unwrap();
         for name in ["git", "gh"] {
             let path = bin.join(name);
-            fs::write(&path, FAKE_TOOLS).unwrap();
-            set_mode(&path, 0o755);
+            let temporary = bin.join(format!(
+                ".{name}.{}.{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temporary)
+                    .unwrap();
+                file.write_all(FAKE_TOOLS.as_bytes()).unwrap();
+                file.set_permissions(fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            fs::rename(&temporary, &path).unwrap();
         }
     }
 

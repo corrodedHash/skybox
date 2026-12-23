@@ -302,6 +302,46 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn spawn_retrying(command: &mut Command) -> std::process::Child {
+        for attempt in 0..100 {
+            match command.spawn() {
+                Ok(child) => return child,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 99 =>
+                {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("could not spawn command: {error}"),
+            }
+        }
+        unreachable!("bounded retry loop returns or panics")
+    }
+
+    // Close the file before renaming so it is never executable while open for writing.
+    fn write_executable(path: &Path, contents: &str) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = path.parent().unwrap();
+        let temporary = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            path.file_name().unwrap().to_string_lossy(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .unwrap();
+            file.write_all(contents.as_bytes()).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        fs::rename(&temporary, path).unwrap();
+    }
+
     fn paths(temp: &tempfile::TempDir) -> Paths {
         Paths {
             home: temp.path().join("home"),
@@ -409,13 +449,8 @@ mod tests {
         let socket = runtime.join(BRIDGE_SOCKET_NAME);
         fs::write(&socket, b"placeholder").unwrap();
         let script = temp.path().join("fake-bridge");
-        fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child = Command::new(&script)
-            .arg("--state-dir")
-            .arg(&state)
-            .spawn()
-            .unwrap();
+        write_executable(&script, "#!/bin/sh\nsleep 30\n");
+        let mut child = spawn_retrying(Command::new(&script).arg("--state-dir").arg(&state));
         let pid = child.id();
         fs::write(bridge_pid_file(&state), format!("{pid}\n")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -447,13 +482,8 @@ mod tests {
         let _listener = UnixListener::bind(&socket).unwrap();
 
         let script = temp.path().join("fake-bridge");
-        fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child = Command::new(&script)
-            .arg("--state-dir")
-            .arg(&state)
-            .spawn()
-            .unwrap();
+        write_executable(&script, "#!/bin/sh\nsleep 30\n");
+        let mut child = spawn_retrying(Command::new(&script).arg("--state-dir").arg(&state));
         let pid = child.id();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !process_matches_state_dir(pid, &state) && Instant::now() < deadline {

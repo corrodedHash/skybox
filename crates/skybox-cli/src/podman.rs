@@ -572,6 +572,31 @@ mod tests {
     use super::*;
     use skybox_types::session::{exports_descriptor, ExportEntry};
 
+    // Close the file before renaming so it is never executable while open for writing.
+    fn write_executable(path: &Path, contents: &str) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = path.parent().unwrap();
+        let temporary = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            path.file_name().unwrap().to_string_lossy(),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .unwrap();
+            file.write_all(contents.as_bytes()).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        fs::rename(&temporary, path).unwrap();
+    }
+
     fn spec(project: &Path, session_dir: &Path, shared: &SharedLayer) -> ContainerSpec {
         use crate::paths::export_name;
         let exports = vec![ExportEntry {
@@ -871,8 +896,7 @@ mod tests {
     fn podman_binary_override_and_missing_binary_error() {
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("fake-podman");
-        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&script, "#!/bin/sh\nexit 0\n");
         assert!(is_executable(&script));
         assert!(!is_executable(&temp.path().join("missing")));
     }
