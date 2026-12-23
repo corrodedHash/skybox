@@ -62,25 +62,47 @@ For a development build, use the binary directly (or `mise run vm:up`):
 
 First run downloads and verifies a ~325 MiB base image into
 `/var/lib/opencode-vm/images`; later runs reuse it. `skybox vm up` defines and
-starts the domain `opencode-vm-<id>`, waits for ssh, then installs a per-run key,
-a pinned host key, and a block in the agent's `~/.ssh/config`:
+starts the domain `opencode-vm-<id>`, waits for ssh, then copies a per-run key
+and pinned host key into `$XDG_DATA_HOME/skybox/vm/ssh` (default
+`~/.local/share/skybox/vm/ssh`) and generates
+`$XDG_DATA_HOME/skybox/vm/ssh/config`:
 
-```
+```text
 Host vm-<id>
     HostName 127.0.0.1
     Port <port>
     User agent
-    IdentityFile ~/.ssh/opencode-vm/<id>/id_ed25519
+    IdentityFile /home/you/.local/share/skybox/vm/ssh/<id>/id_ed25519
     IdentitiesOnly yes
     StrictHostKeyChecking yes
-    UserKnownHostsFile ~/.ssh/opencode-vm/<id>/known_hosts
+    UserKnownHostsFile /home/you/.local/share/skybox/vm/ssh/<id>/known_hosts
     LogLevel ERROR
 ```
 
-A second `Host vm` block points at the newest guest, so the agent can use
-`ssh vm-<id>` for a specific one and `ssh vm` for the most recent. The alias
-lowercases the id (`--id Build` becomes `vm-build`); `skybox vm list` prints the
-exact alias. It can copy a worktree in with
+A second `Host vm` block in the same generated file points at the newest guest.
+The default SSH owner/identity is the invoking user (resolved from the current
+passwd account, not the retired `opencode-agent` account); the paths in the
+generated blocks are absolute, so SSH's `~` expansion (which follows the passwd
+home, not `VM_AGENT_HOME`) does not matter. Your `~/.ssh/config` gets a managed
+`Include` block pointing at that generated file:
+
+```text
+# >>> opencode-vm:include >>>
+# managed by skybox vm; skybox vm down removes this block when no runs remain
+Include /home/you/.local/share/skybox/vm/ssh/config
+# <<< opencode-vm:include <<<
+```
+
+Existing non-managed `~/.ssh/config` content is preserved, the file is created
+mode `0600`, and old managed `# >>> opencode-vm…` blocks are stripped. By
+default these SSH/XDG files belong to the invoking user and are written
+directly without sudo; `VM_AGENT_USER` and `VM_AGENT_HOME` remain explicit
+compatibility overrides (with sudo used when targeting another account), but
+keys still stay under `$XDG_DATA_HOME/skybox/vm/ssh`.
+
+So the agent can use `ssh vm-<id>` for a specific guest and `ssh vm` for the
+most recent. The alias lowercases the id (`--id Build` becomes `vm-build`);
+`skybox vm list` prints the exact alias. It can copy a worktree in with
 
 ```sh
 rsync -az -e ssh ./ vm-<id>:/srv/ws/
@@ -106,8 +128,9 @@ skybox vm list --json
 which is how guests booted by an older `skybox vm` appear (they show
 `phase=untracked` in `--json`). A stopped domain is still a run until
 `skybox vm down <id>` removes its files. Booting a new run regenerates the
-managed ssh config, so a pre-1.6 guest's shared `Host vm` block is replaced;
-stop it with `down <id>` when you are done with it.
+managed ssh config, so a pre-1.6 guest's shared `Host vm` block (and old
+managed blocks in `~/.ssh/config`) is replaced; stop it with `down <id>` when
+you are done with it.
 
 ## Stop it
 
@@ -121,8 +144,12 @@ skybox vm down <id> --force # skip the clean poweroff
 
 With more than one run, `skybox vm down` refuses and names the IDs; stopping the
 newest by accident would orphan the others. `--keep` keeps that run directory
-and your copy of the key, but removes the registry entry and the domain, because
-a leftover definition would collide with the next run with the same id.
+and your original per-run key under `$XDG_STATE_HOME/skybox/vm/keys/`, but
+removes the registry entry and the domain, because a leftover definition would
+collide with the next run with the same id. `down` also removes that run's
+directory under `$XDG_DATA_HOME/skybox/vm/ssh/` and regenerates the managed ssh
+config; when no ready runs remain it removes the generated config and the
+managed `Include` block from `~/.ssh/config`, preserving other content.
 
 The development binary takes the same arguments (`./vm/target/release/vm down …`
 or `mise run vm:down`).
@@ -147,7 +174,7 @@ to it. The earlier `rust-script` bins are gone (D9 → D10 → D15 in
 | `src/cli.rs` | clap definitions for `up`, `down` and `list` |
 | `src/up.rs`, `src/down.rs`, `src/list.rs` | the stage tables, shutdown, and the run table |
 | `src/state.rs` | per-run records, the state lock, port allocation, legacy discovery |
-| `src/access.rs` | per-run agent key/known_hosts and the managed ssh config |
+| `src/access.rs` | per-run SSH material under XDG data and the managed Include |
 | `src/config.rs`, `src/values.rs` | environment/paths, id/port/size parsing, checksums |
 | `src/templates.rs` | `include_str!` of `templates/` plus `@NAME@` rendering |
 | `src/exec.rs`, `src/libvirt.rs`, `src/ssh.rs`, `src/ui.rs` | command plumbing, virsh, ssh, stage output |
@@ -185,18 +212,38 @@ stops.
 | `/var/lib/opencode-vm/images/base.qcow2` | root, `0644` | pinned Debian 13 genericcloud image |
 | `/var/lib/opencode-vm/runs/<id>/` | `libvirt-qemu` | overlay, seed ISO, rendered cloud-init, `domain.xml`, `serial.log` |
 | `/etc/libvirt/qemu/opencode-vm-<id>.xml` | root | the defined domain (`skybox vm down <id>` removes it) |
-| `~/.local/state/opencode-vm/keys/<id>/` | you, `0600` | your copy of the per-run key |
-| `~/.local/state/opencode-vm/vms/<id>.json` | you, `0600` | per-run registry: id, port, alias, phase |
-| `~/.local/state/opencode-vm/lock` | you, `0600` | serializes `up`/`down` state changes |
-| `<VM_AGENT_HOME>/.ssh/opencode-vm/<id>/` | `VM_AGENT_USER`, `0700` | that guest's key, `known_hosts`, `status` (defaults to the legacy `opencode-agent` home) |
-| `<VM_AGENT_HOME>/.ssh/opencode-vm/status` | `VM_AGENT_USER`, `0644` | one line per ready guest |
+| `$XDG_STATE_HOME/skybox/vm/keys/<id>/` | you, `0600` | your original copy of the per-run key (default `~/.local/state/skybox/vm/...`) |
+| `$XDG_STATE_HOME/skybox/vm/vms/<id>.json` | you, `0600` | per-run registry: id, port, alias, phase |
+| `$XDG_STATE_HOME/skybox/vm/lock` | you, `0600` | serializes `up`/`down` state changes |
+| `$XDG_STATE_HOME/skybox/vm/last-id` | you, `0600` | fallback target for plain `down` |
+| `$XDG_DATA_HOME/skybox/vm/ssh/<id>/` | invoking user (`VM_AGENT_USER`), `0700` | that guest's copied key, `known_hosts`, `status` |
+| `$XDG_DATA_HOME/skybox/vm/ssh/status` | invoking user (`VM_AGENT_USER`), `0644` | one line per ready guest |
+| `$XDG_DATA_HOME/skybox/vm/ssh/config` | invoking user (`VM_AGENT_USER`), `0600` | generated `Host vm` and `Host vm-<id>` blocks with absolute paths |
+| `~/.ssh/config` (or `VM_AGENT_HOME/.ssh/config`) | invoking user (`VM_AGENT_USER`), `0600` | managed `Include` for the generated config; other content preserved |
 | `127.0.0.1:4097…4197` | — | guest ssh range (4096 is not used by skybox); `--port` or `VM_SSH_PORT`/`VM_SSH_PORT_MAX` changes it |
 
-The VM subsystem is unchanged by the containerized session model: it still
-provisions its SSH files for `VM_AGENT_USER` / `VM_AGENT_HOME` (defaulting to
-the legacy `opencode-agent` account and home). Bridging containers to guests
-is deferred; on a fresh containerized install, set `VM_AGENT_USER` (and
-`VM_AGENT_HOME` if needed) or keep that legacy account if you use `skybox vm`.
+`VM_STATE` overrides the state directory (`$XDG_STATE_HOME/skybox/vm` by
+default). `VM_AGENT_USER` and `VM_AGENT_HOME` are explicit compatibility
+overrides for the SSH owner/home whose `~/.ssh/config` is managed; defaults
+come from the invoking passwd account, with no legacy `opencode-agent` account
+assumed. SSH material is kept host-only under `$XDG_DATA_HOME/skybox/vm/ssh`
+and never under `$XDG_DATA_HOME/skybox/agent/` or `skybox/sessions/` (which
+session containers mount). Bridging containers to guests is deferred.
+
+Legacy files from older layouts are left in place (not migrated or deleted
+automatically): `$XDG_STATE_HOME/opencode-vm` (default
+`~/.local/state/opencode-vm`) and `~/.ssh/opencode-vm`. Old managed
+`opencode-vm` blocks in `~/.ssh/config` are stripped on the next `skybox vm up`
+or `down` and replaced by the managed Include. After stopping guests
+(`skybox vm down --all`), remove legacy state and keys carefully:
+
+```nu
+let state_home = (if "XDG_STATE_HOME" in $env { $env.XDG_STATE_HOME } else { $env.HOME + "/.local/state" })
+rm -rf $"($state_home)/opencode-vm" $"($env.HOME)/.ssh/opencode-vm"
+```
+
+`/var/lib/opencode-vm` is still root/libvirt-owned; clean it only after
+`skybox vm down --all` with `sudo rm -rf /var/lib/opencode-vm`.
 
 ## Limits (deliberate MVP cuts)
 
