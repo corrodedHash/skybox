@@ -10,7 +10,7 @@ use tempfile::{Builder, TempDir};
 
 use crate::access;
 use crate::cli::DownArgs;
-use crate::config::Config;
+use crate::config::{validate_ssh_owner, Config};
 use crate::exec::{elevated, have, require_not_root, run as run_command, warm_sudo};
 use crate::libvirt::{libvirt_socket_active, virsh_output, virsh_run, virsh_text};
 use crate::ssh::vm_ssh;
@@ -199,7 +199,6 @@ fn agent_access(down: &mut Down) -> Result<()> {
     let existing = access::read_existing(&cfg)?;
     let rendered = access::render_config(&cfg, &records, &existing);
     access::install_config(&cfg, &rendered, down.tmp.path())?;
-    access::remove_legacy(&cfg)?;
     Ok(())
 }
 
@@ -253,6 +252,7 @@ fn run_one(cfg: Config, id: String, keep: bool, force: bool, dry_run: bool) -> R
 
 pub fn run(cfg: Config, args: DownArgs) -> Result<()> {
     require_not_root(&cfg)?;
+    validate_ssh_owner(&cfg).map_err(anyhow::Error::msg)?;
     let dry_run = cfg.dry_run || args.dry_run;
     let _lock = if dry_run {
         None
@@ -341,8 +341,31 @@ fn domain_names(cfg: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::test_config;
+    use crate::config::{account_by_uid, test_config};
     use crate::state::{self, RunRecord, READY};
+
+    fn temp_config(dir: &std::path::Path) -> Config {
+        let mut cfg = test_config();
+        cfg.sudo = true;
+        cfg.root = dir.join("root");
+        cfg.images = cfg.root.join("images");
+        cfg.runs = cfg.root.join("runs");
+        cfg.base = cfg.images.join("base.qcow2");
+        cfg.state = dir.join("state");
+        cfg.agent_home = dir.join("owner-home");
+        cfg.ssh_dir = dir.join("data/skybox/vm/ssh");
+        cfg
+    }
+
+    fn args(id: &str) -> DownArgs {
+        DownArgs {
+            id: Some(id.to_string()),
+            all: false,
+            keep: false,
+            force: false,
+            dry_run: false,
+        }
+    }
 
     fn record(cfg: &Config, id: &str, port: u16, started: u64) -> RunRecord {
         RunRecord {
@@ -393,6 +416,41 @@ mod tests {
 
         let error = resolve_default(&cfg).unwrap_err().to_string();
         assert!(error.contains("multiple runs exist"));
+    }
+
+    #[test]
+    fn missing_agent_user_is_refused_before_lock_or_state_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = temp_config(temp.path());
+        cfg.agent_user = "skybox-no-such-user".to_string();
+        cfg.agent_group = "skybox-no-such-group".to_string();
+        cfg.ssh_owner_self = false;
+
+        let error = run(cfg.clone(), args("probe")).unwrap_err().to_string();
+        assert!(error.contains("skybox-no-such-user"), "{error}");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(!cfg.root.exists());
+        assert!(!cfg.state.exists());
+        assert!(!cfg.lock_path().exists());
+        assert!(!cfg.ssh_dir.exists());
+    }
+
+    #[test]
+    fn missing_agent_group_is_refused_before_lock_or_state_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = account_by_uid(unsafe { libc::getuid() }).expect("current passwd account");
+        let mut cfg = temp_config(temp.path());
+        cfg.agent_user = current.name;
+        cfg.agent_group = "skybox-no-such-group".to_string();
+        cfg.ssh_owner_self = false;
+
+        let error = run(cfg.clone(), args("probe")).unwrap_err().to_string();
+        assert!(error.contains("skybox-no-such-group"), "{error}");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(!cfg.root.exists());
+        assert!(!cfg.state.exists());
+        assert!(!cfg.lock_path().exists());
+        assert!(!cfg.ssh_dir.exists());
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use std::fs;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
+use tempfile::NamedTempFile;
 
 use crate::config::Config;
 use crate::exec::{
@@ -124,108 +125,149 @@ pub fn render_config(cfg: &Config, records: &[RunRecord], existing: &str) -> Ren
     }
 }
 
-pub fn read_existing(cfg: &Config) -> Result<String> {
-    if cfg.dry_run {
-        return Ok(String::new());
+/// Filesystem operations for the SSH owner. The default invoking-user owner
+/// writes directly (with atomic replace); an explicit non-invoking owner uses
+/// elevated `install`/`rm` with the validated account/group.
+struct Owner<'a> {
+    cfg: &'a Config,
+}
+
+impl<'a> Owner<'a> {
+    fn new(cfg: &'a Config) -> Self {
+        Self { cfg }
     }
-    let path = cfg.user_ssh_config();
-    if cfg.ssh_owner_self {
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(error) => Err(anyhow!("read {}: {error}", path.display())),
+
+    fn read_optional(&self, path: &Path) -> Result<String> {
+        if self.cfg.dry_run {
+            return Ok(String::new());
         }
-    } else if elevated_exists(cfg, &path, "-f") {
-        elevated_read(cfg, &path)
-    } else {
-        Ok(String::new())
+        if self.cfg.ssh_owner_self {
+            match fs::read_to_string(path) {
+                Ok(text) => Ok(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+                Err(error) => Err(anyhow!("read {}: {error}", path.display())),
+            }
+        } else if elevated_exists(self.cfg, path, "-f") {
+            elevated_read(self.cfg, path)
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    fn ensure_dir(&self, path: &Path, mode: u32) -> Result<()> {
+        if !self.cfg.ssh_owner_self {
+            let mut dirs = elevated(self.cfg, "install");
+            dirs.args([
+                "-d",
+                "-m",
+                &format!("{mode:04o}"),
+                "-o",
+                self.cfg.agent_user.as_str(),
+                "-g",
+                self.cfg.agent_group.as_str(),
+            ])
+            .arg(path);
+            return run_command(self.cfg, &mut dirs);
+        }
+        if self.cfg.dry_run {
+            detail!("+ mkdir -p -m {mode:04o} {}", path.display());
+            return Ok(());
+        }
+        create_dir_mode(path, mode)?;
+        set_mode(path, mode)
+    }
+
+    fn install_file(&self, source: &Path, target: &Path, mode: &str) -> Result<()> {
+        if !self.cfg.ssh_owner_self {
+            let mut install = elevated(self.cfg, "install");
+            install
+                .args([
+                    "-m",
+                    mode,
+                    "-o",
+                    self.cfg.agent_user.as_str(),
+                    "-g",
+                    self.cfg.agent_group.as_str(),
+                ])
+                .arg(source)
+                .arg(target);
+            return run_command(self.cfg, &mut install);
+        }
+        if self.cfg.dry_run {
+            detail!(
+                "+ install -m {mode} {} {}",
+                source.display(),
+                target.display()
+            );
+            return Ok(());
+        }
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let mut temp = NamedTempFile::new_in(parent)
+            .with_context(|| format!("create a temporary file in {}", parent.display()))?;
+        let mut input =
+            fs::File::open(source).with_context(|| format!("open {}", source.display()))?;
+        std::io::copy(&mut input, temp.as_file_mut())
+            .with_context(|| format!("copy {} to {}", source.display(), target.display()))?;
+        temp.as_file_mut()
+            .flush()
+            .with_context(|| format!("flush temporary file for {}", target.display()))?;
+        set_mode(temp.path(), u32::from_str_radix(mode, 8).unwrap_or(0o600))?;
+        temp.persist(target)
+            .map_err(|error| anyhow!("replace {}: {}", target.display(), error.error))?;
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        if !self.cfg.ssh_owner_self {
+            let mut remove = elevated(self.cfg, "rm");
+            remove.arg("-f").arg(path);
+            return run_command(self.cfg, &mut remove);
+        }
+        if self.cfg.dry_run {
+            detail!("+ rm -f {}", path.display());
+            return Ok(());
+        }
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(anyhow!("remove {}: {error}", path.display())),
+        }
+    }
+
+    fn remove_tree(&self, path: &Path) -> Result<()> {
+        if !self.cfg.ssh_owner_self {
+            let mut remove = elevated(self.cfg, "rm");
+            remove.args(["-rf", "--"]).arg(path);
+            return run_command(self.cfg, &mut remove);
+        }
+        if self.cfg.dry_run {
+            detail!("+ rm -rf -- {}", path.display());
+            return Ok(());
+        }
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(anyhow!("remove {}: {error}", path.display())),
+        }
     }
 }
 
-fn ensure_dir(cfg: &Config, path: &Path, mode: u32) -> Result<()> {
-    if !cfg.ssh_owner_self {
-        let mut dirs = elevated(cfg, "install");
-        dirs.args([
-            "-d",
-            "-m",
-            &format!("{mode:04o}"),
-            "-o",
-            cfg.agent_user.as_str(),
-            "-g",
-            cfg.agent_group.as_str(),
-        ])
-        .arg(path);
-        return run_command(cfg, &mut dirs);
-    }
-    if cfg.dry_run {
-        detail!("+ mkdir -p -m {mode:04o} {}", path.display());
-        return Ok(());
-    }
-    create_dir_mode(path, mode)?;
-    set_mode(path, mode)
+pub fn read_existing(cfg: &Config) -> Result<String> {
+    Owner::new(cfg).read_optional(&cfg.user_ssh_config())
 }
 
 pub fn ensure_ssh_dirs(cfg: &Config) -> Result<()> {
-    ensure_dir(cfg, &cfg.ssh_dir, 0o700)?;
-    ensure_dir(cfg, &cfg.user_ssh_dir(), 0o700)
+    let owner = Owner::new(cfg);
+    owner.ensure_dir(&cfg.ssh_dir, 0o700)?;
+    owner.ensure_dir(&cfg.user_ssh_dir(), 0o700)
 }
 
 pub fn ensure_run_dir(cfg: &Config, id: &str) -> Result<()> {
-    ensure_dir(cfg, &cfg.ssh_run_dir(id), 0o700)
+    Owner::new(cfg).ensure_dir(&cfg.ssh_run_dir(id), 0o700)
 }
 
 pub fn install_file(cfg: &Config, source: &Path, target: &Path, mode: &str) -> Result<()> {
-    if !cfg.ssh_owner_self {
-        let mut install = elevated(cfg, "install");
-        install
-            .args([
-                "-m",
-                mode,
-                "-o",
-                cfg.agent_user.as_str(),
-                "-g",
-                cfg.agent_group.as_str(),
-            ])
-            .arg(source)
-            .arg(target);
-        return run_command(cfg, &mut install);
-    }
-    if cfg.dry_run {
-        detail!(
-            "+ install -m {mode} {} {}",
-            source.display(),
-            target.display()
-        );
-        return Ok(());
-    }
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(target)
-        .with_context(|| format!("open {}", target.display()))?;
-    let mut input = fs::File::open(source).with_context(|| format!("open {}", source.display()))?;
-    std::io::copy(&mut input, &mut out)
-        .with_context(|| format!("copy {} to {}", source.display(), target.display()))?;
-    set_mode(target, u32::from_str_radix(mode, 8).unwrap_or(0o600))
-}
-
-fn remove_file(cfg: &Config, path: &Path) -> Result<()> {
-    if !cfg.ssh_owner_self {
-        let mut remove = elevated(cfg, "rm");
-        remove.arg("-f").arg(path);
-        return run_command(cfg, &mut remove);
-    }
-    if cfg.dry_run {
-        detail!("+ rm -f {}", path.display());
-        return Ok(());
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(anyhow!("remove {}: {error}", path.display())),
-    }
+    Owner::new(cfg).install_file(source, target, mode)
 }
 
 pub fn install_config(cfg: &Config, rendered: &RenderedConfig, tmp: &Path) -> Result<()> {
@@ -240,52 +282,27 @@ pub fn install_config(cfg: &Config, rendered: &RenderedConfig, tmp: &Path) -> Re
         ensure_ssh_dirs(cfg)?;
     }
 
+    let owner = Owner::new(cfg);
     if rendered.generated.is_empty() {
-        remove_file(cfg, &cfg.generated_ssh_config())?;
+        owner.remove_file(&cfg.generated_ssh_config())?;
     } else {
-        install_file(cfg, &staged_generated, &cfg.generated_ssh_config(), "0600")?;
+        owner.install_file(&staged_generated, &cfg.generated_ssh_config(), "0600")?;
     }
     if rendered.status.is_empty() {
-        remove_file(cfg, &cfg.ssh_status_all())?;
+        owner.remove_file(&cfg.ssh_status_all())?;
     } else {
-        install_file(cfg, &staged_status, &cfg.ssh_status_all(), "0644")?;
+        owner.install_file(&staged_status, &cfg.ssh_status_all(), "0644")?;
     }
     if rendered.user.is_empty() {
-        remove_file(cfg, &cfg.user_ssh_config())?;
+        owner.remove_file(&cfg.user_ssh_config())?;
     } else {
-        install_file(cfg, &staged_user, &cfg.user_ssh_config(), "0600")?;
+        owner.install_file(&staged_user, &cfg.user_ssh_config(), "0600")?;
     }
     Ok(())
 }
 
 pub fn remove_run_dir(cfg: &Config, id: &str) -> Result<()> {
-    let path = cfg.ssh_run_dir(id);
-    if !cfg.ssh_owner_self {
-        let mut remove = elevated(cfg, "rm");
-        remove.args(["-rf", "--"]).arg(&path);
-        return run_command(cfg, &mut remove);
-    }
-    if cfg.dry_run {
-        detail!("+ rm -rf -- {}", path.display());
-        return Ok(());
-    }
-    match fs::remove_dir_all(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(anyhow!("remove {}: {error}", path.display())),
-    }
-}
-
-/// Remove the pre-1.6 shared key and known_hosts, if present. The top-level
-/// `status` is a current manifest, not legacy state, so it is not touched here.
-pub fn remove_legacy(cfg: &Config) -> Result<()> {
-    for path in [
-        cfg.ssh_dir.join("id_ed25519"),
-        cfg.ssh_dir.join("known_hosts"),
-    ] {
-        remove_file(cfg, &path)?;
-    }
-    Ok(())
+    Owner::new(cfg).remove_tree(&cfg.ssh_run_dir(id))
 }
 
 #[cfg(test)]
@@ -310,12 +327,20 @@ mod tests {
 
     fn temp_config(dir: &Path) -> Config {
         let mut cfg = test_config();
-        cfg.data_home = dir.join("data");
         cfg.state = dir.join("state");
         cfg.agent_home = dir.join("owner-home");
-        cfg.ssh_dir = cfg.data_home.join("skybox/vm/ssh");
+        cfg.ssh_dir = dir.join("data/skybox/vm/ssh");
         cfg.ssh_owner_self = true;
         cfg
+    }
+
+    fn dir_names(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -416,6 +441,8 @@ mod tests {
 
         assert!(cfg.generated_ssh_config().is_file());
         assert!(cfg.ssh_status_all().is_file());
+        assert_eq!(dir_names(&cfg.user_ssh_dir()), vec!["config"]);
+        assert_eq!(dir_names(&cfg.ssh_dir), vec!["config", "status"]);
         let written_user = fs::read_to_string(&user_config).unwrap();
         assert!(written_user.contains("Include "));
         assert!(written_user.contains("Host human\n    User me\n"));

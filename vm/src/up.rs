@@ -9,7 +9,7 @@ use tempfile::{Builder, TempDir};
 
 use crate::access;
 use crate::cli::UpArgs;
-use crate::config::{getent_ok, Config};
+use crate::config::{getent_ok, validate_ssh_owner, Config};
 use crate::exec::{
     create_dir_mode, elevated, elevated_as, elevated_exists, have, read_text, require_not_root,
     run as run_command, set_mode, warm_sudo, write_text,
@@ -170,34 +170,6 @@ fn preflight(up: &mut Up) -> Result<()> {
             ),
         )?;
     }
-    if !getent_ok(&["passwd", cfg.agent_user.as_str()]) {
-        fail(
-            &cfg,
-            format!(
-                "user '{}' does not exist (check the passwd account or VM_AGENT_USER)",
-                cfg.agent_user
-            ),
-        )?;
-    }
-    if !cfg.ssh_owner_self && !getent_ok(&["group", cfg.agent_group.as_str()]) {
-        fail(
-            &cfg,
-            format!(
-                "group '{}' for VM_AGENT_USER '{}' does not exist",
-                cfg.agent_group, cfg.agent_user
-            ),
-        )?;
-    }
-    if !cfg.ssh_dir_is_host_only() {
-        fail(
-            &cfg,
-            format!(
-                "VM SSH directory {} is inside a container-mounted skybox tree; keep it host-only",
-                cfg.ssh_dir.display()
-            ),
-        )?;
-    }
-
     if !libvirt_socket_active() {
         fail(
             &cfg,
@@ -712,6 +684,7 @@ const STAGES: &[Stage<Up>] = &[
 
 pub fn run(cfg: Config, args: UpArgs) -> Result<()> {
     require_not_root(&cfg)?;
+    validate_ssh_owner(&cfg).map_err(anyhow::Error::msg)?;
     let dry_run = cfg.dry_run || args.dry_run;
     let _lock = if dry_run {
         None
@@ -724,4 +697,70 @@ pub fn run(cfg: Config, args: UpArgs) -> Result<()> {
     crate::ui::run_stages(&mut up, STAGES)?;
     up.summary();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{account_by_uid, test_config};
+
+    fn temp_config(dir: &Path) -> Config {
+        let mut cfg = test_config();
+        cfg.sudo = true;
+        cfg.root = dir.join("root");
+        cfg.images = cfg.root.join("images");
+        cfg.runs = cfg.root.join("runs");
+        cfg.base = cfg.images.join("base.qcow2");
+        cfg.state = dir.join("state");
+        cfg.agent_home = dir.join("owner-home");
+        cfg.ssh_dir = dir.join("data/skybox/vm/ssh");
+        cfg
+    }
+
+    fn args() -> UpArgs {
+        UpArgs {
+            id: Some("probe".to_string()),
+            port: None,
+            mem: "1G".to_string(),
+            cpus: "1".to_string(),
+            disk: "1G".to_string(),
+            timeout: 1,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn missing_agent_user_is_refused_before_lock_or_state_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = temp_config(temp.path());
+        cfg.agent_user = "skybox-no-such-user".to_string();
+        cfg.agent_group = "skybox-no-such-group".to_string();
+        cfg.ssh_owner_self = false;
+
+        let error = run(cfg.clone(), args()).unwrap_err().to_string();
+        assert!(error.contains("skybox-no-such-user"), "{error}");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(!cfg.root.exists());
+        assert!(!cfg.state.exists());
+        assert!(!cfg.lock_path().exists());
+        assert!(!cfg.ssh_dir.exists());
+    }
+
+    #[test]
+    fn missing_agent_group_is_refused_before_lock_or_state_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = account_by_uid(unsafe { libc::getuid() }).expect("current passwd account");
+        let mut cfg = temp_config(temp.path());
+        cfg.agent_user = current.name;
+        cfg.agent_group = "skybox-no-such-group".to_string();
+        cfg.ssh_owner_self = false;
+
+        let error = run(cfg.clone(), args()).unwrap_err().to_string();
+        assert!(error.contains("skybox-no-such-group"), "{error}");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(!cfg.root.exists());
+        assert!(!cfg.state.exists());
+        assert!(!cfg.lock_path().exists());
+        assert!(!cfg.ssh_dir.exists());
+    }
 }

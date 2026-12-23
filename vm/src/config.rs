@@ -38,7 +38,6 @@ pub struct Config {
     pub ssh_port: u16,
     pub ssh_port_max: u16,
 
-    pub data_home: PathBuf,
     pub state: PathBuf,
     /// Account that owns/reads the VM SSH material and its `~/.ssh/config`.
     /// Defaults to the invoking user; `VM_AGENT_USER` may override it.
@@ -175,7 +174,6 @@ impl Config {
             base_size: u64_env("VM_BASE_SIZE", 341_180_416),
             ssh_port,
             ssh_port_max,
-            data_home,
             state,
             agent_user,
             agent_group,
@@ -252,14 +250,6 @@ impl Config {
     pub fn ssh_status_all(&self) -> PathBuf {
         self.ssh_dir.join("status")
     }
-
-    /// VM SSH material must stay host-only: never under the shared agent layer
-    /// or per-session state mounted into session containers.
-    pub fn ssh_dir_is_host_only(&self) -> bool {
-        let agent = self.data_home.join("skybox").join("agent");
-        let sessions = self.data_home.join("skybox").join("sessions");
-        !self.ssh_dir.starts_with(&agent) && !self.ssh_dir.starts_with(&sessions)
-    }
 }
 
 #[cfg(test)]
@@ -279,7 +269,6 @@ pub(crate) fn test_config() -> Config {
         base_size: 0,
         ssh_port: 4097,
         ssh_port_max: 4197,
-        data_home: PathBuf::from("/tmp/opencode-vm-test/data"),
         state: PathBuf::from("/tmp/opencode-vm-test/state"),
         agent_user: "agent".to_string(),
         agent_group: "agent".to_string(),
@@ -347,6 +336,25 @@ pub fn getent_ok(args: &[&str]) -> bool {
     let mut cmd = Command::new("getent");
     cmd.args(args);
     status_ok(cmd)
+}
+
+/// Validate the configured VM SSH owner account and, for an explicit
+/// non-invoking owner, its group. Call before acquiring the state lock or
+/// touching any state, libvirt, or SSH files.
+pub fn validate_ssh_owner(cfg: &Config) -> Result<(), String> {
+    if account_by_name(&cfg.agent_user).is_none() {
+        return Err(format!(
+            "user '{}' does not exist (check the passwd account or VM_AGENT_USER)",
+            cfg.agent_user
+        ));
+    }
+    if !cfg.ssh_owner_self && !getent_ok(&["group", cfg.agent_group.as_str()]) {
+        return Err(format!(
+            "group '{}' for VM_AGENT_USER '{}' does not exist",
+            cfg.agent_group, cfg.agent_user
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -417,10 +425,12 @@ mod tests {
             cfg.user_ssh_config(),
             PathBuf::from("/home/alice/.ssh/config")
         );
-        assert!(cfg.ssh_dir_is_host_only());
         assert_ne!(cfg.agent_user, "opencode-agent");
         assert!(!cfg.state.ends_with("opencode-vm"));
         assert!(!cfg.ssh_dir.ends_with("opencode-vm"));
+        let data_home = PathBuf::from("/home/alice/.local/share");
+        assert!(!cfg.ssh_dir.starts_with(data_home.join("skybox/agent")));
+        assert!(!cfg.ssh_dir.starts_with(data_home.join("skybox/sessions")));
     }
 
     #[test]
@@ -430,7 +440,6 @@ mod tests {
             ("XDG_DATA_HOME", "/data"),
             ("XDG_STATE_HOME", "/state"),
         ]);
-        assert_eq!(cfg.data_home, PathBuf::from("/data"));
         assert_eq!(cfg.state, PathBuf::from("/state/skybox/vm"));
         assert_eq!(cfg.ssh_dir, PathBuf::from("/data/skybox/vm/ssh"));
 
@@ -464,14 +473,44 @@ mod tests {
     }
 
     #[test]
-    fn ssh_dir_is_refused_when_it_lands_in_mounted_xdg_trees() {
-        let mut cfg = config_with(&[("HOME", "/home/alice")]);
-        cfg.ssh_dir = cfg.data_home.join("skybox/agent/vm/ssh");
-        assert!(!cfg.ssh_dir_is_host_only());
-        cfg.ssh_dir = cfg.data_home.join("skybox/sessions/vm/ssh");
-        assert!(!cfg.ssh_dir_is_host_only());
-        cfg.ssh_dir = cfg.data_home.join("skybox/vm/ssh");
-        assert!(cfg.ssh_dir_is_host_only());
+    fn ssh_dir_is_always_derived_outside_mounted_xdg_trees() {
+        for data_home in ["/home/alice/.local/share", "/data", "/tmp/skybox/agent"] {
+            let cfg = Config::from_lookup(
+                lookup(&[("HOME", "/home/alice"), ("XDG_DATA_HOME", data_home)]),
+                Some(alice()),
+                |_| None,
+            );
+            let base = PathBuf::from(data_home);
+            assert_eq!(cfg.ssh_dir, base.join("skybox/vm/ssh"));
+            assert!(!cfg.ssh_dir.starts_with(base.join("skybox/agent")));
+            assert!(!cfg.ssh_dir.starts_with(base.join("skybox/sessions")));
+        }
+    }
+
+    #[test]
+    fn owner_validation_checks_passwd_account_and_non_self_group() {
+        let current = account_by_uid(real_uid()).expect("current uid has a passwd account");
+        let mut cfg = Config::from_lookup(
+            lookup(&[("HOME", "/home/alice")]),
+            Some(current.clone()),
+            |_| None,
+        );
+        assert!(validate_ssh_owner(&cfg).is_ok());
+
+        cfg.agent_user = "skybox-no-such-user".to_string();
+        cfg.ssh_owner_self = false;
+        let error = validate_ssh_owner(&cfg).unwrap_err();
+        assert!(error.contains("skybox-no-such-user"));
+        assert!(error.contains("does not exist"));
+
+        cfg.agent_user = current.name;
+        cfg.agent_group = "skybox-no-such-group".to_string();
+        let error = validate_ssh_owner(&cfg).unwrap_err();
+        assert!(error.contains("skybox-no-such-group"));
+        assert!(error.contains("does not exist"));
+
+        cfg.agent_group = current.group;
+        assert!(validate_ssh_owner(&cfg).is_ok());
     }
 
     #[test]

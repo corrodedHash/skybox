@@ -58,11 +58,12 @@ State (registry, original per-run keys, lock, last-id) moves to
 SSH material (copied per-run key, `known_hosts`, status files, generated
 config) moves to `$XDG_DATA_HOME/skybox/vm/ssh`. The two roots have different
 consumers: state is launcher/host bookkeeping; SSH material is read by the
-user's SSH client. Both are host-only; a preflight check rejects any `ssh_dir`
-that resolves under `$XDG_DATA_HOME/skybox/agent` or
-`$XDG_DATA_HOME/skybox/sessions`. Storing keys under `~/.ssh/opencode-vm` was
-rejected because it scattered keys outside the skybox XDG layout and was the
-source of the legacy account coupling.
+user's SSH client. The SSH path is derived only from XDG data home (no
+independent path override), so it is structurally outside the sibling
+container-mounted `skybox/agent/` and `skybox/sessions/` trees; tests assert
+the derivation. Storing keys under `~/.ssh/opencode-vm` was rejected because it
+scattered keys outside the skybox XDG layout and was the source of the legacy
+account coupling.
 
 ### 3. Managed Include with absolute paths and top-of-file placement
 
@@ -89,13 +90,17 @@ because it would replace, not preserve, an existing user config).
 ### 4. Direct self-owned writes, elevated only for explicit other owners
 
 When the SSH owner is the invoking user (the default), create the XDG data and
-`~/.ssh` directories directly with `0700`, write/copy files with `0600`/`0644`
-modes, and remove files/directories directly. No `install -o/-g` for a legacy
-account and no sudo are involved. Elevated `install -o/-g` and `rm` paths are
-used only when `VM_AGENT_USER` explicitly names a different account, after
-preflight validates both account and primary group. This preserves the
-capability to provision another owner's home while making the default path
-sudo-free.
+`~/.ssh` directories directly with `0700` and write/copy files with
+`0600`/`0644` modes through a same-directory temporary file that is renamed
+into place (atomic replace, preserving required mode and invoking-user
+ownership). No `install -o/-g` for a legacy account and no sudo are involved.
+A small internal owner/filesystem abstraction centralizes the self-owned
+direct operations and the elevated branches. Elevated `install -o/-g` and `rm`
+paths are used only when `VM_AGENT_USER` explicitly names a different account,
+after a shared owner-validation routine checks the passwd account and, for
+non-self owners, the group. Both `up` and `down` call that shared validation
+before acquiring the state lock, running stages, calling libvirt, or creating
+any state/SSH files, so a bad override fails without side effects.
 
 ### 5. Legacy transition without destructive migration
 
