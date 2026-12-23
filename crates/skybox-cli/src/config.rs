@@ -61,8 +61,14 @@ impl Config {
                 ))
             }
         };
-        Self::parse_with_images_dir(&text, Some(&paths.user_images_dir()))
+        Self::parse_for_paths(&text, paths)
             .map_err(|error| format!("invalid skybox config {}: {error}", path.display()))
+    }
+
+    /// Parse and validate a config document using the same rules as session
+    /// launch, including strict discovery under the user images directory.
+    pub fn parse_for_paths(text: &str, paths: &Paths) -> Result<Self, String> {
+        Self::parse_with_images_dir(text, Some(&paths.user_images_dir()))
     }
 
     /// Parse and validate a config document without conventional image
@@ -72,10 +78,7 @@ impl Config {
         Self::parse_with_images_dir(text, None)
     }
 
-    fn parse_with_images_dir(
-        text: &str,
-        user_images_dir: Option<&Path>,
-    ) -> Result<Self, String> {
+    fn parse_with_images_dir(text: &str, user_images_dir: Option<&Path>) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
         let Some(object) = value.as_object() else {

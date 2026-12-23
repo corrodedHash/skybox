@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use skybox_types::session::RECORD_VERSION;
 
+use crate::atomic::{write_atomic, AtomicWrite, AtomicWriteError};
 use crate::paths::{
     container_name, export_name, normalize_or_canonical, validate_session_id, Paths,
 };
@@ -304,40 +305,30 @@ pub fn read_record(state_dir: &Path) -> Result<Option<SessionRecord>, String> {
 pub fn write_record(state_dir: &Path, record: &SessionRecord) -> Result<(), String> {
     ensure_private_dir(state_dir)?;
     let text = record_to_json(record)?;
-    let temporary = state_dir.join("record.json.tmp");
     let target = record_path(state_dir);
-    if let Ok(metadata) = fs::symlink_metadata(&temporary) {
-        if metadata.file_type().is_symlink() {
-            return Err(format!("{} must not be a symlink", temporary.display()));
+    write_atomic(AtomicWrite {
+        target: &target,
+        contents: text.as_bytes(),
+        mode: 0o600,
+        create_parents: false,
+    })
+    .map_err(|error| match error {
+        AtomicWriteError::TempSymlink(path) => {
+            format!("{} must not be a symlink", path.display())
         }
-        let _ = fs::remove_file(&temporary);
-    }
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-    };
-    if let Err(error) = write() {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not write session record {}: {error}",
-            target.display()
-        ));
-    }
-    if let Err(error) = fs::rename(&temporary, &target) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not publish session record {}: {error}",
-            target.display()
-        ));
-    }
-    Ok(())
+        AtomicWriteError::Write(error) => {
+            format!(
+                "could not write session record {}: {error}",
+                target.display()
+            )
+        }
+        AtomicWriteError::Publish(error) => {
+            format!(
+                "could not publish session record {}: {error}",
+                target.display()
+            )
+        }
+    })
 }
 
 /// List every readable session record under the state sessions root in stable

@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process, Pid, Signal};
 
+use crate::atomic::{write_atomic, AtomicWrite, AtomicWriteError};
 use crate::install;
 use crate::paths::Paths;
 use crate::podman::{find_in_path, is_executable};
@@ -95,39 +96,29 @@ pub fn snapshot_origin(state_dir: &Path, export_name: &str, project: &Path) -> R
     };
     let source = project.to_string_lossy().into_owned();
     let contents = origin_record(&source, &remote);
-    let temporary = origins.join(format!("{export_name}.tmp"));
-    if let Ok(metadata) = fs::symlink_metadata(&temporary) {
-        if metadata.file_type().is_symlink() {
-            return Err(format!("{} must not be a symlink", temporary.display()));
+    write_atomic(AtomicWrite {
+        target: &record,
+        contents: contents.as_bytes(),
+        mode: 0o600,
+        create_parents: false,
+    })
+    .map_err(|error| match error {
+        AtomicWriteError::TempSymlink(path) => {
+            format!("{} must not be a symlink", path.display())
         }
-        let _ = fs::remove_file(&temporary);
-    }
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-    };
-    if let Err(error) = write() {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not write origin snapshot {}: {error}",
-            record.display()
-        ));
-    }
-    if let Err(error) = fs::rename(&temporary, &record) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "could not publish origin snapshot {}: {error}",
-            record.display()
-        ));
-    }
-    Ok(())
+        AtomicWriteError::Write(error) => {
+            format!(
+                "could not write origin snapshot {}: {error}",
+                record.display()
+            )
+        }
+        AtomicWriteError::Publish(error) => {
+            format!(
+                "could not publish origin snapshot {}: {error}",
+                record.display()
+            )
+        }
+    })
 }
 
 /// Args passed to `skybox-bridge` after the binary.

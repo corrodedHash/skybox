@@ -10,8 +10,11 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod atomic;
 mod bridge;
 mod config;
+mod config_cli;
+mod config_store;
 mod images;
 mod install;
 mod paths;
@@ -58,6 +61,9 @@ fn run() -> Result<(), i32> {
     }
     if is_session_command(&args) {
         return session_command(&args[1..]);
+    }
+    if is_config_command(&args) {
+        return config_cli::config_command(&args[1..]);
     }
     if is_opencode_command(&args) {
         return opencode_command(&args[1..]);
@@ -164,6 +170,8 @@ fn print_usage() {
          \x20\x20skybox list                          list sessions (project, session id, image, state)\n\
          \x20\x20skybox unmount [project|id]          stop and remove the session container and bridge, keep state\n\
          \x20\x20skybox session delete [project|id]   delete the session container, bridge and persistent state\n\
+         \x20\x20skybox config get|set|unset [--global] <setting> [<value>]\n\
+         \x20\x20                                       inspect or update logical configuration settings\n\
          \x20\x20skybox opencode <...>                run the agent-side OpenCode CLI in a container\n\
          \x20\x20skybox vm <...>                      manage the disposable test VM\n\
          \x20\x20skybox --version                     print the package version\n\
@@ -172,6 +180,10 @@ fn print_usage() {
          (one bridge/socket per session). `--image <name>` overrides the configured\n\
          image for this session. Project image selection comes from\n\
          $XDG_CONFIG_HOME/skybox/config.json (default ~/.config/skybox/config.json).\n\
+         `skybox config` edits only that file; `image` targets the current project by\n\
+         default or the global default with `--global`, for example\n\
+         `skybox config set image rust-mise` (project) or\n\
+         `skybox config set --global image rust-mise` (global).\n\
          \n\
          OpenCode flags are not forwarded implicitly; use `skybox opencode ...`."
     );
@@ -233,6 +245,10 @@ fn is_session_command(args: &[OsString]) -> bool {
 
 fn is_opencode_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("opencode")
+}
+
+fn is_config_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("config")
 }
 
 fn wants_help(arg: &OsStr) -> bool {
@@ -1031,11 +1047,17 @@ mod tests {
             OsString::from("session"),
             OsString::from("delete")
         ]));
+        assert!(is_config_command(&[
+            OsString::from("config"),
+            OsString::from("get"),
+            OsString::from("image")
+        ]));
         assert!(!is_vm_command(&[
             OsString::from("--bridge"),
             OsString::from("vm")
         ]));
         assert!(!is_opencode_command(&[OsString::from("opencode-foo")]));
+        assert!(!is_config_command(&[OsString::from("configure")]));
         assert!(!is_unmount_command(&[OsString::from("unmounting")]));
         assert!(!is_list_command(&[
             OsString::from("--bridge"),
@@ -1090,7 +1112,10 @@ mod tests {
         let sources = [
             include_str!("main.rs"),
             include_str!("paths.rs"),
+            include_str!("atomic.rs"),
             include_str!("config.rs"),
+            include_str!("config_cli.rs"),
+            include_str!("config_store.rs"),
             include_str!("images.rs"),
             include_str!("install.rs"),
             include_str!("session.rs"),
