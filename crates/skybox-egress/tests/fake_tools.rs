@@ -461,8 +461,13 @@ fn issue_view_argv_is_exact() {
             "42",
             "--json",
             "number,title,state,url,author,body,labels,createdAt,updatedAt,comments",
-            "--comments",
         ]
+    );
+    assert!(
+        !argv
+            .iter()
+            .any(|argument| argument == "--comments" || argument == "-c"),
+        "issue view must request comments only through --json, not the conflicting --comments flag: {argv:?}"
     );
     assert_eq!(tools.stdin(), "");
 }
