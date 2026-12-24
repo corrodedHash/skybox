@@ -8,7 +8,7 @@ Define the container images skybox ships and builds, how users provide and selec
 
 ### Requirement: Base profiles for Containerfiles
 
-Built-in base profiles SHALL provide the invariant agent image contents (OpenCode, uid/gid 1000, and home mount targets); `skybox-mcp` remains launcher bind-mounted at runtime rather than baked into base profiles or extending images. A Containerfile SHALL select a profile with one `# skybox-base: <profile>` directive in its leading comment block; skybox SHALL prepare the profile first and pass its image reference as the `SKYBOX_BASE` build argument. A Containerfile without the directive SHALL build standalone with no injected base.
+Built-in base profiles SHALL provide the invariant agent image contents (OpenCode, uid/gid 1000, home mount targets); `skybox-mcp` stays launcher bind-mounted, not baked into bases or derived images. A Containerfile SHALL select a profile via one `# skybox-base: <profile>` directive in its leading comment block; skybox SHALL prepare the profile first and pass its image reference as the `SKYBOX_BASE` build argument. Without the directive, a Containerfile SHALL build standalone.
 
 #### Scenario: Containerfile extends a base profile
 - **WHEN** a selected Containerfile declares a known base profile and uses `ARG SKYBOX_BASE` with `FROM ${SKYBOX_BASE}`
