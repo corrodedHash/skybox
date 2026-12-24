@@ -10,6 +10,10 @@ The system SHALL run the selected agent harness and its MCP children in one root
 - **WHEN** the user runs `skybox` in a project directory
 - **THEN** a rootless Podman container starts for that session running the selected harness and its MCP children, with the project and session state mounted and no host home, SSH keys, GitHub credentials, or host toolchain paths mounted.
 
+#### Scenario: Runtime shim mount and validation
+- **WHEN** a session container or one-off `skybox opencode` container starts
+- **THEN** `/usr/local/bin/skybox-mcp` is a read-only bind mount of the validated host `/usr/bin/skybox-mcp` regular executable, and a missing, non-executable, directory, or symlink source refuses before image preparation or state changes.
+
 #### Scenario: File ownership under keep-id
 - **WHEN** the agent creates or modifies a file in the mounted project or session state
 - **THEN** the file is stored on the host owned by the invoking user, while the container's non-root user maps to that user and container root maps to a subordinate uid.

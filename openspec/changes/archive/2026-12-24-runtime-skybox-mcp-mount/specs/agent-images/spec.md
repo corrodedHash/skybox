@@ -4,7 +4,7 @@
 
 ### Requirement: Built-in and user-defined images
 
-Skybox SHALL ship built-in image definitions for a containerized OpenCode environment and SHALL let users register additional images or Containerfile definitions in skybox configuration. Images MUST be self-contained with respect to toolchains and MUST NOT bake in host credentials or require a copy of `skybox-mcp`; a selected image SHALL be prepared before the session container starts, and the launcher SHALL provide the `skybox-mcp` shim to every container through a validated read-only host bind mount.
+Skybox SHALL ship built-in image definitions for a containerized OpenCode environment and SHALL let users register additional image or Containerfile definitions. Images MUST be self-contained with respect to toolchains and MUST NOT bake in host credentials or require `skybox-mcp`; a selected image SHALL be prepared before the session container starts, and the launcher SHALL supply the read-only `skybox-mcp` host bind mount to every container.
 
 #### Scenario: Built-in image use
 - **WHEN** the user starts a session without a project image selection or session override
