@@ -4,7 +4,7 @@
 
 ### Requirement: Rootless per-session container boundary
 
-The system SHALL run OpenCode and its MCP children in one rootless Podman container per session with `--userns=keep-id`, mapping the non-root container agent user to the invoking host user. Container namespaces, explicit bind mounts, and the human-owned bridge SHALL be the boundary; the container MUST NOT see the host home, host credentials, or host toolchain, and container root must map to a subordinate uid. Every persistent session container and one-off `skybox opencode` container SHALL receive the validated single-file read-only host `/usr/bin/skybox-mcp` mount at `/usr/local/bin/skybox-mcp`; no host `/usr` directory is mounted.
+The system SHALL run OpenCode and its MCP children in one rootless Podman container per session with `--userns=keep-id`, mapping the container agent user to the invoking host user. Container namespaces, explicit bind mounts, and the human-owned bridge SHALL be the boundary; the container MUST NOT see host home, credentials, or toolchain. Persistent and one-off containers SHALL receive the validated read-only `skybox-mcp` bind mount; no host `/usr` directory is mounted.
 
 #### Scenario: Session container isolation
 - **WHEN** the user runs `skybox` in a project directory

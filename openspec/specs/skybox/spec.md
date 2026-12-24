@@ -6,85 +6,45 @@ Define the user-facing and safety-critical behavior of opencode-skybox: exportin
 
 ## Requirements
 
-### Requirement: Export project into the synthetic server workspace
-
-The system SHALL export the invoked project directory into the agent's synthetic server workspace as an idmapped bind mount, so the agent can edit existing files while files it creates are stored as the invoking user.
-
-#### Scenario: First launch in a project
-- **WHEN** the user runs `skybox` in a project directory with the agent server available
-- **THEN** the project appears under `/var/lib/opencode-agent/coding/<name>` as an idmapped bind mount where the user's files are writable by `opencode-agent`, the mapped gid is the service's effective group, and files created by the agent are stored owned by the user.
-
-#### Scenario: Second launch reuses an existing export
-- **WHEN** the same project directory is already exported and the user runs `skybox` again
-- **THEN** the system reuses the existing mount and reports that it is already mounted instead of creating a duplicate.
-
-#### Scenario: Basename collision or reserved target name
-- **WHEN** a different source already uses the clean basename target, or the project basename is `worktrees` or `.bridges`
-- **THEN** the system mounts at a deterministic `<basename>-<sha256[:8]>` target for the project realpath.
-
-### Requirement: List and unmount live exports
-
-The system SHALL list live exports and unmount a chosen export by project name, agent-side path, host path, or current directory.
-
-#### Scenario: List exports
-- **WHEN** the user runs `skybox list`
-- **THEN** the system prints each live idmapped mount under the coding root with its agent-side project name and, when resolvable, its host source path.
-
-#### Scenario: Unmount by handle
-- **WHEN** the user runs `skybox unmount` in an exported directory or `skybox unmount <project>` with a listed name, agent-side path, or host path
-- **THEN** the system removes that export, names processes still holding it, and falls back to a lazy unmount when the mount is pinned.
-
-#### Scenario: Retired flag is refused
-- **WHEN** the user runs `skybox --unmount`
-- **THEN** the system rejects the flag and prints the `skybox unmount [project]` hint without unmounting anything.
-
-### Requirement: Isolated agent runtime
-
-The system SHALL run the OpenCode server as the dedicated `opencode-agent` OS user, with the OS user and exported mounts as the containment boundary and systemd hardening only as defense-in-depth.
-
-#### Scenario: Service identity and sidecar
-- **WHEN** the service is active
-- **THEN** `opencode serve` runs as `opencode-agent` with group `agent-workspace`, and `/run/opencode-agent/server.json` is owner `opencode-agent:agent-workspace` mode `0640` with the server URL, password, and projects root.
-
-#### Scenario: Writable and executable memory is allowed
-- **WHEN** tools inside the sandbox use JIT or writable-plus-executable memory, such as V8/WASM, `hk`, or `gdb`
-- **THEN** `MemoryDenyWriteExecute` is not enabled and those tools run unless blocked by another documented limit.
-
 ### Requirement: Launch the agent chat client as a child
 
-The system SHALL mount the project, health-check the server, and launch the OpenCode chat client as a child process on the agent-side path without forwarding OpenCode flags.
+The system SHALL launch the OpenCode chat client inside the project's session container as a child process without forwarding OpenCode flags. `skybox` SHALL remain the foreground process-group leader with its cwd in the host project directory while the in-container TUI runs at the path-identical project path.
 
 #### Scenario: Chat launch keeps terminal cwd tracking
 - **WHEN** `skybox` launches the chat client in a project
-- **THEN** `skybox` stays the foreground process-group leader with its cwd in the host project while the child `opencode` process chdirs into the export and receives `--server` plus the agent-side path.
+- **THEN** `skybox` stays the foreground process-group leader with its cwd in the host project directory while the child runs the OpenCode TUI inside the session container at the path-identical project path.
 
 #### Scenario: OpenCode arguments are not forwarded
-- **WHEN** the user passes an OpenCode flag or subcommand other than an explicit skybox command to plain `skybox`
+- **WHEN** the user passes an OpenCode flag or subcommand other than an explicit skybox command or flag to plain `skybox`
 - **THEN** the system rejects it instead of forwarding it to OpenCode.
 
 ### Requirement: Explicit agent-side OpenCode CLI
 
-The system SHALL provide `skybox opencode <args>` as the explicit CLI for commands that must run as `opencode-agent` in the agent's home.
+The system SHALL provide `skybox opencode <args>` as the explicit CLI for agent-side OpenCode commands, running them in a container context with the shared agent configuration and session home rather than on the host or as a host OS user. It SHALL work without a running chat session container.
 
 #### Scenario: Agent configuration commands
 - **WHEN** the user runs `skybox opencode auth login`, `skybox opencode mcp add ...`, or another agent-side command
-- **THEN** the command runs as `opencode-agent` with `HOME` set to the agent home and reads or writes the agent's configuration and credentials rather than the user's.
+- **THEN** the command runs inside the agent container context with the session home and shared agent configuration paths, and reads or writes the agent's shared configuration and credentials rather than the human's host home.
 
 #### Scenario: Agent-side CLI works with the service stopped
-- **WHEN** the user runs `skybox opencode --help` while `opencode-agent.service` is stopped
-- **THEN** the command still runs as `opencode-agent` without requiring the server.
+- **WHEN** the user runs `skybox opencode --help` while no session container is running
+- **THEN** the command still runs in a container context without requiring a running chat session container.
 
 ### Requirement: Human-bridged capabilities only
 
-The system SHALL expose GitHub write actions only through the human-owned `skybox-bridge`, using a credential-free agent-side MCP shim and a fixed set of validated verbs over a Unix socket.
+The system SHALL expose GitHub write actions only through the human-owned `skybox-bridge`, using a credential-free `skybox-mcp` shim in the container and fixed validated verbs over a session-scoped Unix socket. Only the bridge socket is exposed to the container; the allowlist comes from the human launcher's record of the session's exported project(s), and the remote is snapshotted on the host at launch.
 
 #### Scenario: No capability without a bridge
-- **WHEN** no `skybox --bridge` bridge is running
+- **WHEN** no `skybox --bridge` session bridge is running
 - **THEN** the agent-facing MCP shim still advertises the capability tools and answers a capability call with a no-bridge error instead of failing the MCP server.
 
 #### Scenario: Export allowlist and recorded remote
 - **WHEN** the agent invokes a capability verb
-- **THEN** the bridge resolves `repo` to a live idmapped export under the coding root owned by the bridge user and rejects any path or remote that does not match the remote.origin.url snapshot recorded by `skybox` at export time.
+- **THEN** the bridge resolves `repo` against the human launcher's recorded exported project(s) for that session, accepts subdirectories, rejects paths outside them (including session worktrees), and rejects any remote that does not match the `remote.origin.url` snapshot taken on the host at session launch.
+
+#### Scenario: Socket-only bridge exposure
+- **WHEN** a session container is created with a bridge
+- **THEN** only the session's bridge socket is exposed inside the container, the bridge's state, origin snapshots, and audit log remain on the host outside the container mounts, and one bridge/socket belongs to that session.
 
 #### Scenario: Fixed verbs and argv-only execution
 - **WHEN** the agent calls `open_pr`, `list_issues`, `get_issue`, or `create_issue`
@@ -98,17 +58,21 @@ The system SHALL expose GitHub write actions only through the human-owned `skybo
 - **WHEN** the agent calls `list_issues`, `get_issue`, or `create_issue`
 - **THEN** `list_issues` bounds `state` to open/closed/all and `limit` to 1–100, `get_issue` requires a valid issue number, and `create_issue` requires a single non-blank title line and bounded Markdown body sent on stdin.
 
+#### Scenario: Same-uid peer is an accepted limitation
+- **WHEN** the agent connects to the session bridge under `--userns=keep-id`
+- **THEN** `SO_PEERCRED` reports the human uid and is not used to distinguish the sandboxed agent from human processes; the bridge still validates verbs, the recorded allowlist, and the recorded remote, and the socket is exposed only to the intended session.
+
 #### Scenario: Unmount revokes capability immediately
-- **WHEN** an export is unmounted while a bridge is still running
-- **THEN** subsequent capability calls for that repository are refused because the bridge re-reads the live mount table on every call.
+- **WHEN** the session is closed with `skybox unmount`, deleted, or its exported-project record is removed while a bridge is running
+- **THEN** subsequent capability calls for that session are refused or impossible because the container/bridge is stopped and the bridge re-reads the recorded allowlist on every call.
 
 ### Requirement: Read-only live-exports MCP resource
 
-The system SHALL expose `skybox://exports` as a read-only MCP resource listing live exports without requiring a bridge or credential.
+The system SHALL expose `skybox://exports` as a read-only MCP resource listing the session's exported project(s), without requiring a bridge or credential and without adding any write verb.
 
 #### Scenario: List exports resource
 - **WHEN** an MCP client reads `skybox://exports`
-- **THEN** the shim returns the live exports with project name, agent-side path, and host source when resolvable, and does not expose worktrees under `coding/worktrees/` or add any write verb.
+- **THEN** the shim returns the session's exported project(s) with project name, absolute path visible in the container, and host source when resolvable, does not list session worktrees as exports, and serves the resource without a bridge or credential.
 
 ### Requirement: Disposable VM lifecycle
 
@@ -125,3 +89,27 @@ The system SHALL provide `skybox vm up`, `skybox vm down`, and `skybox vm list` 
 #### Scenario: Teardown
 - **WHEN** the user runs `skybox vm down <id>` or `skybox vm down --all`
 - **THEN** the selected guest is powered off, undefined, and its run directory and per-run key are removed without affecting other guests.
+
+### Requirement: List, close, and delete sessions
+
+The system SHALL provide `skybox list`, `skybox unmount [project]`, and `skybox session delete [project|id]` for session lifecycle. Listing SHALL report known sessions; closing SHALL stop and remove a session's container and bridge while preserving its state; deletion SHALL explicitly remove session state. Retired `--unmount` SHALL remain refused.
+
+#### Scenario: List sessions
+- **WHEN** the user runs `skybox list`
+- **THEN** the system prints each known session with its project path, session identifier, image, and container state (running or stopped), reports when there are no sessions, and works without a running container.
+
+#### Scenario: Close session without deleting state
+- **WHEN** the user runs `skybox unmount` in a session's project or `skybox unmount <project|id>` matching a listed session
+- **THEN** the system stops and removes that session's container and bridge, preserves its persistent session state, and leaves other sessions unchanged.
+
+#### Scenario: Delete session state explicitly
+- **WHEN** the user runs `skybox session delete` in a project or with a listed project/session identifier
+- **THEN** the system stops and removes any container and bridge for that session and deletes its persistent session state and host-side session record, without touching the project tree or other sessions.
+
+#### Scenario: Unknown or ambiguous target is refused
+- **WHEN** `skybox unmount` or `skybox session delete` is given a target that matches no session or is ambiguous
+- **THEN** the system refuses and exits non-zero without changing any session.
+
+#### Scenario: Retired flag is refused
+- **WHEN** the user runs `skybox --unmount`
+- **THEN** the system rejects the flag and prints the `skybox unmount [project]` hint without stopping or deleting anything.
