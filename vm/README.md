@@ -2,12 +2,15 @@
 
 The smallest useful version of "run the tests somewhere else": the host defines
 a libvirt domain booting a pinned Debian cloud image, cloud-init creates an
-`agent` user with that run's public key, and the same key is installed in the
-agent's home so the agent can run
+`agent` user with that run's public key, and the same key is staged into each
+session's runtime directory so the **agent inside the session container** can
+run
 
 ```sh
 ssh vm-<id>
 ```
+
+from its own shell. The human runs only the `skybox vm up`/`down` lifecycle.
 
 `vm/` is a Cargo project with one binary, `vm`, and three subcommands, `up`,
 `down` and `list`. On x86_64 the package installs the binary as
@@ -64,45 +67,49 @@ First run downloads and verifies a ~325 MiB base image into
 `/var/lib/opencode-vm/images`; later runs reuse it. `skybox vm up` defines and
 starts the domain `opencode-vm-<id>`, waits for ssh, then copies a per-run key
 and pinned host key into `$XDG_DATA_HOME/skybox/vm/ssh` (default
-`~/.local/share/skybox/vm/ssh`) and generates
-`$XDG_DATA_HOME/skybox/vm/ssh/config`:
+`~/.local/share/skybox/vm/ssh`). That directory holds:
+
+- the host-side canonical files and an opt-in host-facing `config` (for manual
+  `ssh -F` use; skybox never edits your `~/.ssh/config`);
+- a generated `container/config` whose `IdentityFile` and
+  `UserKnownHostsFile` paths point at `/run/skybox/vm/<id>/`.
+
+Each session container gets its own copy of the `container/` view under
+`<session-runtime-dir>/vm`, mounted read-only at `/run/skybox`; the session's
+own `~/.ssh/config` (inside the session home) contains a managed
+`Include /run/skybox/vm/config`. `skybox vm up` and `down` refresh that staged
+snapshot in every existing session runtime directory, so a running session
+sees new and removed guests without mounting the host VM SSH tree.
+
+The generated container blocks look like:
 
 ```text
 Host vm-<id>
     HostName 127.0.0.1
     Port <port>
     User agent
-    IdentityFile /home/you/.local/share/skybox/vm/ssh/<id>/id_ed25519
+    IdentityFile /run/skybox/vm/<id>/id_ed25519
     IdentitiesOnly yes
     StrictHostKeyChecking yes
-    UserKnownHostsFile /home/you/.local/share/skybox/vm/ssh/<id>/known_hosts
+    UserKnownHostsFile /run/skybox/vm/<id>/known_hosts
     LogLevel ERROR
 ```
 
-A second `Host vm` block in the same generated file points at the newest guest.
-The default SSH owner/identity is the invoking user (resolved from the current
-passwd account, not the retired `opencode-agent` account); the paths in the
-generated blocks are absolute, so SSH's `~` expansion (which follows the passwd
-home, not `VM_AGENT_HOME`) does not matter. Your `~/.ssh/config` gets a managed
-`Include` block pointing at that generated file:
+A second `Host vm` block in the same file points at the newest guest. The
+alias lowercases the id (`--id Build` becomes `vm-build`).
 
-```text
-# >>> opencode-vm:include >>>
-# managed by skybox vm; skybox vm down removes this block when no runs remain
-Include /home/you/.local/share/skybox/vm/ssh/config
-# <<< opencode-vm:include <<<
-```
-
-Existing non-managed `~/.ssh/config` content is preserved, the file is created
-mode `0600`, and old managed `# >>> opencode-vm…` blocks are stripped. By
-default these SSH/XDG files belong to the invoking user and are written
-directly without sudo; `VM_AGENT_USER` and `VM_AGENT_HOME` remain explicit
-compatibility overrides (with sudo used when targeting another account), but
-keys still stay under `$XDG_DATA_HOME/skybox/vm/ssh`.
+The guest SSH forward stays bound to host `127.0.0.1` only. Session containers
+use rootless pasta's scoped forwarding (`--network=pasta:-T,<first>-<last>`)
+for the configured VM port range (`VM_SSH_PORT`..`VM_SSH_PORT_MAX`, default
+`4097..4197`), which maps only those container-loopback ports to host loopback
+and leaves the VM unreachable from the LAN and from containers without that
+mapping. Set those variables in the environment where `skybox` launches the
+session container if you use custom ports; the range is part of the
+container's config fingerprint and the container is recreated when it changes.
 
 So the agent can use `ssh vm-<id>` for a specific guest and `ssh vm` for the
-most recent. The alias lowercases the id (`--id Build` becomes `vm-build`);
-`skybox vm list` prints the exact alias. It can copy a worktree in with
+most recent from inside the session container. `skybox vm list` prints the
+exact alias. It can copy a worktree in with
 
 ```sh
 rsync -az -e ssh ./ vm-<id>:/srv/ws/
@@ -127,10 +134,12 @@ skybox vm list --json
 `list` also shows a run directory or libvirt domain that has no registry entry,
 which is how guests booted by an older `skybox vm` appear (they show
 `phase=untracked` in `--json`). A stopped domain is still a run until
-`skybox vm down <id>` removes its files. Booting a new run regenerates the
-managed ssh config, so a pre-1.6 guest's shared `Host vm` block (and old
-managed blocks in `~/.ssh/config`) is replaced; stop it with `down <id>` when
-you are done with it.
+`skybox vm down <id>` removes its files. Booting or stopping a run regenerates
+the generated SSH configs and refreshes the staged snapshots in existing
+session runtime directories; a pre-1.6 guest's shared `Host vm` block is
+replaced in the generated config, and old managed blocks that `#58` wrote to a
+host `~/.ssh/config` are left untouched for manual cleanup. Stop old runs with
+`down <id>` when you are done with them.
 
 ## Stop it
 
@@ -147,9 +156,11 @@ newest by accident would orphan the others. `--keep` keeps that run directory
 and your original per-run key under `$XDG_STATE_HOME/skybox/vm/keys/`, but
 removes the registry entry and the domain, because a leftover definition would
 collide with the next run with the same id. `down` also removes that run's
-directory under `$XDG_DATA_HOME/skybox/vm/ssh/` and regenerates the managed ssh
-config; when no ready runs remain it removes the generated config and the
-managed `Include` block from `~/.ssh/config`, preserving other content.
+host and container-facing directories under `$XDG_DATA_HOME/skybox/vm/ssh/`
+and regenerates both SSH configs; the session runtime snapshots are refreshed,
+so the stopped guest's alias disappears while other guests remain. When no
+ready runs remain the host-facing config and status are removed and the
+container-facing config is empty.
 
 The development binary takes the same arguments (`./vm/target/release/vm down …`
 or `mise run vm:down`).
@@ -174,7 +185,7 @@ to it. The earlier `rust-script` bins are gone (D9 → D10 → D15 in
 | `src/cli.rs` | clap definitions for `up`, `down` and `list` |
 | `src/up.rs`, `src/down.rs`, `src/list.rs` | the stage tables, shutdown, and the run table |
 | `src/state.rs` | per-run records, the state lock, port allocation, legacy discovery |
-| `src/access.rs` | per-run SSH material under XDG data and the managed Include |
+| `src/access.rs` | per-run SSH material under XDG data, container staging, session runtime refresh |
 | `src/config.rs`, `src/values.rs` | environment/paths, id/port/size parsing, checksums |
 | `src/templates.rs` | `include_str!` of `templates/` plus `@NAME@` rendering |
 | `src/exec.rs`, `src/libvirt.rs`, `src/ssh.rs`, `src/ui.rs` | command plumbing, virsh, ssh, stage output |
@@ -216,26 +227,31 @@ stops.
 | `$XDG_STATE_HOME/skybox/vm/vms/<id>.json` | you, `0600` | per-run registry: id, port, alias, phase |
 | `$XDG_STATE_HOME/skybox/vm/lock` | you, `0600` | serializes `up`/`down` state changes |
 | `$XDG_STATE_HOME/skybox/vm/last-id` | you, `0600` | fallback target for plain `down` |
-| `$XDG_DATA_HOME/skybox/vm/ssh/<id>/` | invoking user (`VM_AGENT_USER`), `0700` | that guest's copied key, `known_hosts`, `status` |
-| `$XDG_DATA_HOME/skybox/vm/ssh/status` | invoking user (`VM_AGENT_USER`), `0644` | one line per ready guest |
-| `$XDG_DATA_HOME/skybox/vm/ssh/config` | invoking user (`VM_AGENT_USER`), `0600` | generated `Host vm` and `Host vm-<id>` blocks with absolute paths |
-| `~/.ssh/config` (or `VM_AGENT_HOME/.ssh/config`) | invoking user (`VM_AGENT_USER`), `0600` | managed `Include` for the generated config; other content preserved |
-| `127.0.0.1:4097…4197` | — | guest ssh range (4096 is not used by skybox); `--port` or `VM_SSH_PORT`/`VM_SSH_PORT_MAX` changes it |
+| `$XDG_DATA_HOME/skybox/vm/ssh/<id>/` | you, `0700` | host-side copied key, `known_hosts`, `status` |
+| `$XDG_DATA_HOME/skybox/vm/ssh/status` | you, `0644` | one line per ready guest |
+| `$XDG_DATA_HOME/skybox/vm/ssh/config` | you, `0600` | opt-in host-facing `Host vm`/`Host vm-<id>` blocks with absolute host paths (not auto-included) |
+| `$XDG_DATA_HOME/skybox/vm/ssh/container/` | you, `0700` | container-facing staging view: `config` with `/run/skybox/vm/...` paths and per-run `id_ed25519`/`known_hosts` |
+| `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/vm/` | you, `0700` | per-session staged copy mounted read-only at `/run/skybox/vm`; removed on `unmount`/`delete` and refreshed on VM `up`/`down` |
+| `$HOME/.ssh/config` (session home) | session agent, `0600` | managed `Include /run/skybox/vm/config` plus preserved session-local lines; **host** `~/.ssh/config` is never written |
+| `127.0.0.1:4097…4197` | — | guest ssh range bound on host loopback only (4096 is not used by skybox); `--port` or `VM_SSH_PORT`/`VM_SSH_PORT_MAX` changes it and session containers map the same range via pasta `-T` |
 
 `VM_STATE` overrides the state directory (`$XDG_STATE_HOME/skybox/vm` by
-default). `VM_AGENT_USER` and `VM_AGENT_HOME` are explicit compatibility
-overrides for the SSH owner/home whose `~/.ssh/config` is managed; defaults
-come from the invoking passwd account, with no legacy `opencode-agent` account
-assumed. SSH material is kept host-only under `$XDG_DATA_HOME/skybox/vm/ssh`
-and never under `$XDG_DATA_HOME/skybox/agent/` or `skybox/sessions/` (which
-session containers mount). Bridging containers to guests is deferred.
+default). SSH material lives under `$XDG_DATA_HOME/skybox/vm/ssh`, never under
+`$XDG_DATA_HOME/skybox/agent/` or `skybox/sessions/` (the shared/session trees
+mounted into containers); the only host VM SSH files visible inside a session
+are the explicit per-session staged copies under its own runtime directory.
+`VM_AGENT_USER`/`VM_AGENT_HOME` are retired: SSH files are always written as the
+invoking user without sudo, and the human host `~/.ssh/config` is not managed.
+The host-facing `$XDG_DATA_HOME/skybox/vm/ssh/config` remains available for an
+explicit `ssh -F` if you want to connect from the host.
 
 Legacy files from older layouts are left in place (not migrated or deleted
 automatically): `$XDG_STATE_HOME/opencode-vm` (default
-`~/.local/state/opencode-vm`) and `~/.ssh/opencode-vm`. Old managed
-`opencode-vm` blocks in `~/.ssh/config` are stripped on the next `skybox vm up`
-or `down` and replaced by the managed Include. After stopping guests
-(`skybox vm down --all`), remove legacy state and keys carefully:
+`~/.local/state/opencode-vm`) and `~/.ssh/opencode-vm`. Managed
+`opencode-vm` blocks already written to a host `~/.ssh/config` by earlier
+versions are not modified; remove them manually if you do not want them. After
+stopping guests (`skybox vm down --all`), remove legacy state and keys
+carefully:
 
 ```nu
 let state_home = (if "XDG_STATE_HOME" in $env { $env.XDG_STATE_HOME } else { $env.HOME + "/.local/state" })
@@ -261,6 +277,12 @@ rm -rf $"($state_home)/opencode-vm" $"($env.HOME)/.ssh/opencode-vm"
   in git or copy them out before `skybox vm down <id>`.
 - **The domain is not autostarted.** A host reboot leaves the guest gone; boot
   it again with `skybox vm up`. That is deliberate for a disposable box.
+- **Session containers need the matching port range.** The mapping is fixed
+  when the session container is created (`VM_SSH_PORT`..`VM_SSH_PORT_MAX` at
+  `skybox` launch, default `4097..4197`). A VM booted on an explicit `--port`
+  outside that range is reachable from the host but not from an already
+  configured session container until the range matches and the container is
+  recreated.
 - **Several guests, one lifecycle lock.** `up` and `down` serialize so two
   commands cannot lose each other's registry or ssh-config changes; the guests
   themselves run concurrently. Each has its own key and `Host vm-<id>` alias.

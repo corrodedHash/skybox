@@ -50,7 +50,9 @@ change's design says otherwise).
   validated single read-only `skybox-mcp` executable file at
   `/usr/local/bin/skybox-mcp` (`/usr/bin/skybox-mcp` under the default `/usr`
   prefix, otherwise `$prefix/bin/skybox-mcp` from the compiled `SKYBOX_PREFIX`).
-  → D1 superseded
+  The only VM SSH files inside a session are the explicit per-session staged
+  copy under its runtime directory (`/run/skybox/vm`), never the host VM SSH
+  tree or host `~/.ssh`. → D1 superseded
 - Run rootless Podman only: one persistent container per session with
   `--userns=keep-id:uid=1000,gid=1000`, `--cap-drop=all`,
   `--security-opt=no-new-privileges`, `--pids-limit=2048`, and a private tmpfs
@@ -92,8 +94,10 @@ change's design says otherwise).
 - Host-only session state is `$XDG_STATE_HOME/skybox/sessions/<session-id>/`
   (`record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`,
   `bridge.pid`) and must never be mounted, not even a parent directory. Only the
-  runtime directory's `bridge.sock` is exposed, mounted read-only at
-  `/run/skybox`.
+  runtime directory is exposed, mounted read-only at `/run/skybox`; it contains
+  the bridge socket and the session's explicit staged `vm/` SSH snapshot (the
+  sole host VM SSH files visible in a session, never the host VM SSH tree or
+  human `~/.ssh`).
 - `record.json` (version, session_id, projects, exports [{name,path,source}],
   image_override, container_name, bridge) is the launcher's authoritative
   exported-project allowlist and session metadata; the bridge re-reads it from
@@ -108,11 +112,12 @@ change's design says otherwise).
   every call. Never add `gh_api`/`git(args)` or a shell; PR base behavior
   unchanged. → D12 narrowed, D21/D22
 - `skybox --bridge` is opt-in; one bridge/socket per session, persistent until
-  `skybox unmount`/`skybox session delete`; only the socket is exposed; the
-  bridge validates socket/state dirs and uses the host-only PID/state files.
-  Under `keep-id`, `SO_PEERCRED` same-uid is an accepted limitation (not a
-  distinct-uid check); policy remains in the bridge and revocation is
-  unmount/delete/record removal. → D12 narrowed
+  `skybox unmount`/`skybox session delete`; only the bridge socket is exposed
+  from the bridge (the runtime dir may separately hold the explicit staged
+  `vm/` snapshot when VMs are used); the bridge validates socket/state dirs and
+  uses the host-only PID/state files. Under `keep-id`, `SO_PEERCRED` same-uid is
+  an accepted limitation (not a distinct-uid check); policy remains in the
+  bridge and revocation is unmount/delete/record removal. → D12 narrowed
 - The MCP surface exposes `skybox://exports` read-only from the launcher's
   `SKYBOX_EXPORTS` descriptor, listing the session's exported project(s) and
   not worktrees; it needs no bridge or credential and must never become a tool
@@ -187,7 +192,13 @@ change's design says otherwise).
   mounts, no host credentials, one key per run, and `skybox vm up`/`down` stay
   human-run (the sandbox has no `/dev/kvm`). Runs are independent — own key,
   `known_hosts` and `Host vm-<id>` alias; `Host vm` is only the newest; `skybox
-  vm …` dispatch to `skybox-vm` is unchanged. → D8, D15, D18
+  vm …` dispatch to `skybox-vm` is unchanged. The session container is the SSH
+  client: `skybox vm up`/`down` stage a per-session snapshot under that
+  session's runtime `vm/` directory and refresh existing sessions, the session
+  home includes `/run/skybox/vm/config`, and session containers map only the
+  configured VM loopback port range with rootless pasta `-T`; the host
+  `~/.ssh/config` is never written and the guest port stays on host loopback.
+  → D8, D15, D18 adapted
 - The libvirt domain keeps a `<video>` device. libvirt launches with
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11

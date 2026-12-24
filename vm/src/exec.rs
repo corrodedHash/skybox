@@ -104,12 +104,6 @@ pub fn elevated_exists(cfg: &Config, path: &Path, flag: &str) -> bool {
     status_ok(cmd)
 }
 
-pub fn elevated_read(cfg: &Config, path: &Path) -> Result<String> {
-    let mut cmd = elevated(cfg, "cat");
-    cmd.arg(path);
-    capture_stdout(cmd)
-}
-
 pub fn read_text(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
 }

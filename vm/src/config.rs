@@ -5,14 +5,6 @@ use std::process::Command;
 
 use crate::exec::status_ok;
 
-/// A resolved passwd account used for VM SSH ownership/identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Account {
-    pub name: String,
-    pub group: String,
-    pub home: PathBuf,
-}
-
 /// Host-side configuration that does not change per run.
 ///
 /// Per-run choices (`--port`, `--mem`, …) live on the `up`/`down` contexts; this
@@ -39,32 +31,23 @@ pub struct Config {
     pub ssh_port_max: u16,
 
     pub state: PathBuf,
-    /// Account that owns/reads the VM SSH material and its `~/.ssh/config`.
-    /// Defaults to the invoking user; `VM_AGENT_USER` may override it.
-    pub agent_user: String,
-    pub agent_group: String,
-    /// Passwd home (or explicit `VM_AGENT_HOME` override) whose `.ssh/config`
-    /// gets the managed Include. Keys never live under this home.
-    pub agent_home: PathBuf,
     /// Host-only VM SSH material root (`$XDG_DATA_HOME/skybox/vm/ssh`).
     pub ssh_dir: PathBuf,
-    /// True when the SSH owner is the invoking user, so writes stay direct
-    /// user-owned and require no sudo.
-    pub ssh_owner_self: bool,
+    /// Host runtime root (`$XDG_RUNTIME_DIR`) containing per-session runtime
+    /// directories whose `vm/` subtrees receive the staged SSH material.
+    pub runtime_home: PathBuf,
 }
 
 impl Config {
     pub fn from_env() -> Self {
-        let current = account_by_uid(real_uid());
-        Self::from_lookup(|name| env::var_os(name), current, account_by_name)
+        Self::from_lookup(|name| env::var_os(name), default_runtime_home(real_uid()))
     }
 
-    /// Resolve config from an injectable environment lookup and account
-    /// database. Tests use this instead of mutating the process environment.
-    pub fn from_lookup<F, A>(lookup: F, current: Option<Account>, by_name: A) -> Self
+    /// Resolve config from an injectable environment lookup and runtime-home
+    /// fallback. Tests use this instead of mutating the process environment.
+    pub fn from_lookup<F>(lookup: F, runtime_fallback: PathBuf) -> Self
     where
         F: Fn(&str) -> Option<OsString>,
-        A: Fn(&str) -> Option<Account>,
     {
         let path_opt = |name: &str| {
             lookup(name)
@@ -79,6 +62,7 @@ impl Config {
         };
         let u64_env = |name: &str, default: u64| {
             lookup(name)
+                .filter(|value| !value.is_empty())
                 .and_then(|value| value.into_string().ok())
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(default)
@@ -99,51 +83,7 @@ impl Config {
         let state_home = path_opt("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
         let state = path_opt("VM_STATE").unwrap_or_else(|| state_home.join("skybox").join("vm"));
         let ssh_dir = data_home.join("skybox").join("vm").join("ssh");
-
-        let user_override = lookup("VM_AGENT_USER")
-            .filter(|value| !value.is_empty())
-            .and_then(|value| value.into_string().ok());
-        let home_override = path_opt("VM_AGENT_HOME");
-        let (agent_user, account, ssh_owner_self) = match user_override {
-            Some(name) => {
-                let account = by_name(&name);
-                let is_self = current.as_ref().is_some_and(|current| {
-                    current.name == name
-                        || account
-                            .as_ref()
-                            .is_some_and(|account| account.name == current.name)
-                });
-                (name, account, is_self)
-            }
-            None => match current.clone() {
-                Some(account) => (account.name.clone(), Some(account), true),
-                None => {
-                    let fallback = string("USER", "");
-                    let account = if fallback.is_empty() {
-                        None
-                    } else {
-                        by_name(&fallback)
-                    };
-                    let name = account
-                        .as_ref()
-                        .map(|account| account.name.clone())
-                        .unwrap_or(fallback);
-                    let name = if name.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        name
-                    };
-                    (name, account, true)
-                }
-            },
-        };
-        let agent_group = account
-            .as_ref()
-            .map(|account| account.group.clone())
-            .unwrap_or_else(|| agent_user.clone());
-        let agent_home = home_override
-            .or_else(|| account.as_ref().map(|account| account.home.clone()))
-            .unwrap_or_else(|| home.clone());
+        let runtime_home = path_opt("XDG_RUNTIME_DIR").unwrap_or(runtime_fallback);
 
         let ssh_port = u64_env("VM_SSH_PORT", 4097).min(u16::MAX as u64) as u16;
         let ssh_port_max = u64_env(
@@ -175,11 +115,8 @@ impl Config {
             ssh_port,
             ssh_port_max,
             state,
-            agent_user,
-            agent_group,
-            agent_home,
             ssh_dir,
-            ssh_owner_self,
+            runtime_home,
         }
     }
 
@@ -215,20 +152,38 @@ impl Config {
         self.state.join("last-id")
     }
 
-    /// The generated ssh config under `$XDG_DATA_HOME/skybox/vm/ssh/config`.
+    /// The host-facing ssh config under `$XDG_DATA_HOME/skybox/vm/ssh/config`.
+    /// It is opt-in for manual host use (`ssh -F ...`) and is never included
+    /// from `~/.ssh/config` by skybox.
     pub fn generated_ssh_config(&self) -> PathBuf {
         self.ssh_dir.join("config")
     }
 
-    /// The invoking/owner account's `~/.ssh/config`, which includes the
-    /// generated file through a managed block.
-    pub fn user_ssh_config(&self) -> PathBuf {
-        self.agent_home.join(".ssh").join("config")
+    /// The container-facing snapshot tree copied into each session runtime
+    /// directory and exposed read-only at `/run/skybox/vm`.
+    pub fn container_ssh_dir(&self) -> PathBuf {
+        self.ssh_dir.join("container")
     }
 
-    /// The `.ssh` directory under the owner's home.
-    pub fn user_ssh_dir(&self) -> PathBuf {
-        self.agent_home.join(".ssh")
+    /// The generated ssh config inside [`Self::container_ssh_dir`].
+    pub fn container_ssh_config(&self) -> PathBuf {
+        self.container_ssh_dir().join("config")
+    }
+
+    pub fn container_ssh_run_dir(&self, id: &str) -> PathBuf {
+        self.container_ssh_dir().join(id)
+    }
+
+    pub fn container_ssh_key(&self, id: &str) -> PathBuf {
+        self.container_ssh_run_dir(id).join("id_ed25519")
+    }
+
+    pub fn container_ssh_known_hosts(&self, id: &str) -> PathBuf {
+        self.container_ssh_run_dir(id).join("known_hosts")
+    }
+
+    pub fn sessions_runtime_root(&self) -> PathBuf {
+        self.runtime_home.join("skybox").join("sessions")
     }
 
     pub fn ssh_run_dir(&self, id: &str) -> PathBuf {
@@ -270,11 +225,8 @@ pub(crate) fn test_config() -> Config {
         ssh_port: 4097,
         ssh_port_max: 4197,
         state: PathBuf::from("/tmp/opencode-vm-test/state"),
-        agent_user: "agent".to_string(),
-        agent_group: "agent".to_string(),
-        agent_home: PathBuf::from("/home/agent"),
         ssh_dir: PathBuf::from("/tmp/opencode-vm-test/data/skybox/vm/ssh"),
-        ssh_owner_self: true,
+        runtime_home: PathBuf::from("/tmp/opencode-vm-test/run"),
     }
 }
 
@@ -283,78 +235,21 @@ fn real_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-pub fn account_by_uid(uid: u32) -> Option<Account> {
-    getent_passwd(&uid.to_string())
-}
-
-pub fn account_by_name(name: &str) -> Option<Account> {
-    getent_passwd(name)
-}
-
-fn getent_passwd(query: &str) -> Option<Account> {
-    let out = Command::new("getent")
-        .args(["passwd", query])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Match the launcher's runtime-directory fallback: `$XDG_RUNTIME_DIR`, then
+/// an existing `/run/user/<uid>`, then a per-user temp directory.
+fn default_runtime_home(uid: u32) -> PathBuf {
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if run_user.is_dir() {
+        run_user
+    } else {
+        env::temp_dir().join(format!("skybox-runtime-{uid}"))
     }
-    parse_passwd(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn parse_passwd(text: &str) -> Option<Account> {
-    let line = text.lines().next()?;
-    let mut fields = line.split(':');
-    let name = fields.next()?;
-    let _password = fields.next()?;
-    let _uid = fields.next()?;
-    let gid = fields.next()?;
-    let _gecos = fields.next()?;
-    let home = fields.next()?;
-    if name.is_empty() || home.is_empty() {
-        return None;
-    }
-    let group = group_name(gid).unwrap_or_else(|| name.to_string());
-    Some(Account {
-        name: name.to_string(),
-        group,
-        home: PathBuf::from(home),
-    })
-}
-
-fn group_name(gid: &str) -> Option<String> {
-    let out = Command::new("getent").args(["group", gid]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let name = text.lines().next()?.split(':').next()?;
-    (!name.is_empty()).then(|| name.to_string())
 }
 
 pub fn getent_ok(args: &[&str]) -> bool {
     let mut cmd = Command::new("getent");
     cmd.args(args);
     status_ok(cmd)
-}
-
-/// Validate the configured VM SSH owner account and, for an explicit
-/// non-invoking owner, its group. Call before acquiring the state lock or
-/// touching any state, libvirt, or SSH files.
-pub fn validate_ssh_owner(cfg: &Config) -> Result<(), String> {
-    if account_by_name(&cfg.agent_user).is_none() {
-        return Err(format!(
-            "user '{}' does not exist (check the passwd account or VM_AGENT_USER)",
-            cfg.agent_user
-        ));
-    }
-    if !cfg.ssh_owner_self && !getent_ok(&["group", cfg.agent_group.as_str()]) {
-        return Err(format!(
-            "group '{}' for VM_AGENT_USER '{}' does not exist",
-            cfg.agent_group, cfg.agent_user
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -370,48 +265,14 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
-    fn alice() -> Account {
-        Account {
-            name: "alice".to_string(),
-            group: "staff".to_string(),
-            home: PathBuf::from("/home/alice"),
-        }
-    }
-
     fn config_with(env: &[(&str, &str)]) -> Config {
-        Config::from_lookup(lookup(env), Some(alice()), |name| {
-            (name == "bob").then(|| Account {
-                name: "bob".to_string(),
-                group: "wheel".to_string(),
-                home: PathBuf::from("/var/lib/bob"),
-            })
-        })
+        Config::from_lookup(lookup(env), PathBuf::from("/tmp/opencode-vm-test/run"))
     }
 
     #[test]
-    fn current_uid_resolves_the_invoking_account() {
-        let account = account_by_uid(real_uid()).expect("current uid has a passwd account");
-        assert!(!account.name.is_empty());
-        assert!(!account.home.as_os_str().is_empty());
-        let cfg = Config::from_lookup(
-            lookup(&[("HOME", "/home/alice")]),
-            Some(account.clone()),
-            |_| None,
-        );
-        assert_eq!(cfg.agent_user, account.name);
-        assert_eq!(cfg.agent_home, account.home);
-        assert!(cfg.ssh_owner_self);
-        assert_ne!(cfg.agent_user, "opencode-agent");
-    }
-
-    #[test]
-    fn defaults_use_invoking_user_and_xdg_vm_paths() {
+    fn defaults_use_xdg_vm_paths_without_host_ssh_config() {
         let cfg = config_with(&[("HOME", "/home/alice")]);
 
-        assert_eq!(cfg.agent_user, "alice");
-        assert_eq!(cfg.agent_group, "staff");
-        assert_eq!(cfg.agent_home, PathBuf::from("/home/alice"));
-        assert!(cfg.ssh_owner_self);
         assert_eq!(
             cfg.state,
             PathBuf::from("/home/alice/.local/state/skybox/vm")
@@ -422,10 +283,21 @@ mod tests {
         );
         assert_eq!(cfg.generated_ssh_config(), cfg.ssh_dir.join("config"));
         assert_eq!(
-            cfg.user_ssh_config(),
-            PathBuf::from("/home/alice/.ssh/config")
+            cfg.container_ssh_config(),
+            cfg.ssh_dir.join("container/config")
         );
-        assert_ne!(cfg.agent_user, "opencode-agent");
+        assert_eq!(
+            cfg.container_ssh_key("a"),
+            cfg.ssh_dir.join("container/a/id_ed25519")
+        );
+        assert_eq!(
+            cfg.container_ssh_known_hosts("a"),
+            cfg.ssh_dir.join("container/a/known_hosts")
+        );
+        assert_eq!(
+            cfg.sessions_runtime_root(),
+            PathBuf::from("/tmp/opencode-vm-test/run/skybox/sessions")
+        );
         assert!(!cfg.state.ends_with("opencode-vm"));
         assert!(!cfg.ssh_dir.ends_with("opencode-vm"));
         let data_home = PathBuf::from("/home/alice/.local/share");
@@ -439,9 +311,11 @@ mod tests {
             ("HOME", "/home/alice"),
             ("XDG_DATA_HOME", "/data"),
             ("XDG_STATE_HOME", "/state"),
+            ("XDG_RUNTIME_DIR", "/run/user/1234"),
         ]);
         assert_eq!(cfg.state, PathBuf::from("/state/skybox/vm"));
         assert_eq!(cfg.ssh_dir, PathBuf::from("/data/skybox/vm/ssh"));
+        assert_eq!(cfg.runtime_home, PathBuf::from("/run/user/1234"));
 
         let cfg = config_with(&[
             ("HOME", "/home/alice"),
@@ -452,24 +326,15 @@ mod tests {
     }
 
     #[test]
-    fn agent_overrides_stay_explicit_and_keep_ssh_material_in_xdg() {
+    fn retired_agent_overrides_do_not_redirect_ssh_material() {
         let cfg = config_with(&[
             ("HOME", "/home/alice"),
+            ("XDG_DATA_HOME", "/data"),
             ("VM_AGENT_USER", "bob"),
             ("VM_AGENT_HOME", "/custom/bob-home"),
         ]);
-        assert_eq!(cfg.agent_user, "bob");
-        assert_eq!(cfg.agent_group, "wheel");
-        assert_eq!(cfg.agent_home, PathBuf::from("/custom/bob-home"));
-        assert!(!cfg.ssh_owner_self);
-        assert_eq!(
-            cfg.ssh_dir,
-            PathBuf::from("/home/alice/.local/share/skybox/vm/ssh")
-        );
-
-        let cfg = config_with(&[("HOME", "/home/alice"), ("VM_AGENT_USER", "alice")]);
-        assert_eq!(cfg.agent_user, "alice");
-        assert!(cfg.ssh_owner_self);
+        assert_eq!(cfg.ssh_dir, PathBuf::from("/data/skybox/vm/ssh"));
+        assert_eq!(cfg.runtime_home, PathBuf::from("/tmp/opencode-vm-test/run"));
     }
 
     #[test]
@@ -477,48 +342,12 @@ mod tests {
         for data_home in ["/home/alice/.local/share", "/data", "/tmp/skybox/agent"] {
             let cfg = Config::from_lookup(
                 lookup(&[("HOME", "/home/alice"), ("XDG_DATA_HOME", data_home)]),
-                Some(alice()),
-                |_| None,
+                PathBuf::from("/tmp/opencode-vm-test/run"),
             );
             let base = PathBuf::from(data_home);
             assert_eq!(cfg.ssh_dir, base.join("skybox/vm/ssh"));
             assert!(!cfg.ssh_dir.starts_with(base.join("skybox/agent")));
             assert!(!cfg.ssh_dir.starts_with(base.join("skybox/sessions")));
         }
-    }
-
-    #[test]
-    fn owner_validation_checks_passwd_account_and_non_self_group() {
-        let current = account_by_uid(real_uid()).expect("current uid has a passwd account");
-        let mut cfg = Config::from_lookup(
-            lookup(&[("HOME", "/home/alice")]),
-            Some(current.clone()),
-            |_| None,
-        );
-        assert!(validate_ssh_owner(&cfg).is_ok());
-
-        cfg.agent_user = "skybox-no-such-user".to_string();
-        cfg.ssh_owner_self = false;
-        let error = validate_ssh_owner(&cfg).unwrap_err();
-        assert!(error.contains("skybox-no-such-user"));
-        assert!(error.contains("does not exist"));
-
-        cfg.agent_user = current.name;
-        cfg.agent_group = "skybox-no-such-group".to_string();
-        let error = validate_ssh_owner(&cfg).unwrap_err();
-        assert!(error.contains("skybox-no-such-group"));
-        assert!(error.contains("does not exist"));
-
-        cfg.agent_group = current.group;
-        assert!(validate_ssh_owner(&cfg).is_ok());
-    }
-
-    #[test]
-    fn passwd_lines_resolve_name_group_and_home() {
-        let account = parse_passwd("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n").unwrap();
-        assert_eq!(account.name, "alice");
-        assert_eq!(account.home, PathBuf::from("/home/alice"));
-        assert!(!account.group.is_empty());
-        assert!(parse_passwd("broken:line\n").is_none());
     }
 }
