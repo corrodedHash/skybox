@@ -38,7 +38,7 @@ The container MUST NOT mount host toolchains or host tool directories; the singl
 
 ### Requirement: Runtime-provided skybox-mcp shim
 
-The system SHALL provide `skybox-mcp` to every persistent session container and every one-off `skybox opencode` container as a read-only single-file bind mount from the validated host `/usr/bin/skybox-mcp` to `/usr/local/bin/skybox-mcp`, rather than baking it into images or requiring it in Containerfile build contexts. The launcher SHALL validate that the host source is a regular, executable, non-symlink file and SHALL refuse before image preparation or session state changes otherwise. No other host `/usr` path SHALL be mounted.
+Skybox SHALL provide `skybox-mcp` to every persistent session container and one-off `skybox opencode` container as a validated, read-only, single-file host bind mount at `/usr/local/bin/skybox-mcp`, not baked into images or required in build contexts. The launcher SHALL validate the host source as a regular, executable, non-symlink file and refuse before image preparation or session state changes otherwise. No other host `/usr` path SHALL be mounted.
 
 #### Scenario: Shim available in every container
 - **WHEN** a session container or one-off `skybox opencode` container starts from any built-in, user Containerfile, or prebuilt image

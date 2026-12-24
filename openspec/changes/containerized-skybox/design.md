@@ -547,7 +547,15 @@ alongside containers (confusing dual model; rejected).
 
 This section records the concrete choices made while implementing the change so
 future work can compare the code with the design. It adds detail; it does not
-remove or weaken the decisions above.
+remove or weaken the decisions above. Later active changes refine some details
+recorded here: `image-discovery-base-profiles` (directory discovery, the
+`arch-1` base profile with `default` extending it, always-build cache behavior,
+image-ID fingerprinting), `runtime-skybox-mcp-mount` (the read-only runtime
+`skybox-mcp` bind mount from `$prefix/bin/skybox-mcp` instead of an image-baked
+copy), `portable-install-layout` (compiled `$prefix` install layout),
+`config-cli` (`skybox config`), `distro-neutral-diagnostics`, `vm-xdg-layout`,
+and `conditional-legacy-notices`; those changes are authoritative for the
+current behavior.
 
 ### Session identity, XDG paths, and record schema
 
