@@ -121,8 +121,11 @@ pub struct ContainerSpec {
     /// `/usr/local/bin/skybox-mcp` in every container.
     pub mcp_binary: PathBuf,
     /// Host per-session runtime directory mounted at `/run/skybox` read-only;
-    /// it contains only the bridge socket.
+    /// it contains the bridge socket and optional staged `vm/` SSH snapshot.
     pub runtime_dir: Option<PathBuf>,
+    /// Rootless pasta network argument mapping only the configured VM SSH
+    /// loopback port range into the container's loopback.
+    pub vm_network: String,
     pub exports_descriptor: String,
 }
 
@@ -168,6 +171,7 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.shared.agents_md));
     hash_path(&mut hasher, Some(&spec.mcp_binary));
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
+    hash_field(&mut hasher, spec.vm_network.as_bytes());
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -230,6 +234,7 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
     args.push("--security-opt=no-new-privileges".into());
     args.push("--pids-limit=2048".into());
     push_pair(&mut args, "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g");
+    args.push(spec.vm_network.clone().into());
     push_pair(&mut args, "--workdir", &spec.workdir);
 
     let env_pairs = [
@@ -619,6 +624,7 @@ mod tests {
             shared: shared.clone(),
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
+            vm_network: crate::vm_access::network_arg_for_range(4097, 4197),
             exports_descriptor: exports_descriptor(&exports).to_string(),
         }
     }
@@ -660,6 +666,10 @@ mod tests {
         assert!(args.contains(&"--cap-drop=all".to_owned()));
         assert!(args.contains(&"--security-opt=no-new-privileges".to_owned()));
         assert!(args.contains(&"--pids-limit=2048".to_owned()));
+        assert!(args.contains(&"--network=pasta:-T,4097-4197".to_owned()));
+        assert!(!args.iter().any(|arg| arg == "--network=host"
+            || arg.contains("--map-host-loopback")
+            || arg.contains("--map-gw")));
         assert_eq!(
             value_after(&args, "--tmpfs"),
             vec!["/tmp:rw,nosuid,nodev,size=1g"]
@@ -820,6 +830,7 @@ mod tests {
             shared,
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: None,
+            vm_network: crate::vm_access::network_arg_for_range(4097, 4197),
             exports_descriptor: r#"{"exports":[]}"#.to_owned(),
         };
         let args = strings(&run_args(
@@ -889,6 +900,10 @@ mod tests {
         let spec = spec(&project, &session, &shared);
         let mut changed = spec.clone();
         changed.mcp_binary = install::layout().binary_path("other-skybox-mcp");
+        assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
+
+        let mut changed = spec.clone();
+        changed.vm_network = crate::vm_access::network_arg_for_range(4097, 4100);
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
     }
 

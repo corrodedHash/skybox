@@ -121,31 +121,6 @@ pub fn qemu_img_is_qcow2(path: &Path) -> Result<bool> {
     Ok(info.get("format").and_then(|value| value.as_str()) == Some("qcow2"))
 }
 
-/// Remove every block that `skybox vm` manages, leaving the human's config.
-///
-/// Blocks are marked by a `# >>> opencode-vm…` / `# <<< opencode-vm…` pair.
-/// The prefix covers both the per-run blocks and the legacy single block, so
-/// upgrades do not leave a stale `Host vm` behind.
-pub fn strip_managed(text: &str) -> String {
-    let mut out = String::new();
-    let mut skip = false;
-    for line in text.lines() {
-        if line.starts_with("# >>> opencode-vm") {
-            skip = true;
-            continue;
-        }
-        if line.starts_with("# <<< opencode-vm") {
-            skip = false;
-            continue;
-        }
-        if !skip {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 pub fn fail(cfg: &Config, message: String) -> Result<()> {
     if cfg.dry_run {
         warn!("{message}");
@@ -176,25 +151,6 @@ mod tests {
         assert!(!valid_id("-leading"));
         assert!(!valid_id("has space"));
         assert!(!valid_id(&"a".repeat(49)));
-    }
-
-    #[test]
-    fn managed_blocks_are_removed_and_other_lines_kept() {
-        let text = concat!(
-            "Host other\n",
-            "    User me\n",
-            "# >>> opencode-vm:run:a >>>\n",
-            "Host vm-a\n",
-            "# <<< opencode-vm:run:a <<<\n",
-            "# >>> opencode-vm:latest >>>\n",
-            "Host vm\n",
-            "# <<< opencode-vm:latest <<<\n",
-            "# >>> opencode-vm >>>\n",
-            "Host vm\n",
-            "# <<< opencode-vm <<<\n",
-            "Host last\n",
-        );
-        assert_eq!(strip_managed(text), "Host other\n    User me\nHost last\n");
     }
 
     #[test]

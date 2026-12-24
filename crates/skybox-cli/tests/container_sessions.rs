@@ -624,6 +624,93 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
 }
 
 #[test]
+fn vm_access_is_staged_per_session_and_host_ssh_is_untouched() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (_, data_dir, _, runtime_dir) = env.session_dirs(&project);
+
+    let host_ssh = env.home.join(".ssh");
+    fs::create_dir_all(&host_ssh).unwrap();
+    let host_config = host_ssh.join("config");
+    let host_before = "Host human\n    User me\n";
+    fs::write(&host_config, host_before).unwrap();
+
+    let session_ssh = data_dir.join("home/.ssh");
+    fs::create_dir_all(&session_ssh).unwrap();
+    fs::write(
+        session_ssh.join("config"),
+        "Host session-local\n    User agent\n",
+    )
+    .unwrap();
+
+    let vm_container = env.data.join("skybox/vm/ssh/container");
+    let vm_run = vm_container.join("probe");
+    fs::create_dir_all(&vm_run).unwrap();
+    let container_config = "Host vm-probe\n    HostName 127.0.0.1\n    Port 4097\n";
+    fs::write(vm_container.join("config"), container_config).unwrap();
+    fs::write(vm_run.join("id_ed25519"), "per-run private key").unwrap();
+    fs::write(vm_run.join("known_hosts"), "per-run known host\n").unwrap();
+
+    assert_ok(&env.skybox(&project, &[]));
+
+    assert_eq!(fs::read_to_string(&host_config).unwrap(), host_before);
+    let session_config = fs::read_to_string(session_ssh.join("config")).unwrap();
+    assert_eq!(
+        session_config
+            .matches("Include /run/skybox/vm/config")
+            .count(),
+        1
+    );
+    assert!(session_config.contains("Host session-local\n    User agent\n"));
+
+    assert_eq!(
+        fs::read_to_string(runtime_dir.join("vm/config")).unwrap(),
+        container_config
+    );
+    assert_eq!(
+        fs::read_to_string(runtime_dir.join("vm/probe/id_ed25519")).unwrap(),
+        "per-run private key"
+    );
+    assert_eq!(
+        fs::read_to_string(runtime_dir.join("vm/probe/known_hosts")).unwrap(),
+        "per-run known host\n"
+    );
+
+    let invocations = env.podman_invocations();
+    let run = run_invocation(&invocations, true).expect("persistent run invocation");
+    assert!(run.contains(&"--network=pasta:-T,4097-4197".to_owned()));
+    assert!(!run.iter().any(|arg| arg == "--network=host"
+        || arg.contains("--map-host-loopback")
+        || arg.contains("--map-gw")));
+    let vm_host_source = env.data.join("skybox/vm/ssh");
+    for volume in value_after(run, "--volume") {
+        let source = volume.split(':').next().unwrap_or_default();
+        assert!(
+            !source.starts_with(&vm_host_source.display().to_string()),
+            "host VM SSH tree must not be mounted globally: {volume}"
+        );
+        assert!(!source.contains("/.ssh") && !source.ends_with("/.ssh"));
+    }
+    assert!(value_after(run, "--volume")
+        .contains(&format!("{}:/run/skybox:ro", runtime_dir.display()).as_str()));
+
+    // A running session's staged snapshot is refreshed on the next launch
+    // without mounting the host tree.
+    fs::write(vm_run.join("id_ed25519"), "rotated key").unwrap();
+    assert_ok(&env.skybox(&project, &[]));
+    assert_eq!(
+        fs::read_to_string(runtime_dir.join("vm/probe/id_ed25519")).unwrap(),
+        "rotated key"
+    );
+    assert_eq!(fs::read_to_string(&host_config).unwrap(), host_before);
+
+    assert_ok(&env.skybox(&project, &["unmount"]));
+    assert!(!runtime_dir.join("vm").exists());
+    assert!(host_config.exists());
+    assert_eq!(fs::read_to_string(&host_config).unwrap(), host_before);
+}
+
+#[test]
 fn second_launch_attaches_reuses_running_and_restarts_stopped_container() {
     let env = FakeEnv::new();
     let project = env.project("app");

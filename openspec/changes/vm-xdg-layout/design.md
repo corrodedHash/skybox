@@ -1,5 +1,11 @@
 # Design
 
+> **Superseded in part by `vm-session-access`:** the host `~/.ssh/config`
+> Include and `VM_AGENT_USER`/`VM_AGENT_HOME` override details below are
+> historical; the active behavior is host-SSH-untouched XDG storage plus
+> per-session staged delivery and scoped loopback mapping in
+> `vm-session-access`.
+
 ## Context
 
 See `proposal.md` for motivation. `vm/src/config.rs` resolved

@@ -21,6 +21,7 @@ mod paths;
 mod podman;
 mod preflight;
 mod session;
+mod vm_access;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
@@ -415,6 +416,11 @@ fn unmount_command(args: &[OsString]) -> Result<(), i32> {
         eprintln!("skybox: {error}");
         1
     })?;
+    let runtime_dir = paths.session_runtime_dir(&record.session_id);
+    session::remove_dir_leaf(&runtime_dir).map_err(|error| {
+        eprintln!("skybox: {error}");
+        1
+    })?;
     if record.bridge.is_some() {
         let mut updated = record.clone();
         updated.bridge = None;
@@ -519,6 +525,9 @@ fn ensure_session_directories(
     // The shared global AGENTS.md is bind-mounted read-only over this target;
     // keep a placeholder so the mount target exists inside the session mount.
     session::ensure_private_file(&home.join(".config/opencode/AGENTS.md"), "")?;
+    // Include the session's staged VM SSH config in the sandbox home only;
+    // the human's host ~/.ssh is never read or written.
+    vm_access::ensure_session_ssh_config(&home)?;
 
     let layer = AgentLayer::for_paths(paths);
     layer.initialize()?;
@@ -531,6 +540,7 @@ fn ensure_session_runtime(paths: &Paths, session_id: &str) -> Result<PathBuf, St
     session::ensure_private_dir(&paths.sessions_runtime_root())?;
     let runtime_dir = paths.session_runtime_dir(session_id);
     session::ensure_private_dir(&runtime_dir)?;
+    vm_access::stage_runtime_snapshot(paths, &runtime_dir)?;
     Ok(runtime_dir)
 }
 
@@ -584,6 +594,7 @@ fn session_spec(
         shared: shared_layer(layer),
         mcp_binary: mcp_binary.to_path_buf(),
         runtime_dir: Some(runtime_dir.to_path_buf()),
+        vm_network: vm_access::network_arg(),
         exports_descriptor: descriptor_for(record),
     }
 }
@@ -930,6 +941,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                 shared: shared_layer(&layer),
                 mcp_binary: mcp_binary.clone(),
                 runtime_dir: Some(runtime_dir),
+                vm_network: vm_access::network_arg(),
                 exports_descriptor: descriptor_for(&record),
             }
         }
@@ -945,6 +957,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             shared: shared_layer(&layer),
             mcp_binary,
             runtime_dir: None,
+            vm_network: vm_access::network_arg(),
             exports_descriptor: exports_descriptor(&[]).to_string(),
         },
     };

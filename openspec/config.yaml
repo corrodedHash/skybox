@@ -16,10 +16,11 @@ context: |
   layer under $XDG_DATA_HOME/skybox/agent/ (config/opencode writable,
   opencode/auth.json writable, config/opencode/AGENTS.md read-only),
   host-only state under $XDG_STATE_HOME/skybox/sessions/<session-id>/ (record,
-  origins, audit, bridge logs/pid; never mounted), and the bridge runtime
-  socket under $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/bridge.sock
-  (mounted read-only at /run/skybox, socket only). Read AGENTS.md and the specs
-  before planning changes.
+  origins, audit, bridge logs/pid; never mounted), and the runtime session dir
+  under $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/ mounted read-only at
+  /run/skybox (bridge.sock plus the session's explicit staged vm/ disposable-VM
+  SSH snapshot when VMs are used, never the host VM SSH tree or host ~/.ssh).
+  Read AGENTS.md and the specs before planning changes.
 
   Hard invariants: images come from $XDG_CONFIG_HOME/skybox/config.json or
   strict directory discovery under $XDG_CONFIG_HOME/skybox/images/<name>/
@@ -41,7 +42,8 @@ context: |
   ($prefix/bin and $prefix/share/skybox/images). Capability calls go through
   skybox-bridge only, with fixed validated verbs, argv-only execution, the
   host-only recorded export allowlist re-read every call, the host-recorded
-  remote.origin.url snapshot checked every call, and socket-only exposure; the
+  remote.origin.url snapshot checked every call, and session runtime exposure
+  limited to the bridge socket plus the optional staged vm/ guest snapshot; the
   same-uid SO_PEERCRED limitation under keep-id is accepted. Never add
   gh_api/git(args) or a shell to the bridge (D12, D21, D22). Remote egress lives
   only in skybox-egress, and only skybox-bridge may depend on it; skybox-cli,

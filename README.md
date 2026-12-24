@@ -198,10 +198,12 @@ nix build .#skybox-mcp
 ```
 
 `skybox vm` is x86_64-only and opt-in: install libvirt, QEMU,
-cloud-image-utils, and passt. It defaults its SSH owner/identity to the
-invoking user and keeps host-only state under `$XDG_STATE_HOME/skybox/vm` and
-SSH material under `$XDG_DATA_HOME/skybox/vm/ssh` (see `vm/README.md`); no
-legacy `opencode-agent` account is created or required.
+cloud-image-utils, and passt. It keeps host-only state under
+`$XDG_STATE_HOME/skybox/vm` and host-side SSH material under
+`$XDG_DATA_HOME/skybox/vm/ssh`, stages a per-session copy into each session
+runtime directory for use inside the session container, and never touches the
+host's `~/.ssh/config` (see `vm/README.md`); no legacy `opencode-agent` account
+is created or required.
 
 ---
 
@@ -307,7 +309,7 @@ subdirectory of a known session project when resolving the current directory.
 | Session data | `$XDG_DATA_HOME/skybox/sessions/<session-id>/` (default `~/.local/share/skybox/sessions/<session-id>/`) | Mounted read-write at the identical absolute path. Contains `home/` (container `$HOME`: histories, caches, user-local installs) and `worktrees/` (git worktrees and scratch). |
 | Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted writable at `<session-home>/.config/opencode`, `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`, and `config/opencode/AGENTS.md` mounted read-only at `<session-home>/.config/opencode/AGENTS.md`. |
 | Host-only session state | `$XDG_STATE_HOME/skybox/sessions/<session-id>/` (default `~/.local/state/skybox/sessions/<session-id>/`) | **Never mounted.** Holds `record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`, and `bridge.pid` (mode `0700` directory; files `0600`). |
-| Runtime bridge dir | `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/` | Contains only `bridge.sock`; mounted read-only at `/run/skybox`. If `XDG_RUNTIME_DIR` is unset, falls back to `/run/user/<euid>` when that directory exists, then a per-user temp dir. |
+| Runtime session dir | `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/` | Mounted read-only at `/run/skybox`; contains `bridge.sock` and, once `skybox vm up` has staged them for this session, the `vm/` SSH snapshot (`config`, per-run key/`known_hosts`). Removed on unmount/delete. If `XDG_RUNTIME_DIR` is unset, falls back to `/run/user/<euid>` when that directory exists, then a per-user temp dir. |
 | User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image and project selection; validated before state changes. |
 
 The shared agent layer is intentionally separate from per-session state: login,
@@ -369,17 +371,21 @@ The complete bind-mount list is:
 | shared `opencode/auth.json` | `<session-home>/.local/share/opencode/auth.json` | `rw` |
 | shared `config/opencode/AGENTS.md` | `<session-home>/.config/opencode/AGENTS.md` | `ro` |
 | `$prefix/bin/skybox-mcp` | `/usr/local/bin/skybox-mcp` | `ro` |
-| session runtime dir `<runtime-dir>` | `/run/skybox` | `ro` |
+| session runtime dir `<runtime-dir>` | `/run/skybox` | `ro` (`bridge.sock`, plus the per-session staged `vm/` SSH snapshot when VMs are used) |
 
 The container gets `HOME=<session-dir>/home`, `PWD=<project>`, XDG bases inside
 the session home, `SKYBOX_BRIDGE_SOCKET=/run/skybox/bridge.sock`, and
-`SKYBOX_EXPORTS=<launcher descriptor JSON>`. It gets **no** host home, SSH keys,
-credentials, `/usr` directory, cargo/node/mise, or other host toolchain mounts.
-The single file `$prefix/bin/skybox-mcp` (default `/usr/bin/skybox-mcp`) is
+`SKYBOX_EXPORTS=<launcher descriptor JSON>`. It gets **no** host home, host
+SSH keys or credentials, `/usr` directory, cargo/node/mise, or other host
+toolchain mounts; the only SSH material inside is the session's own staged
+disposable-VM snapshot under `/run/skybox/vm`, never the host VM SSH tree or
+`~/.ssh`. The single file `$prefix/bin/skybox-mcp` (default `/usr/bin/skybox-mcp`) is
 the only packaged binary mounted from a system prefix: it is validated as a
 regular executable before image/state changes and mounted read-only at
 `/usr/local/bin/skybox-mcp` for persistent and one-off containers alike.
-Container networking/egress is open (there is no egress filter).
+Container networking/egress is open (there is no egress filter); session
+containers additionally map only the configured VM loopback port range through
+rootless pasta `-T`.
 
 The persistent container runs `sleep infinity` detached. The chat command is a
 child of `skybox`:
@@ -560,16 +566,19 @@ OpenCode unchanged.
 
 Unchanged host-side dispatcher to `$prefix/bin/skybox-vm` (default
 `/usr/bin/skybox-vm`, or the `SKYBOX_VM` override), as a human-run tool
-independent of session containers. The VM driver defaults its SSH
-owner/identity to the invoking user, keeps host-only state under
-`$XDG_STATE_HOME/skybox/vm` (per-run original keys, registry, lock, last-id),
-and keeps SSH material (copied per-run keys, `known_hosts`, status, generated
-config) under `$XDG_DATA_HOME/skybox/vm/ssh`; the generated config is included
-from the user's `~/.ssh/config` through a managed `Include` block. `VM_STATE`,
-`VM_AGENT_USER`, and `VM_AGENT_HOME` remain explicit overrides, but the
-defaults need no `opencode-agent` account. Container-to-VM bridging is
-deferred; VM host credentials never live under `skybox/agent/` or
-`skybox/sessions/`. See [Disposable test VMs](#disposable-test-vms).
+independent of session containers. The VM driver keeps host-only state under
+`$XDG_STATE_HOME/skybox/vm` (per-run original keys, registry, lock, last-id)
+and SSH material (copied per-run keys, `known_hosts`, status, host- and
+container-facing configs) under `$XDG_DATA_HOME/skybox/vm/ssh`. Each session
+container gets its own staged copy under `<session-runtime-dir>/vm`, exposed
+read-only at `/run/skybox/vm`, and includes `/run/skybox/vm/config` from the
+session home's `~/.ssh/config`; the human host `~/.ssh/config` is never written
+or included from. Session containers map only the configured VM loopback port
+range via rootless pasta `-T` (`VM_SSH_PORT`..`VM_SSH_PORT_MAX`, default
+`4097..4197`), while the guest forward stays on host loopback and is not
+exposed to the LAN. `VM_STATE` remains the state override; `VM_AGENT_USER` and
+`VM_AGENT_HOME` are retired and VM SSH files are owned by the invoking user.
+See [Disposable test VMs](#disposable-test-vms).
 
 ---
 
@@ -895,10 +904,10 @@ The bridge is opt-in per session: run `skybox --bridge` instead of plain
 socket and reuses a healthy one; the bridge runs detached (`setsid --fork`, cwd
 `/`, logging to host-only `bridge.log`) and persists until `skybox unmount` or
 `skybox session delete` stops it (or the record/socket is removed). Only the
-session's runtime directory containing `bridge.sock` is mounted into the
-container, read-only at `/run/skybox`; the bridge's record, `origins/`,
-`audit.log`, `bridge.log`, and `bridge.pid` stay in `$XDG_STATE_HOME` and are
-never mounted.
+session's runtime directory containing `bridge.sock` (and any staged `vm/`
+snapshot) is mounted into the container, read-only at `/run/skybox`; the
+bridge's record, `origins/`, `audit.log`, `bridge.log`, and `bridge.pid` stay in
+`$XDG_STATE_HOME` and are never mounted.
 
 Capabilities need `gh` authenticated as **you** for `github.com` and an SSH
 `origin` remote:
@@ -940,10 +949,12 @@ restart.
   revokes calls immediately; changing the project's `remote.origin.url` after
   launch makes calls refuse until you launch `skybox` again to refresh the
   snapshot. The bridge state directory is never visible in the container.
-- **Socket-only exposure.** The runtime dir must be a real directory owned by
-  you with no group/other permissions; the socket is `bridge.sock`, mode `0600`;
-  the bridge refuses a symlinked socket/state dir and validates paths with
-  `O_NOFOLLOW`.
+- **Socket-only bridge exposure.** The runtime dir must be a real directory
+  owned by you with no group/other permissions; the socket is `bridge.sock`,
+  mode `0600`; the bridge refuses a symlinked socket/state dir and validates
+  paths with `O_NOFOLLOW`. Bridge secrets stay in host-only state; the same
+  runtime directory may contain only the session's explicit staged `vm/` SSH
+  snapshot (`0600`/`0700`) when VMs are used.
 - **Same-uid limitation.** Under `--userns=keep-id`, the in-container process
   has your host uid, so `SO_PEERCRED` reports your uid and **cannot**
   distinguish the sandboxed agent from your own host processes. The bridge does
@@ -975,8 +986,10 @@ restart.
 - **Containment:** the container sees only the canonical project, the session
   data directory (path-identical mounts), the shared config/auth layer, the
   read-only global `AGENTS.md`, and the read-only runtime directory containing
-  only the bridge socket. It does not see your host home, SSH keys, host
-  credentials, or host toolchains. It runs as non-root uid/gid 1000 mapped to
+  the bridge socket plus any explicit per-session staged disposable-VM SSH
+  snapshot. It does not see your host home, host SSH keys, host credentials, or
+  host toolchains; the only guest key material visible is that run's disposable
+  per-session copy under `/run/skybox/vm`. It runs as non-root uid/gid 1000 mapped to
   you, with all Linux capabilities dropped, `no-new-privileges`, a bounded PID
   limit, and a private tmpfs `/tmp`; container root maps to a subordinate uid,
   not host root.
@@ -1132,9 +1145,9 @@ rm -rf $"($state_home)/skybox/vm" $"($data_home)/skybox/vm"
 
 Legacy VM data from older layouts is not migrated or deleted automatically:
 `$XDG_STATE_HOME/opencode-vm` (default `~/.local/state/opencode-vm`) and
-`~/.ssh/opencode-vm`. Old managed `opencode-vm` blocks in `~/.ssh/config` are
-stripped on the next `skybox vm up` or `down` and replaced by the managed
-`Include`; remove the legacy directories manually when you no longer need them:
+`~/.ssh/opencode-vm`. Managed `opencode-vm` blocks that earlier versions wrote
+to a host `~/.ssh/config` are not modified or stripped; remove them manually if
+desired, and remove the legacy directories when you no longer need them:
 
 ```nu
 let state_home = (if "XDG_STATE_HOME" in $env { $env.XDG_STATE_HOME } else { $env.HOME + "/.local/state" })
@@ -1243,8 +1256,9 @@ podman exec skybox-my-app-0123456789ab ls -l /run/skybox
 
 For a bridged session, run `skybox --bridge`, verify the host-only
 `origins/<name>`, `record.json`, `audit.log`, and `bridge.log` exist under
-`$XDG_STATE_HOME/skybox/sessions/<session-id>/`, that only `bridge.sock` appears
-under `/run/skybox` inside the container, and that `skybox unmount` or
+`$XDG_STATE_HOME/skybox/sessions/<session-id>/`, that `bridge.sock` (plus any
+per-session staged `vm/` snapshot after `skybox vm up`) appears under
+`/run/skybox` inside the container, and that `skybox unmount` or
 `skybox session delete` stops the bridge and refuses later capability calls.
 The full containerized checklist (including image override/user images,
 runtime package refusal, user-local persistence, same-uid limitation,
@@ -1309,26 +1323,33 @@ key, bakes the public half into a cloud-init seed, and defines a libvirt domain
 `libvirt-qemu` account, so there is no extra user to create and no `kvm` group
 change. It then keeps host-only state under `$XDG_STATE_HOME/skybox/vm`,
 copies the per-run key and `known_hosts` to `$XDG_DATA_HOME/skybox/vm/ssh`, and
-renders `Host vm-<id>` plus `Host vm` blocks (with absolute paths) into
-`$XDG_DATA_HOME/skybox/vm/ssh/config`; your `~/.ssh/config` gets a managed
-`Include` for that file while other config content is preserved. The default
-SSH owner/identity is the invoking user (`VM_AGENT_USER` and `VM_AGENT_HOME`
-remain explicit compatibility overrides, and `VM_STATE` overrides the state
-directory). You can run `ssh vm-<id>`, copy work in with
-`rsync -az -e ssh ./ vm-<id>:/srv/ws/`, and test there. `skybox vm down <id>`
-powers that guest off, undefines the domain, and removes its run dir, copied
-key, and managed SSH entry (removing the `Include` when the last run goes);
-`skybox vm down --all` stops every guest it can find. With exactly one run,
-plain `skybox vm down` still works.
+renders `Host vm-<id>` plus `Host vm` blocks with absolute paths into both a
+host-facing `config` (opt-in `ssh -F` convenience) and a container-facing
+`container/config` whose paths are `/run/skybox/vm/<id>/...`. The host
+`~/.ssh/config` is untouched. The session launcher copies the container-facing
+view into `<session-runtime-dir>/vm` (mounted read-only at `/run/skybox`) and
+puts `Include /run/skybox/vm/config` in the session home's `.ssh/config`;
+`skybox vm up`/`down` refresh existing session snapshots. Session containers
+use rootless pasta `-T` to map only the configured VM SSH port range
+(`VM_SSH_PORT`..`VM_SSH_PORT_MAX`, default `4097..4197`) to host loopback, so
+the guest port remains bound to host `127.0.0.1` and is not exposed to the LAN
+or unrelated networks. From inside the session container the agent can run
+`ssh vm-<id>` or `ssh vm`, copy work in with
+`rsync -az -e ssh ./ vm-<id>:/srv/ws/` (when rsync is installed in the image),
+and test there. `skybox vm down <id>` powers that guest off, undefines the
+domain, and removes its run dir, per-run key/config entries, and staged
+snapshot entries; `skybox vm down --all` stops every guest it can find. With
+exactly one run, plain `skybox vm down` still works. `VM_STATE` overrides the
+state directory; `VM_AGENT_USER`/`VM_AGENT_HOME` are retired.
 
 This does not change the skybox boundary: each guest has no host filesystem, no
 host credentials, and its own per-run key that dies with it. It is a test box,
 not a network jail — guest egress is open for `apt`/Docker. Inside a session
 container the sandbox has no `/dev/kvm` and no host sudo, so `skybox vm up`/`down`
-are human steps on the host. VM SSH material stays under
+are human steps on the host. Canonical VM SSH material stays under
 `$XDG_DATA_HOME/skybox/vm/ssh` (never under `skybox/agent/` or
-`skybox/sessions/`, which session containers mount), and no legacy
-`opencode-agent` account is used by default. Legacy VM state and keys from
+`skybox/sessions/`), and only the explicit per-session staged copy is visible
+read-only inside that session's `/run/skybox/vm`. Legacy VM state and keys from
 older layouts are left in place for manual cleanup (see [Remove](#remove)).
 Build layout and failure notes: `vm/README.md`.
 
