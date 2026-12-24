@@ -853,7 +853,8 @@ writes):
   --limit N` and returns `{"issues": [...]}` with number, title, state, url,
   author, labels and createdAt. `state` defaults to `open`; `limit` is 1–100
   and defaults to 30.
-- `get_issue` runs `gh issue view <number> --repo owner/repo --comments` and
+- `get_issue` runs `gh issue view <number> --repo owner/repo --json
+  number,title,state,url,author,body,labels,createdAt,updatedAt,comments` and
   returns `{"issue": {...}}`, including the body and comments.
 - `create_issue` runs `gh issue create --repo owner/repo --title=… --body-file -`
   and returns `{"url": "https://github.com/…/issues/N"}`. The title is one

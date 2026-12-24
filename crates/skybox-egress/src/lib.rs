@@ -504,7 +504,6 @@ pub fn issue_view(plan: &GetIssuePlan) -> Result<Output, EgressError> {
             number.as_str(),
             "--json",
             ISSUE_VIEW_FIELDS,
-            "--comments",
         ],
         None,
         ISSUE_READ_TIMEOUT,

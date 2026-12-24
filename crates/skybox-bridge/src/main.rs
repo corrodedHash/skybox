@@ -2798,6 +2798,15 @@ mod tests {
     const FAKE_TOOLS: &str = r#"#!/bin/sh
 program=$(basename "$0")
 args="$*"
+if [ -n "${FAKE_BRIDGE_ARGV_LOG:-}" ]; then
+    {
+        printf '%s' "$program"
+        for argument in "$@"; do
+            printf ' %s' "$argument"
+        done
+        printf '\n'
+    } >> "$FAKE_BRIDGE_ARGV_LOG"
+fi
 case "$program" in
 git)
     case "$args" in
@@ -3040,9 +3049,13 @@ esac
         let issue_payload = concat!(
             r#"{"number":7,"title":"An issue","#,
             r#""url":"https://github.com/owner/repo/issues/7","#,
-            r#""body":"The body","comments":[{"body":"A comment"}]}"#
+            r#""body":"The body","comments":[{"#,
+            r#""author":{"login":"reviewer"},"body":"A comment","#,
+            r#""createdAt":"2026-01-01T00:01:00Z","#,
+            r#""url":"https://github.com/owner/repo/issues/7#issuecomment-1"}]}"#
         );
         let created_url = "https://github.com/owner/repo/issues/9";
+        let argv_log = fixture.base.join("argv.log");
 
         let fake = FakePath::install(
             &bin,
@@ -3050,6 +3063,7 @@ esac
                 ("FAKE_BRIDGE_ISSUES", OsString::from(list_payload)),
                 ("FAKE_BRIDGE_ISSUE", OsString::from(issue_payload)),
                 ("FAKE_BRIDGE_ISSUE_URL", OsString::from(created_url)),
+                ("FAKE_BRIDGE_ARGV_LOG", argv_log.clone().into_os_string()),
             ],
         );
         let mut log = Vec::new();
@@ -3081,7 +3095,15 @@ esac
         let payload: Value =
             serde_json::from_str(get["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["issue"]["body"], "The body");
+        assert_eq!(
+            payload["issue"]["comments"][0]["author"]["login"],
+            "reviewer"
+        );
         assert_eq!(payload["issue"]["comments"][0]["body"], "A comment");
+        assert_eq!(
+            payload["issue"]["comments"][0]["createdAt"],
+            "2026-01-01T00:01:00Z"
+        );
 
         let created = handle_request(
             &fixture.context,
@@ -3100,6 +3122,21 @@ esac
         );
 
         drop(fake);
+
+        let invocations = fs::read_to_string(&argv_log).unwrap();
+        let issue_views: Vec<&str> = invocations
+            .lines()
+            .filter(|line| line.starts_with("gh issue view "))
+            .collect();
+        assert_eq!(issue_views.len(), 1, "{invocations}");
+        assert_eq!(
+            issue_views[0],
+            "gh issue view --repo owner/repo 7 --json number,title,state,url,author,body,labels,createdAt,updatedAt,comments"
+        );
+        assert!(
+            !issue_views[0].contains(" --comments"),
+            "gh rejects --comments combined with --json: {issue_views:?}"
+        );
 
         let audit = fixture.audit_records();
         assert_eq!(audit.len(), 3);
