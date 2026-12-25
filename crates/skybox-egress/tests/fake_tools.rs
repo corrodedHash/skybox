@@ -250,8 +250,8 @@ fn git_argv_is_exact_and_the_environment_is_scrubbed() {
     let environment = tools.environment();
     for expected in [
         "GIT_TERMINAL_PROMPT=0",
-        "GIT_ASKPASS=/bin/true",
-        "SSH_ASKPASS=/bin/true",
+        "GIT_ASKPASS=true",
+        "SSH_ASKPASS=true",
         "SSH_ASKPASS_REQUIRE=never",
     ] {
         assert!(
