@@ -209,6 +209,11 @@ impl FakeEnv {
             "#!/bin/sh\ncase \"$1\" in *newgidmap) echo \"$1 cap_setgid=ep\";; *) echo \"$1 cap_setuid=ep\";; esac\n",
         );
 
+        // Fake privilege helpers so preflight does not depend on host shadow/uidmap.
+        for name in ["newuidmap", "newgidmap"] {
+            write_executable(&bin.join(name), "#!/bin/sh\nexit 0\n");
+        }
+
         let setsid = bin.join("setsid");
         write_executable(
             &setsid,
@@ -277,7 +282,14 @@ exit 0
     }
 
     fn base_env(&self) -> Vec<(String, String)> {
-        let path = format!("{}:/usr/bin:/bin", self.bin.display());
+        let mut paths = vec![self.bin.clone()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let path = std::env::join_paths(paths)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         vec![
             ("HOME".to_owned(), self.home.display().to_string()),
             ("XDG_DATA_HOME".to_owned(), self.data.display().to_string()),

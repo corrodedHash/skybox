@@ -7,6 +7,7 @@
   podman,
   passt,
   git,
+  procps,
   util-linux,
   libcap,
 }:
@@ -101,7 +102,7 @@ rustPlatform.buildRustPackage {
   cargoBuildFlags = [ "-p" "skybox-cli" "-p" "skybox-bridge" ];
 
   nativeBuildInputs = [ makeWrapper ];
-  nativeCheckInputs = [ git ];
+  nativeCheckInputs = [ git procps ];
 
   postInstall = ''
     install -Dm755 ${skyboxMcp}/bin/skybox-mcp "$out/bin/skybox-mcp"

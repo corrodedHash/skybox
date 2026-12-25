@@ -27,6 +27,10 @@ use skybox_policy::{CreateIssuePlan, GetIssuePlan, IssueListPlan, OpenPrPlan};
 /// The options from the Python bridge: hooks, filesystem monitor, SSH command,
 /// pager, editor, askpass, credential helper, and the `ext::`/`file`
 /// protocols are all pinned for the child.
+///
+/// Askpass uses bare `true` resolved from `PATH`, like `git` and `gh`. Git
+/// executes askpass as a single executable path, so `/usr/bin/env true` is
+/// not valid, and `/bin/true` is absent on NixOS.
 pub const GIT_SAFE_OPTS: &[&str] = &[
     "-c",
     "core.hooksPath=/dev/null",
@@ -39,7 +43,7 @@ pub const GIT_SAFE_OPTS: &[&str] = &[
     "-c",
     "core.editor=false",
     "-c",
-    "core.askPass=/bin/true",
+    "core.askPass=true",
     "-c",
     "credential.helper=",
     "-c",
@@ -51,8 +55,8 @@ pub const GIT_SAFE_OPTS: &[&str] = &[
 /// The git child gets no ambient repository configuration and cannot prompt.
 const GIT_SET_ENV: &[(&str, &str)] = &[
     ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_ASKPASS", "/bin/true"),
-    ("SSH_ASKPASS", "/bin/true"),
+    ("GIT_ASKPASS", "true"),
+    ("SSH_ASKPASS", "true"),
     ("SSH_ASKPASS_REQUIRE", "never"),
 ];
 
@@ -597,7 +601,7 @@ mod tests {
                 "-c",
                 "core.editor=false",
                 "-c",
-                "core.askPass=/bin/true",
+                "core.askPass=true",
                 "-c",
                 "credential.helper=",
                 "-c",
