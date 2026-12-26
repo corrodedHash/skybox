@@ -15,7 +15,7 @@ use crate::exec::{
     run as run_command, set_mode, warm_sudo, write_text,
 };
 use crate::libvirt::{libvirt_socket_active, virsh_ok, virsh_output, virsh_run, virsh_text};
-use crate::ssh::{tail_lines, vm_ssh_output};
+use crate::ssh::{record_probe_stderr, tail_lines, vm_ssh_output};
 use crate::state::{self, RunRecord};
 use crate::templates::{self, render};
 use crate::ui::{self, Phase, Stage};
@@ -550,9 +550,13 @@ fn wait_for_ssh(up: &mut Up) -> Result<()> {
                 break;
             }
             Ok(output) => {
-                last_probe_stderr = tail_lines(&String::from_utf8_lossy(&output.stderr), 5);
+                record_probe_stderr(
+                    &mut last_probe_stderr,
+                    &String::from_utf8_lossy(&output.stderr),
+                    5,
+                );
             }
-            Err(error) => last_probe_stderr = vec![error.to_string()],
+            Err(error) => record_probe_stderr(&mut last_probe_stderr, &error.to_string(), 5),
         }
         thread::sleep(Duration::from_secs(2));
     }

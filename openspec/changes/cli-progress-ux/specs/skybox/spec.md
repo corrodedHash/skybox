@@ -24,27 +24,31 @@ The VM lifecycle commands SHALL present concise single-line progress. By default
 
 ### Requirement: VM terminal capability fallback
 
-VM progress SHALL overwrite a single live line with a red `✖` failure result and elapsed time on failure. When stdout is not a terminal, `NO_COLOR` is non-empty, or `TERM=dumb`, output MUST omit ANSI color, spinner animation, and carriage-return overwrites, falling back to plain single-line results.
+VM progress SHALL overwrite a single live line with a red `✖` failure result and elapsed time on failure. When stdout is not a terminal, `NO_COLOR` is non-empty, or `TERM=dumb`, output MUST omit ANSI color, spinner animation, and carriage-return overwrites, falling back to plain single-line results; lines emitted with no active spinner MUST NOT include clear sequences.
 
 #### Scenario: Plain fallback without ANSI or overwrites
 - **WHEN** `skybox vm up`/`down` runs with non-terminal stdout, non-empty `NO_COLOR`, or `TERM=dumb`
 - **THEN** output contains no ANSI escape sequences, no spinner frames, and no carriage-return overwrites, and completed phases or verbose stages print plain `✔`/`✖` result lines with elapsed time.
 
+#### Scenario: Non-spinner and redirected-stderr output stays clean
+- **WHEN** `skybox vm` writes an ordinary stdout line with no active spinner, or writes stderr while stderr is redirected on a terminal stdout
+- **THEN** capabilities are detected per stream, the ordinary stdout line has no clear sequences, and the redirected stderr file receives plain text with no ANSI escapes or carriage-return clear sequences.
+
 ### Requirement: VM SSH wait and cloud-init diagnostics
 
-While `skybox vm up` waits for ssh it SHALL suppress per-poll ssh stderr, MAY show retry attempts as a transient note on the live spinner line, and SHALL print only the last few probe stderr lines when the boot timeout is reached before the existing boot diagnostics and hints. Cloud-init completion or failure SHALL be reported clearly while a usable guest remains usable.
+While `skybox vm up` waits for ssh it SHALL suppress per-poll ssh stderr, MAY show retry attempts as a transient note on the live spinner line, and SHALL print only the last non-empty probe stderr tail (last few lines) when the boot timeout is reached before the existing boot diagnostics and hints. Cloud-init completion or failure SHALL be reported clearly while a usable guest remains usable.
 
 #### Scenario: Probe noise is suppressed during boot
 - **WHEN** the ssh wait loop polls a guest that is still booting
 - **THEN** per-poll ssh stderr such as `kex_exchange_identification` is not printed, and retry attempts appear only as an unobtrusive transient spinner note when live output is enabled.
 
-#### Scenario: Boot timeout prints the last probe stderr lines
+#### Scenario: Boot timeout prints the last non-empty probe stderr lines
 - **WHEN** the boot timeout is reached without a successful ssh probe
-- **THEN** the last few non-empty probe stderr lines are printed before the existing `ssh did not answer`, `diagnose_boot` output, and `boot failed; inspect ... --keep` error hint.
+- **THEN** the last few non-empty probe stderr lines from earlier attempts are preserved even if the final probe's stderr was empty and are printed before the existing `ssh did not answer`, `diagnose_boot` output, and `boot failed; inspect ... --keep` error hint.
 
 #### Scenario: Cloud-init status is reported
 - **WHEN** ssh becomes reachable and the guest runs cloud-init
-- **THEN** `skybox vm up` waits for cloud-init status and reports completion, or warns with a concise reason while still succeeding if cloud-init did not finish cleanly because the guest remains usable.
+- **THEN** `skybox vm up` waits for cloud-init status and prints `cloud-init finished` on completion, or warns with a concise reason while still succeeding if cloud-init did not finish cleanly because the guest remains usable.
 
 ### Requirement: VM summary, errors, and banner output
 

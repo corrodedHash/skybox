@@ -7,13 +7,13 @@
 
 ## 2. SSH probe suppression, cloud-init reporting, summary and errors (items 2, 5)
 
-- [x] 2.1 Capture ssh output in `vm/src/ssh.rs` (`vm_ssh_output`, `tail_lines` unit tests); update `wait_for_ssh` to suppress per-poll stderr, show retry attempts as a spinner note, print only the last probe stderr lines on timeout, report cloud-init completion/failure clearly, and preserve boot-failure diagnostics/hints. Verify with `cargo test --manifest-path vm/Cargo.toml` and source review.
+- [x] 2.1 Capture ssh output in `vm/src/ssh.rs` (`vm_ssh_output`, `tail_lines`, `record_probe_stderr` with unit tests); update `wait_for_ssh` to suppress per-poll stderr, show retry attempts as a spinner note, preserve the last non-empty probe stderr tail for timeout diagnostics, report cloud-init completion/failure clearly, and preserve boot-failure diagnostics/hints. Verify with `cargo test --manifest-path vm/Cargo.toml` and source review.
 - [x] 2.2 Replace the multi-line VM banners with one concise line, add the compact colored `up` summary (run/domain/alias/ssh/latest/copy/stop/list) with green ready and plain dry-run wording, and route top-level errors through a red `ui::error` preserving existing hints. Verify `cargo test --manifest-path vm/Cargo.toml` and dry-run output inspection.
 
 ## 3. Concise CLI image preparation and verbosity (item 3)
 
-- [x] 3.1 Add `crates/skybox-cli/src/progress.rs` (capability gating, `Style`, render helpers, elapsed formatting, spinner, capture/replay/verbose `Reporter` with unit tests) and wire `images::prepare_image` to it so quiet success prints one `✔` line per build/pull and failure replays full captured Podman output before the existing error. Verify with `cargo test --workspace` unit tests.
-- [x] 3.2 Add `--verbose`/`-v` root launch flag parsing and `SKYBOX_VERBOSE` handling in `crates/skybox-cli/src/main.rs` (print usage updated; unknown flags still rejected and never forwarded), pass verbosity into `prepare_image`, and extend `crates/skybox-cli/tests/container_sessions.rs` with quiet success, verbose env/flag streaming, and failure log-replay tests. Verify with `cargo test -p skybox-cli --test container_sessions`.
+- [x] 3.1 Add `crates/skybox-cli/src/progress.rs` (capability gating, `Style`, render helpers, elapsed formatting, spinner, capture/replay/verbose `Reporter` with unit tests covering verbose/quiet success and failure result lines) and wire `images::prepare_image` to it so both modes render one concise `✔`/`✖` line per build/pull with elapsed time, and captured failures replay full captured Podman output before the existing error. Verify with `cargo test --workspace` unit tests.
+- [x] 3.2 Add `--verbose`/`-v` root launch flag parsing and `SKYBOX_VERBOSE` handling in `crates/skybox-cli/src/main.rs` (print usage updated; unknown flags still rejected and never forwarded), pass verbosity into `prepare_image`, and extend `crates/skybox-cli/tests/container_sessions.rs` with quiet success, verbose env/flag streaming, quiet and verbose failure log-replay/result-line tests. Verify with `cargo test -p skybox-cli --test container_sessions`.
 
 ## 4. Docs, OpenSpec, and verification
 

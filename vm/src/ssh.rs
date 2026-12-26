@@ -57,6 +57,15 @@ pub fn tail_lines(text: &str, max: usize) -> Vec<String> {
     lines
 }
 
+/// Keep the last non-empty probe stderr tail. An empty attempt must not erase
+/// useful earlier stderr (for example a connection-reset message).
+pub fn record_probe_stderr(last: &mut Vec<String>, stderr: &str, max: usize) {
+    let tail = tail_lines(stderr, max);
+    if !tail.is_empty() {
+        *last = tail;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +80,28 @@ mod tests {
         assert_eq!(tail_lines(text, 10).len(), 4);
         assert!(tail_lines(" \n\n", 3).is_empty());
         assert!(tail_lines(text, 0).is_empty());
+    }
+
+    #[test]
+    fn nonempty_probe_tail_replaces_earlier_lines_and_empty_keeps_them() {
+        let mut last = Vec::new();
+        record_probe_stderr(
+            &mut last,
+            "kex_exchange_identification: read: Connection reset by peer\n",
+            5,
+        );
+        assert_eq!(
+            last,
+            vec!["kex_exchange_identification: read: Connection reset by peer"]
+        );
+
+        record_probe_stderr(&mut last, "   \n\n", 5);
+        assert_eq!(
+            last,
+            vec!["kex_exchange_identification: read: Connection reset by peer"]
+        );
+
+        record_probe_stderr(&mut last, "new failure\nline 2\n", 1);
+        assert_eq!(last, vec!["line 2"]);
     }
 }

@@ -1104,6 +1104,10 @@ fn invalid_config_and_failed_image_build_leave_state_untouched() {
     let err = stderr(&output);
     assert!(err.contains("image build failed"), "{err}");
     assert!(
+        err.contains("✖ build failed for base profile `arch-1`"),
+        "concise failure line missing: {err}"
+    );
+    assert!(
         err.contains("Containerfile failed") && err.contains("STEP 1/1"),
         "full podman output must be replayed on failure: {err}"
     );
@@ -1469,7 +1473,27 @@ fn quiet_image_build_and_pull_output_collapse_and_verbose_replays_it() {
         err.contains("Successfully tagged"),
         "verbose output missing: {err}"
     );
-    assert!(err.contains("built image `default`"), "{err}");
+    assert!(
+        err.contains(&format!("✔ built image `default` ({default_tag})")),
+        "{err}"
+    );
+
+    // Verbose failures still render the concise result line before the
+    // streamed Podman output and existing diagnostic.
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let output = env.skybox_env(&project, &["--verbose"], &[("FAKE_PODMAN_FAIL_BUILD", "1")]);
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    let fail_mark = err
+        .find("✖ build failed for base profile `arch-1`")
+        .unwrap_or_else(|| panic!("concise verbose failure line missing: {err}"));
+    let diagnostic = err
+        .find("image build failed")
+        .unwrap_or_else(|| panic!("failure diagnostic missing: {err}"));
+    assert!(fail_mark < diagnostic, "{err}");
+    assert!(err.contains("STEP 1/1"), "{err}");
+    assert!(err.contains("Containerfile failed"), "{err}");
 
     // SKYBOX_VERBOSE enables the same for subcommands that cannot take --verbose.
     let env = FakeEnv::new();

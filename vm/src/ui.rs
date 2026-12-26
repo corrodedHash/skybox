@@ -22,7 +22,7 @@ macro_rules! warn {
 
 /// Terminal capabilities for one output stream.
 ///
-/// `color` and `live` are both disabled by a non-terminal stdout, `NO_COLOR`,
+/// `color` and `live` are both disabled by a non-terminal stream, `NO_COLOR`,
 /// or `TERM=dumb`; plain output never emits ANSI escapes, spinner frames, or
 /// carriage-return overwrites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,13 +31,13 @@ pub struct Caps {
     pub live: bool,
 }
 
-pub fn detect_caps<F>(stdout_tty: bool, env: F) -> Caps
+pub fn detect_caps<F>(tty: bool, env: F) -> Caps
 where
     F: Fn(&str) -> Option<String>,
 {
     let term_dumb = matches!(env("TERM").as_deref(), Some("dumb"));
     let no_color = env("NO_COLOR").is_some_and(|value| !value.is_empty());
-    let allowed = stdout_tty && !term_dumb && !no_color;
+    let allowed = tty && !term_dumb && !no_color;
     Caps {
         color: allowed,
         live: allowed,
@@ -177,29 +177,205 @@ struct Active {
     frame: usize,
 }
 
+/// Stream-aware line/spinner renderer.
+///
+/// stdout and stderr have independent capabilities. The spinner always lives on
+/// stdout; other lines clear and re-render it only when it is actually active,
+/// and stderr output never receives stdout's clear/color sequences.
+struct Renderer {
+    stdout: Caps,
+    stderr: Caps,
+    active: Mutex<Option<Active>>,
+}
+
+impl Renderer {
+    fn new(stdout: Caps, stderr: Caps) -> Self {
+        Self {
+            stdout,
+            stderr,
+            active: Mutex::new(None),
+        }
+    }
+
+    fn stdout_style(&self) -> Style {
+        Style {
+            color: self.stdout.color,
+        }
+    }
+
+    fn stderr_style(&self) -> Style {
+        Style {
+            color: self.stderr.color,
+        }
+    }
+
+    fn lock_active(&self) -> MutexGuard<'_, Option<Active>> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn render_active(&self, active: &Active) -> String {
+        render_live_line(
+            self.stdout_style(),
+            SPINNER[active.frame % SPINNER.len()],
+            &active.base,
+            active.sub.as_deref(),
+            active.note.as_deref(),
+            active.started.elapsed(),
+        )
+    }
+
+    fn active_for_output<'a>(&self, active: &'a Option<Active>) -> Option<&'a Active> {
+        if self.stdout.live {
+            active.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn update_active<W: Write>(&self, out: &mut W, update: impl FnOnce(&mut Active)) {
+        if !self.stdout.live {
+            return;
+        }
+        let mut active = self.lock_active();
+        if let Some(active) = active.as_mut() {
+            update(active);
+            let rendered = self.render_active(active);
+            let _ = write!(out, "\r\x1b[2K{rendered}");
+            let _ = out.flush();
+        }
+    }
+
+    fn begin<W: Write>(&self, base: String, sub: Option<String>, out: &mut W) {
+        if !self.stdout.live {
+            return;
+        }
+        let mut active = self.lock_active();
+        *active = Some(Active {
+            base,
+            sub,
+            note: None,
+            started: Instant::now(),
+            frame: 0,
+        });
+        if let Some(active) = active.as_ref() {
+            let rendered = self.render_active(active);
+            let _ = write!(out, "\r\x1b[2K{rendered}");
+            let _ = out.flush();
+        }
+    }
+
+    fn update_sub<W: Write>(&self, sub: Option<String>, out: &mut W) {
+        self.update_active(out, |active| active.sub = sub);
+    }
+
+    fn set_note<W: Write>(&self, note: Option<String>, out: &mut W) {
+        self.update_active(out, |active| active.note = note);
+    }
+
+    fn tick<W: Write>(&self, out: &mut W) {
+        self.update_active(out, |active| {
+            active.frame = active.frame.wrapping_add(1);
+        });
+    }
+
+    fn finish<W: Write>(&self, ok: bool, label: &str, elapsed: Duration, out: &mut W) {
+        let mut active = self.lock_active();
+        let had_active = active.take().is_some();
+        let line = render_result_line(self.stdout_style(), ok, label, elapsed);
+        if had_active {
+            let _ = writeln!(out, "\r\x1b[2K{line}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = out.flush();
+    }
+
+    fn emit_stdout_line<W: Write>(&self, line: &str, out: &mut W) {
+        let active = self.lock_active();
+        if let Some(active) = self.active_for_output(&active) {
+            let _ = write!(
+                out,
+                "\r\x1b[2K{line}\n\r\x1b[2K{}",
+                self.render_active(active)
+            );
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = out.flush();
+    }
+
+    fn emit_stderr_line<WOut: Write, WErr: Write>(
+        &self,
+        line: &str,
+        out: &mut WOut,
+        err: &mut WErr,
+    ) {
+        let active = self.lock_active();
+        if let Some(active) = self.active_for_output(&active) {
+            let _ = write!(out, "\r\x1b[2K");
+            let _ = writeln!(err, "{line}");
+            let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
+            let _ = out.flush();
+        } else {
+            let _ = writeln!(err, "{line}");
+        }
+        let _ = err.flush();
+    }
+
+    fn emit_raw_stdout<W: Write>(&self, text: &str, out: &mut W) {
+        let active = self.lock_active();
+        if let Some(active) = self.active_for_output(&active) {
+            let _ = write!(out, "\r\x1b[2K{text}");
+            if !text.ends_with('\n') {
+                let _ = writeln!(out);
+            }
+            let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
+        } else {
+            let _ = write!(out, "{text}");
+        }
+        let _ = out.flush();
+    }
+
+    fn emit_raw_stderr<WOut: Write, WErr: Write>(
+        &self,
+        text: &str,
+        out: &mut WOut,
+        err: &mut WErr,
+    ) {
+        let active = self.lock_active();
+        if let Some(active) = self.active_for_output(&active) {
+            let _ = write!(out, "\r\x1b[2K");
+            let _ = write!(err, "{text}");
+            if !text.ends_with('\n') {
+                let _ = writeln!(err);
+            }
+            let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
+            let _ = out.flush();
+        } else {
+            let _ = write!(err, "{text}");
+        }
+        let _ = err.flush();
+    }
+}
+
 struct Global {
     verbose: bool,
     show_details: bool,
-    caps: Caps,
-    active: Mutex<Option<Active>>,
+    renderer: Renderer,
     pending: Mutex<Vec<String>>,
 }
 
 impl Global {
     fn new(verbose: bool, dry_run: bool) -> Self {
-        let caps = detect_caps(io::stdout().is_terminal(), |name| std::env::var(name).ok());
+        let stdout_caps = detect_caps(io::stdout().is_terminal(), |name| std::env::var(name).ok());
+        let stderr_caps = detect_caps(io::stderr().is_terminal(), |name| std::env::var(name).ok());
         Self {
             verbose,
             show_details: verbose || dry_run,
-            caps,
-            active: Mutex::new(None),
+            renderer: Renderer::new(stdout_caps, stderr_caps),
             pending: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn style(&self) -> Style {
-        Style {
-            color: self.caps.color,
         }
     }
 }
@@ -217,26 +393,19 @@ pub fn configure(verbose: bool, dry_run: bool) {
 }
 
 pub fn green(text: &str) -> String {
-    global().style().green(text)
+    global().renderer.stdout_style().green(text)
 }
 
 pub fn yellow(text: &str) -> String {
-    global().style().yellow(text)
+    global().renderer.stdout_style().yellow(text)
 }
 
 pub fn cyan(text: &str) -> String {
-    global().style().cyan(text)
+    global().renderer.stdout_style().cyan(text)
 }
 
 pub fn bold(text: &str) -> String {
-    global().style().bold(text)
-}
-
-fn lock_active(global: &Global) -> MutexGuard<'_, Option<Active>> {
-    global
-        .active
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    global().renderer.stdout_style().bold(text)
 }
 
 fn lock_pending(global: &Global) -> MutexGuard<'_, Vec<String>> {
@@ -246,70 +415,47 @@ fn lock_pending(global: &Global) -> MutexGuard<'_, Vec<String>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn render_active(global: &Global, active: &Active) -> String {
-    render_live_line(
-        global.style(),
-        SPINNER[active.frame % SPINNER.len()],
-        &active.base,
-        active.sub.as_deref(),
-        active.note.as_deref(),
-        active.started.elapsed(),
-    )
-}
-
-fn stdout_text(text: &str) {
+fn write_stdout_line(line: &str) {
+    let global = global();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    global.renderer.emit_stdout_line(line, &mut out);
 }
 
-fn stderr_text(text: &str) {
+fn write_stderr_line(line: &str) {
+    let global = global();
+    let stdout = io::stdout();
     let stderr = io::stderr();
-    let mut out = stderr.lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    global.renderer.emit_stderr_line(line, &mut out, &mut err);
 }
 
-/// Emit a normal output line, clearing and re-rendering an active spinner line
-/// so a detail/status line printed mid-stage cannot corrupt it.
-fn emit_stdout_line(line: &str) {
+fn write_raw_stdout(text: &str) {
     let global = global();
-    if global.caps.live {
-        let active = lock_active(global);
-        let mut text = format!("\r\x1b[2K{line}\n");
-        if let Some(active) = active.as_ref() {
-            text.push_str("\r\x1b[2K");
-            text.push_str(&render_active(global, active));
-        }
-        stdout_text(&text);
-    } else {
-        println!("{line}");
-    }
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    global.renderer.emit_raw_stdout(text, &mut out);
 }
 
-fn emit_stderr_line(line: &str) {
+fn write_raw_stderr(text: &str) {
     let global = global();
-    if global.caps.live {
-        let active = lock_active(global);
-        stderr_text(&format!("\r\x1b[2K{line}\n"));
-        if let Some(active) = active.as_ref() {
-            stdout_text(&format!("\r\x1b[2K{}", render_active(global, active)));
-        }
-    } else {
-        eprintln!("{line}");
-    }
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    global.renderer.emit_raw_stderr(text, &mut out, &mut err);
 }
 
 pub fn say(args: std::fmt::Arguments) {
-    emit_stdout_line(&args.to_string());
+    write_stdout_line(&args.to_string());
 }
 
 pub fn detail(args: std::fmt::Arguments) {
     let line = format!("skybox vm:     {}", args);
     let global = global();
     if global.show_details {
-        emit_stdout_line(&global.style().dim(&line));
+        write_stdout_line(&global.renderer.stdout_style().dim(&line));
     } else {
         lock_pending(global).push(line);
     }
@@ -318,60 +464,32 @@ pub fn detail(args: std::fmt::Arguments) {
 pub fn warn(args: std::fmt::Arguments) {
     let global = global();
     let line = format!("skybox vm: warning: {}", args);
-    emit_stderr_line(&global.style().yellow(&line));
+    write_stderr_line(&global.renderer.stderr_style().yellow(&line));
 }
 
 pub fn error(args: std::fmt::Arguments) {
     let global = global();
     let line = format!("skybox vm: error: {}", args);
-    emit_stderr_line(&global.style().red(&line));
+    write_stderr_line(&global.renderer.stderr_style().red(&line));
 }
 
 /// Emit a plain prefixed diagnostic line on stderr, keeping any active spinner
 /// line intact.
 pub fn diagnostic(args: std::fmt::Arguments) {
-    emit_stderr_line(&format!("skybox vm: {}", args));
+    write_stderr_line(&format!("skybox vm: {}", args));
 }
 
 /// Emit raw stdout text (for example dry-run XML/config) without corrupting an
 /// active spinner line.
 pub fn raw(text: &str) {
-    let global = global();
-    if global.caps.live {
-        let active = lock_active(global);
-        let mut out = format!("\r\x1b[2K{text}");
-        if !text.ends_with('\n') {
-            out.push('\n');
-        }
-        if let Some(active) = active.as_ref() {
-            out.push_str("\r\x1b[2K");
-            out.push_str(&render_active(global, active));
-        }
-        stdout_text(&out);
-    } else {
-        print!("{text}");
-        let _ = io::stdout().flush();
-    }
+    write_raw_stdout(text);
 }
 
 /// Emit raw stderr text (for example captured command diagnostics) without
-/// corrupting an active spinner line.
+/// corrupting an active spinner line or leaking clear/color escapes into a
+/// redirected stderr stream.
 pub fn raw_stderr(text: &str) {
-    let global = global();
-    if global.caps.live {
-        let active = lock_active(global);
-        let mut out = format!("\r\x1b[2K{text}");
-        if !text.ends_with('\n') {
-            out.push('\n');
-        }
-        stderr_text(&out);
-        if let Some(active) = active.as_ref() {
-            stdout_text(&format!("\r\x1b[2K{}", render_active(global, active)));
-        }
-    } else {
-        eprint!("{text}");
-        let _ = io::stderr().flush();
-    }
+    write_raw_stderr(text);
 }
 
 fn clear_pending() {
@@ -385,7 +503,7 @@ fn flush_pending() {
         std::mem::take(&mut *pending)
     };
     for line in lines {
-        emit_stderr_line(&global.style().dim(&line));
+        write_stderr_line(&global.renderer.stderr_style().dim(&line));
     }
 }
 
@@ -393,66 +511,37 @@ fn flush_pending() {
 /// live spinner line. Plain output intentionally drops these transient notes.
 pub fn set_stage_note(note: Option<String>) {
     let global = global();
-    if !global.caps.live {
-        return;
-    }
-    let mut active = lock_active(global);
-    if let Some(active) = active.as_mut() {
-        active.note = note;
-        let rendered = render_active(global, active);
-        stdout_text(&format!("\r\x1b[2K{rendered}"));
-    }
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    global.renderer.set_note(note, &mut out);
 }
 
 fn begin_active(base: String, sub: Option<String>) {
     let global = global();
-    if !global.caps.live {
-        return;
-    }
-    let mut active = lock_active(global);
-    *active = Some(Active {
-        base,
-        sub,
-        note: None,
-        started: Instant::now(),
-        frame: 0,
-    });
-    let rendered = render_active(global, active.as_ref().expect("active set"));
-    stdout_text(&format!("\r\x1b[2K{rendered}"));
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    global.renderer.begin(base, sub, &mut out);
 }
 
 fn update_active_sub(sub: Option<String>) {
     let global = global();
-    if !global.caps.live {
-        return;
-    }
-    let mut active = lock_active(global);
-    if let Some(active) = active.as_mut() {
-        active.sub = sub;
-        let rendered = render_active(global, active);
-        stdout_text(&format!("\r\x1b[2K{rendered}"));
-    }
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    global.renderer.update_sub(sub, &mut out);
 }
 
 fn finish_active(ok: bool, label: &str, elapsed: Duration) {
     let global = global();
-    let line = render_result_line(global.style(), ok, label, elapsed);
-    if global.caps.live {
-        let mut active = lock_active(global);
-        *active = None;
-        stdout_text(&format!("\r\x1b[2K{line}\n"));
-    } else {
-        println!("{line}");
-    }
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    global.renderer.finish(ok, label, elapsed, &mut out);
 }
 
-fn spinner_tick(global: &Global) {
-    let mut active = lock_active(global);
-    if let Some(active) = active.as_mut() {
-        active.frame = active.frame.wrapping_add(1);
-        let rendered = render_active(global, active);
-        stdout_text(&format!("\r\x1b[2K{rendered}"));
-    }
+fn spinner_tick() {
+    let global = global();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    global.renderer.tick(&mut out);
 }
 
 struct SpinnerThread {
@@ -470,7 +559,7 @@ impl SpinnerThread {
                 if stop_thread.load(Ordering::Relaxed) {
                     break;
                 }
-                spinner_tick(global());
+                spinner_tick();
             }
         });
         Self {
@@ -518,7 +607,7 @@ pub fn run_stages<T>(ctx: &mut T, stages: &[Stage<T>]) -> Result<()> {
 fn run_one_stage<T>(ctx: &mut T, label: &str, run: fn(&mut T) -> Result<()>) -> Result<()> {
     clear_pending();
     let started = Instant::now();
-    let live = global().caps.live;
+    let live = global().renderer.stdout.live;
     let spinner = if live {
         begin_active(label.to_owned(), None);
         Some(SpinnerThread::start())
@@ -548,7 +637,7 @@ fn run_phase<T>(ctx: &mut T, phase: Phase, stages: &[Stage<T>]) -> Result<()> {
     clear_pending();
     let label = phase.label();
     let started = Instant::now();
-    let live = global().caps.live;
+    let live = global().renderer.stdout.live;
     let spinner = if live {
         begin_active(
             label.to_owned(),
@@ -596,6 +685,19 @@ mod tests {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    fn renderer(stdout: (bool, bool), stderr: (bool, bool)) -> Renderer {
+        Renderer::new(
+            Caps {
+                color: stdout.0,
+                live: stdout.1,
+            },
+            Caps {
+                color: stderr.0,
+                live: stderr.1,
+            },
+        )
     }
 
     #[test]
@@ -703,5 +805,113 @@ mod tests {
         ] {
             assert_eq!(text, "x");
         }
+    }
+
+    #[test]
+    fn non_spinner_stdout_lines_have_no_clear_sequences() {
+        let live = renderer((false, true), (false, true));
+        let mut out = Vec::new();
+        live.emit_stdout_line("skybox vm: plain", &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "skybox vm: plain\n");
+
+        let mut out = Vec::new();
+        live.finish(true, "prepare", Duration::from_millis(400), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, "✔ prepare 0.4s\n");
+        assert!(!text.contains('\r'));
+        assert!(!text.contains('\x1b'));
+
+        let plain = renderer((false, false), (false, false));
+        let mut out = Vec::new();
+        plain.begin("prepare".to_owned(), None, &mut out);
+        plain.emit_stdout_line("line", &mut out);
+        plain.finish(true, "prepare", Duration::from_millis(400), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "line\n✔ prepare 0.4s\n");
+    }
+
+    #[test]
+    fn stderr_color_and_clear_are_gated_per_stream() {
+        // stdout is a color terminal with an active spinner; stderr is redirected.
+        let r = renderer((true, true), (false, false));
+        assert!(r.stdout_style().color);
+        assert!(!r.stderr_style().color);
+        assert_eq!(r.stderr_style().yellow("warning"), "warning");
+
+        let mut out = Vec::new();
+        r.begin("prepare".to_owned(), Some("preflight".to_owned()), &mut out);
+        out.clear();
+        let mut err = Vec::new();
+        r.emit_stderr_line(
+            &r.stderr_style().yellow("skybox vm: warning: x"),
+            &mut out,
+            &mut err,
+        );
+        let stderr_text = String::from_utf8(err).unwrap();
+        assert_eq!(stderr_text, "skybox vm: warning: x\n");
+        assert!(!stderr_text.contains('\x1b'));
+        assert!(!stderr_text.contains('\r'));
+        let stdout_text = String::from_utf8(out).unwrap();
+        assert!(stdout_text.starts_with("\r\x1b[2K"));
+        assert!(stdout_text.contains("prepare"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        r.emit_raw_stderr("raw error line", &mut out, &mut err);
+        let stderr_text = String::from_utf8(err).unwrap();
+        assert_eq!(stderr_text, "raw error line\n");
+        assert!(!stderr_text.contains('\x1b'));
+        assert!(!stderr_text.contains('\r'));
+
+        // Conversely, redirected stdout does not disable stderr color.
+        let r = renderer((false, false), (true, true));
+        assert!(!r.stdout_style().color);
+        assert!(r.stderr_style().color);
+        assert!(r.stderr_style().red("err").contains("\x1b[31m"));
+    }
+
+    #[test]
+    fn spinner_clear_and_rerender_ordering_is_explicit() {
+        let r = renderer((false, true), (false, false));
+        let mut out = Vec::new();
+        r.begin(
+            "prepare".to_owned(),
+            Some("base image".to_owned()),
+            &mut out,
+        );
+        let initial = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(initial.starts_with("\r\x1b[2K⠋ prepare"), "{initial:?}");
+        assert!(initial.contains("· base image"), "{initial:?}");
+
+        r.emit_stdout_line("skybox vm: detail", &mut out);
+        let mid = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(
+            mid.starts_with("\r\x1b[2Kskybox vm: detail\n\r\x1b[2K"),
+            "{mid:?}"
+        );
+        assert!(mid.contains("prepare"), "{mid:?}");
+
+        let mut err = Vec::new();
+        r.emit_stderr_line("warning line", &mut out, &mut err);
+        assert_eq!(String::from_utf8(err).unwrap(), "warning line\n");
+        let stdout_text = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert_eq!(
+            stdout_text.matches("\r\x1b[2K").count(),
+            2,
+            "{stdout_text:?}"
+        );
+
+        r.finish(
+            false,
+            "prepare (failed at base image)",
+            Duration::from_millis(400),
+            &mut out,
+        );
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut out)).unwrap(),
+            "\r\x1b[2K✖ prepare (failed at base image) 0.4s\n"
+        );
+
+        r.emit_stdout_line("after", &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "after\n");
     }
 }

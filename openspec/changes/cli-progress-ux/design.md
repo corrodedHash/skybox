@@ -61,13 +61,17 @@ separate). Reopen if output grows into a richer interactive UI.
 ### 2. Global process UI config with buffered details
 
 `vm/src/ui.rs` keeps the process-wide verbose/dry-run/capability configuration
-and the active spinner line behind a mutex. `say!`/`detail!`/`warn!`/`error!`
-route through it; emitting a line while a spinner is active clears and
-re-renders the active line under the same lock. `detail!` prints immediately in
-verbose or dry-run mode and otherwise buffers per stage; the buffer is discarded
-on success and flushed to stderr on failure (`--verbose` or failure only).
-`set_stage_note` lets the SSH wait update an attempt/cloud-init note on the live
-line without printing extra lines.
+behind a `Renderer` that tracks the active spinner line behind a mutex. stdout
+and stderr each have independent terminal capabilities (`color`/`live`), so
+stderr color and clear sequences are gated by stderr's own capability and
+never leak into a redirected file; the spinner always lives on stdout.
+`say!`/`detail!`/`warn!`/`error!` route through it; emitting a line while a
+spinner is actually active clears and re-renders the active line under the same
+lock, and ordinary output when no spinner is active gets no clear sequences.
+`detail!` prints immediately in verbose or dry-run mode and otherwise buffers
+per stage; the buffer is discarded on success and flushed to stderr on failure
+(`--verbose` or failure only). `set_stage_note` lets the SSH wait update an
+attempt/cloud-init note on the live line without printing extra lines.
 
 Alternatives rejected: passing a UI context through every stage signature (large
 mechanical churn and dry-run helpers in `access.rs`/`exec.rs` would all need
@@ -94,14 +98,20 @@ phase table (one stage table remains the source of order and grouping).
 ### 4. Captured Podman output with replay-on-failure and explicit verbosity
 
 `skybox-cli/src/progress.rs` exposes a `Reporter` used by `prepare_image`.
-Quiet mode runs Podman with piped stdout/stderr, animates a spinner on stderr
-when interactive, prints one result line per build/pull, and on failure writes
-the captured bytes followed by the existing `skybox: image build failed for ...`
-(or pull) line and preserves its exit code. Verbose mode (`--verbose`/`-v` root
-flag or truthy `SKYBOX_VERBOSE`) runs Podman with inherited stdio and still
-prints the result line. The root flag parser keeps consuming only leading skybox
-flags; a `--verbose` after a positional/OpenCode flag is still rejected with the
-existing `skybox opencode` hint.
+Verbosity only selects whether Podman output is captured
+(`Command::output()`) or streamed live (inherited stdio). Both modes render the
+same concise result line per step: green `✔` with the label, tag/reference, and
+elapsed time on success, or red `✖` with the failure label and elapsed time on
+failure (a spinner overwrites the live line in interactive default mode). The
+success/failure outcomes share one diagnostic and exit-code path: a failure
+prints the concise `✖` line first, then—default mode only—replays the full
+captured stdout/stderr, then prints the existing `skybox: image build failed for
+...` (or pull) line and returns its exit code. Verbose mode (`--verbose`/`-v`
+root flag or truthy `SKYBOX_VERBOSE`) streams Podman output live and still
+renders the concise result line, including on failure, without captured replay.
+The root flag parser keeps consuming only leading skybox flags; a `--verbose`
+after a positional/OpenCode flag is still rejected with the existing `skybox
+opencode` hint.
 
 Alternatives rejected: always streaming Podman output and filtering lines with a
 regex (fragile across Podman versions/progress formats, still loses ordering on
@@ -115,13 +125,15 @@ and the env covers `skybox opencode ...`, which cannot take root flags).
 ### 5. Cloud-init and SSH probe diagnostics
 
 `vm/src/ssh.rs` gains `vm_ssh_output` capturing stdout/stderr with stdin null;
-`vm_ssh` and probes use it. `wait_for_ssh` stores the last non-empty stderr tail
-per attempt and reports at most five lines only when the deadline is reached,
-before the existing `ssh did not answer` warning, `diagnose_boot` output, and
-`boot failed; inspect ... --keep` error hint. The cloud-init wait runs
-`timeout 240 cloud-init status --wait` as argv without shell redirection so the
-exit status is meaningful; success logs a verbose detail, and failure warns with
-the last status line while still succeeding because the guest is usable.
+`vm_ssh` and probes use it. `wait_for_ssh` keeps the last non-empty stderr tail
+per attempt (an empty later probe does not erase earlier useful lines) and
+reports at most five lines only when the deadline is reached, before the
+existing `ssh did not answer` warning, `diagnose_boot` output, and `boot failed;
+inspect ... --keep` error hint. The cloud-init wait runs `timeout 240 cloud-init
+status --wait` as argv without shell redirection so the exit status is
+meaningful; success prints `skybox vm: cloud-init finished` in the default view
+as well as verbose mode, and failure warns with the last status line while still
+succeeding because the guest is usable.
 
 Alternatives rejected: silencing ssh completely (loses the only diagnostic for
 why a guest never answers); printing every failed probe (the noise complained
@@ -144,9 +156,11 @@ was created).
 ## Risks / Trade-offs
 
 - [Spinner thread writes to stdout/stderr from another thread] → All active-line
-  writes and line emission serialize on one mutex; the thread is only started
-  for live TTY output and is joined before the final result line. If output is
-  redirected mid-run this is still bounded to the configured mode.
+  writes and line emission serialize on the active-line mutex while holding the
+  stream writers; the thread is only started for live TTY stdout and is joined
+  before the final result line. stdout and stderr capability flags are detected
+  independently so redirected stderr never receives escapes or clear sequences.
+  If output is redirected mid-run this is still bounded to the configured mode.
 - [Buffered detail loss on success] → Intentional for reduced clutter; details
   remain available with `--verbose` and are flushed on failure. Dry-run always
   shows details so commands/XML stay visible.
