@@ -94,6 +94,34 @@ impl Paths {
         self.sessions_runtime_root().join(session_id)
     }
 
+    pub fn ephemeral_root(&self) -> PathBuf {
+        self.runtime_home.join("skybox/ephemeral")
+    }
+
+    pub fn ephemeral_dir(&self, ephemeral_id: &str) -> PathBuf {
+        self.ephemeral_root().join(ephemeral_id)
+    }
+
+    pub fn ephemeral_data_dir(&self, ephemeral_id: &str) -> PathBuf {
+        self.ephemeral_dir(ephemeral_id).join("data")
+    }
+
+    pub fn ephemeral_state_dir(&self, ephemeral_id: &str) -> PathBuf {
+        self.ephemeral_dir(ephemeral_id).join("state")
+    }
+
+    pub fn ephemeral_runtime_dir(&self, ephemeral_id: &str) -> PathBuf {
+        self.ephemeral_dir(ephemeral_id).join("runtime")
+    }
+
+    pub fn ephemeral_bootstrap_dir(&self, ephemeral_id: &str) -> PathBuf {
+        self.ephemeral_dir(ephemeral_id).join("bootstrap/opencode")
+    }
+
+    pub fn ephemeral_auth_file(&self, ephemeral_id: &str) -> PathBuf {
+        self.ephemeral_dir(ephemeral_id).join("auth.json")
+    }
+
     pub fn agent_dir(&self) -> PathBuf {
         self.data_home.join("skybox/agent")
     }
@@ -195,6 +223,11 @@ pub fn session_id(project: &Path) -> String {
 
 pub fn container_name(session_id: &str) -> String {
     format!("skybox-{session_id}")
+}
+
+/// Ephemeral session identity derived from the project's persistent session id.
+pub fn ephemeral_session_id(session_id: &str) -> String {
+    format!("e-{session_id}")
 }
 
 /// Canonicalize when the path exists, otherwise lexically normalize it.
@@ -364,6 +397,30 @@ mod tests {
             paths.session_runtime_dir("id"),
             PathBuf::from("/run/user/1234/skybox/sessions/id")
         );
+        assert_eq!(
+            paths.ephemeral_root(),
+            PathBuf::from("/run/user/1234/skybox/ephemeral")
+        );
+        assert_eq!(
+            paths.ephemeral_data_dir("e-app-id"),
+            PathBuf::from("/run/user/1234/skybox/ephemeral/e-app-id/data")
+        );
+        assert_eq!(
+            paths.ephemeral_state_dir("e-app-id"),
+            PathBuf::from("/run/user/1234/skybox/ephemeral/e-app-id/state")
+        );
+        assert_eq!(
+            paths.ephemeral_runtime_dir("e-app-id"),
+            PathBuf::from("/run/user/1234/skybox/ephemeral/e-app-id/runtime")
+        );
+        assert_eq!(
+            paths.ephemeral_bootstrap_dir("e-app-id"),
+            PathBuf::from("/run/user/1234/skybox/ephemeral/e-app-id/bootstrap/opencode")
+        );
+        assert_eq!(
+            paths.ephemeral_auth_file("e-app-id"),
+            PathBuf::from("/run/user/1234/skybox/ephemeral/e-app-id/auth.json")
+        );
     }
 
     #[test]
@@ -443,6 +500,7 @@ mod tests {
             paths.state_home.join("skybox/sessions/id"),
             paths.config_home.join("skybox"),
             paths.runtime_home.join("skybox/sessions/id"),
+            paths.runtime_home.join("skybox/ephemeral/e-id/data"),
             paths.data_home.join("skybox"),
         ] {
             let error = validate_project_path(&paths, &refused).unwrap_err();
@@ -452,6 +510,17 @@ mod tests {
             validate_project_path(&paths, Path::new("/does/not/exist")),
             Ok(())
         );
+    }
+
+    #[test]
+    fn ephemeral_identity_is_distinct_from_persistent_session_and_container() {
+        let persistent = "app-0123456789ab";
+        let ephemeral = ephemeral_session_id(persistent);
+        assert_eq!(ephemeral, "e-app-0123456789ab");
+        assert_ne!(ephemeral, persistent);
+        assert_eq!(container_name(&ephemeral), "skybox-e-app-0123456789ab");
+        assert_ne!(container_name(&ephemeral), container_name(persistent));
+        assert!(validate_session_id(&ephemeral));
     }
 
     #[test]

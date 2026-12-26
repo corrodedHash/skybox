@@ -11,7 +11,9 @@
 //!       "context": "/abs/images/rust"
 //!     },
 //!     "node": { "image": "docker.io/library/node:24-bookworm-slim" }
-//!   }
+//!   },
+//!   "network": "open",
+//!   "host_loopback_ports": [11434]
 //! }
 //! ```
 //!
@@ -29,11 +31,67 @@ use serde_json::Value;
 use crate::images::{self, ImageDefinition, BUILTIN_DEFAULT, BUILTIN_IMAGES};
 use crate::paths::{parse_absolute_path, Paths};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkMode {
+    Open,
+    HostOnly,
+}
+
+impl NetworkMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "open" => Ok(Self::Open),
+            "host-only" => Ok(Self::HostOnly),
+            other => Err(format!(
+                "unknown network mode `{other}` — use `open` or `host-only`"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::HostOnly => "host-only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkPolicy {
+    pub mode: NetworkMode,
+    pub host_loopback_ports: Vec<u16>,
+}
+
+impl Default for NetworkPolicy {
+    fn default() -> Self {
+        Self {
+            mode: NetworkMode::Open,
+            host_loopback_ports: Vec::new(),
+        }
+    }
+}
+
+pub fn parse_host_port_text(text: &str) -> Result<u16, String> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "invalid host port `{text}` — must be an integer in 1..=65535"
+        ));
+    }
+    let port: u32 = text
+        .parse()
+        .map_err(|_| format!("invalid host port `{text}` — must be an integer in 1..=65535"))?;
+    if port == 0 || port > u16::MAX as u32 {
+        return Err(format!("host port `{text}` is out of range 1..=65535"));
+    }
+    Ok(port as u16)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub default_image: String,
     pub projects: Vec<(PathBuf, String)>,
     pub images: BTreeMap<String, ImageDefinition>,
+    pub network: NetworkPolicy,
 }
 
 impl Default for Config {
@@ -42,11 +100,16 @@ impl Default for Config {
             default_image: BUILTIN_DEFAULT.to_owned(),
             projects: Vec::new(),
             images: BTreeMap::new(),
+            network: NetworkPolicy::default(),
         }
     }
 }
 
 impl Config {
+    pub fn network_policy(&self) -> NetworkPolicy {
+        self.network.clone()
+    }
+
     /// Load and validate the config file. A missing file means default config,
     /// but conventional image directories are still discovered.
     pub fn load(paths: &Paths) -> Result<Self, String> {
@@ -85,9 +148,44 @@ impl Config {
             return Err("expected a JSON object".to_owned());
         };
         for key in object.keys() {
-            if !matches!(key.as_str(), "default_image" | "projects" | "images") {
+            if !matches!(
+                key.as_str(),
+                "default_image" | "projects" | "images" | "network" | "host_loopback_ports"
+            ) {
                 return Err(format!("unknown field `{key}`"));
             }
+        }
+
+        let network_mode = match object.get("network") {
+            None | Some(Value::Null) => NetworkMode::Open,
+            Some(Value::String(value)) => NetworkMode::parse(value)?,
+            Some(_) => return Err("`network` must be a string (`open` or `host-only`)".to_owned()),
+        };
+
+        let mut host_loopback_ports = Vec::new();
+        match object.get("host_loopback_ports") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(entries)) => {
+                for entry in entries {
+                    let Some(number) = entry.as_i64() else {
+                        return Err(
+                            "`host_loopback_ports` entries must be integers between 1 and 65535"
+                                .to_owned(),
+                        );
+                    };
+                    if !(1..=65535).contains(&number) {
+                        return Err(format!(
+                            "host loopback port {number} is out of range 1..=65535"
+                        ));
+                    }
+                    let port = number as u16;
+                    if host_loopback_ports.contains(&port) {
+                        return Err(format!("duplicate host loopback port {port}"));
+                    }
+                    host_loopback_ports.push(port);
+                }
+            }
+            Some(_) => return Err("`host_loopback_ports` must be an array".to_owned()),
         }
 
         let mut images_map = BTreeMap::new();
@@ -144,6 +242,10 @@ impl Config {
             default_image,
             projects,
             images: images_map,
+            network: NetworkPolicy {
+                mode: network_mode,
+                host_loopback_ports,
+            },
         };
 
         config.validate_image_name(&config.default_image)?;
@@ -441,5 +543,55 @@ mod tests {
         assert!(Config::parse(r#"{"images":{"x":1}}"#)
             .unwrap_err()
             .contains("string reference or an object"));
+    }
+
+    #[test]
+    fn network_defaults_to_open_and_parses_host_only_with_unique_ports() {
+        let default = Config::parse("{}").unwrap();
+        assert_eq!(default.network, NetworkPolicy::default());
+        assert_eq!(default.network.mode, NetworkMode::Open);
+        assert!(default.network.host_loopback_ports.is_empty());
+
+        let config =
+            Config::parse(r#"{"network":"host-only","host_loopback_ports":[11434,8080]}"#).unwrap();
+        assert_eq!(config.network.mode, NetworkMode::HostOnly);
+        assert_eq!(config.network.host_loopback_ports, vec![11434, 8080]);
+
+        let explicit = Config::parse(r#"{"network":"open","host_loopback_ports":[]}"#).unwrap();
+        assert_eq!(explicit.network.mode, NetworkMode::Open);
+        assert!(explicit.network.host_loopback_ports.is_empty());
+    }
+
+    #[test]
+    fn invalid_network_modes_and_host_ports_are_rejected() {
+        let cases = [
+            (r#"{"network":"lan"}"#, "unknown network mode `lan`"),
+            (r#"{"network":true}"#, "must be a string"),
+            (r#"{"host_loopback_ports":"11434"}"#, "must be an array"),
+            (r#"{"host_loopback_ports":[0]}"#, "out of range"),
+            (r#"{"host_loopback_ports":[65536]}"#, "out of range"),
+            (r#"{"host_loopback_ports":[-1]}"#, "out of range"),
+            (r#"{"host_loopback_ports":[1.5]}"#, "integer"),
+            (r#"{"host_loopback_ports":["11434"]}"#, "integer"),
+            (
+                r#"{"network":"host-only","host_loopback_ports":[11434,11434]}"#,
+                "duplicate host loopback port 11434",
+            ),
+            (
+                r#"{"network":"host-only","extra":1}"#,
+                "unknown field `extra`",
+            ),
+        ];
+        for (text, needle) in cases {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(needle), "{text}: {error}");
+        }
+        for text in ["0", "65536", "abc", "1.5", ""] {
+            assert!(
+                parse_host_port_text(text).is_err(),
+                "{text:?} must be refused"
+            );
+        }
+        assert_eq!(parse_host_port_text("11434").unwrap(), 11434);
     }
 }

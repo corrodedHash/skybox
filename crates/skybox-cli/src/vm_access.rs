@@ -15,6 +15,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use crate::atomic::{write_atomic, AtomicWrite, AtomicWriteError};
+use crate::config::{NetworkMode, NetworkPolicy};
 use crate::paths::Paths;
 use crate::session;
 
@@ -55,6 +56,26 @@ pub fn network_arg_for_range(start: u16, max: u16) -> String {
 pub fn network_arg() -> String {
     let (start, max) = planned_port_range();
     network_arg_for_range(start, max)
+}
+
+/// Rootless pasta argument for an opt-in `host-only` network policy: IPv4
+/// only, outbound binds to host loopback, DNS/ICMP/UDP disabled, and only the
+/// explicitly listed host-loopback TCP ports forwarded. The VM SSH range is
+/// deliberately omitted because a VM guest has open egress.
+pub fn host_only_network_arg(ports: &[u16]) -> String {
+    let mut arg =
+        String::from("--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp");
+    for port in ports {
+        arg.push_str(&format!(",-T,{port}"));
+    }
+    arg
+}
+
+pub fn network_arg_for_policy(policy: &NetworkPolicy) -> String {
+    match policy.mode {
+        NetworkMode::Open => network_arg(),
+        NetworkMode::HostOnly => host_only_network_arg(&policy.host_loopback_ports),
+    }
 }
 
 fn strip_managed(text: &str) -> String {
@@ -252,6 +273,35 @@ mod tests {
         assert_eq!(arg, "--network=pasta:-T,4097-4197");
         assert!(!arg.contains("--map-host-loopback"));
         assert!(!arg.contains("--network=host"));
+    }
+
+    #[test]
+    fn host_only_network_argument_restricts_egress_and_forwards_only_listed_ports() {
+        let arg = host_only_network_arg(&[11434, 8080]);
+        assert_eq!(
+            arg,
+            "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434,-T,8080"
+        );
+        assert!(!arg.contains("4097-4197"));
+        assert!(!arg.contains("--network=host"));
+        assert!(!arg.contains("--map-host-loopback"));
+        assert!(!arg.contains("--map-gw"));
+        assert_eq!(
+            host_only_network_arg(&[]),
+            "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp"
+        );
+    }
+
+    #[test]
+    fn policy_selector_keeps_open_behavior_and_uses_host_only_rules() {
+        let open = network_arg_for_policy(&NetworkPolicy::default());
+        assert_eq!(open, network_arg());
+        assert!(open.starts_with("--network=pasta:-T,"));
+        let host_only = network_arg_for_policy(&NetworkPolicy {
+            mode: NetworkMode::HostOnly,
+            host_loopback_ports: vec![11434],
+        });
+        assert_eq!(host_only, host_only_network_arg(&[11434]));
     }
 
     #[test]

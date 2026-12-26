@@ -71,14 +71,30 @@ change's design says otherwise).
   containing `home/` (`$HOME`, histories, caches, user-local installs) and
   `worktrees/`. No synthetic `/workspace`, coding root, root-owned mount
   targets, or basename target hashing. → D3/D5/D13 superseded
+- `skybox --ephemeral` is an opt-in runtime-only exception to the persistent
+  session roots: data (`home/`, `worktrees/`), state, and runtime live under
+  `$XDG_RUNTIME_DIR/skybox/ephemeral/e-<session-id>/` with container name
+  `skybox-e-<session-id>`; it writes no persistent record/list entry, keeps the
+  same path-identical data + read-only `/run/skybox` mount model, reuses shared
+  `config/opencode/` read-only when present, never mounts/changes persistent
+  shared auth, uses fresh runtime auth/bootstrap config, cleans up on exit and
+  stale residue on the next ephemeral launch, refuses `--bridge` before
+  image/state work, and treats explicit `--image` as per-run only.
 - Session identity is `<sanitized-basename>-<sha256(canonical realpath)[:12]>`;
   one persistent logical session per canonical project directory; container name
   `skybox-<session-id>`; labels `skybox.managed=true`, `skybox.session`,
   `skybox.image`, `skybox.image_ref`, `skybox.config`, `skybox.project`;
   stopped/killed/removed containers preserve state and are
-  started/reused/recreated (including when the effective image tag or mount/env
-  configuration changes); deletion is explicit only, with no automatic GC. → D19
-  narrowed
+  started/reused/recreated (including when the effective image tag, network
+  policy, or mount/env configuration changes); deletion is explicit only, with
+  no automatic GC. → D19 narrowed
+- Container egress is open by default (`--network=pasta:-T,<vm-range>`
+  unchanged). Opt-in `network: "host-only"` (config or `--network` with
+  repeatable `--host-port`, validated before image/state work and included in
+  the container fingerprint) emits only rootless pasta
+  `--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp` plus per-port `-T` and
+  no VM SSH range; it is a network-namespace boundary, not a host-service
+  firewall, and adds no egress/HTTP/TLS dependency to `skybox-cli`. → D14
 - `skybox` refuses to export protected host paths (root, `$HOME`, system
   directories, ancestors of the home/XDG roots, or paths inside the skybox
   data/state/config/runtime trees), so the container mount list cannot be
@@ -132,14 +148,15 @@ change's design says otherwise).
   otherwise a one-off container with a known project's session
   home/project/session/runtime mounts and exports descriptor or, outside a
   known project, only shared config/auth mounts with `HOME=/home/agent`.
-- `skybox list` reports known sessions (project, session id, image, state);
+- `skybox list` reports known persistent sessions (project, session id, image,
+  state) and never ephemeral runs;
   `skybox unmount [project|id]` removes container+bridge and keeps state;
   `skybox session delete [project|id]` removes container+bridge+data/state/runtime
   without touching the project tree or other sessions; targets resolve
   cwd/subdirectory/id/project path/unambiguous basename; unknown/ambiguous
   targets refuse non-zero without changes.
 - Images are resolved from `$XDG_CONFIG_HOME/skybox/config.json` (`default_image`,
-  `projects`, `images`) plus strict directory discovery under
+  `projects`, `images`, `network`, `host_loopback_ports`) plus strict directory discovery under
   `$XDG_CONFIG_HOME/skybox/images/<name>/Containerfile` (directory is context;
   duplicate/conflicting or stray entries refused); validate before state
   changes; precedence is session override (`--image`, stored in the record and
@@ -193,10 +210,10 @@ change's design says otherwise).
   vm …` dispatch to `skybox-vm` is unchanged. The session container is the SSH
   client: `skybox vm up`/`down` stage a per-session snapshot under that
   session's runtime `vm/` directory and refresh existing sessions, the session
-  home includes `/run/skybox/vm/config`, and session containers map only the
-  configured VM loopback port range with rootless pasta `-T`; the host
-  `~/.ssh/config` is never written and the guest port stays on host loopback.
-  → D8, D15, D18 adapted
+  home includes `/run/skybox/vm/config`, and `open`-mode session containers map
+  only the configured VM loopback port range with rootless pasta `-T` (opt-in
+  `host-only` deliberately omits the VM range); the host `~/.ssh/config` is
+  never written and the guest port stays on host loopback. → D8, D15, D18 adapted
 - The libvirt domain keeps a `<video>` device. libvirt launches with
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11
@@ -233,6 +250,10 @@ NixOS module must not add system services, accounts, or groups.
 - **Docs change nothing.** `README.md`, `AGENTS.md`, `openspec/` and `.agents/`
   are not in `source=()`, so a commit touching only them needs no revision at
   all.
+- **Ephemeral/network work carries no packaging revision.** The pure CLI/config
+  ephemeral-session and host-only-network work touches only Rust code, tests,
+  and docs; keep `packaging/`, `flake.nix`, `nix/`, the product version, and
+  `pkgrel` untouched for it.
 
 ## Where things go
 

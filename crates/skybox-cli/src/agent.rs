@@ -47,43 +47,63 @@ impl AgentLayer {
     pub fn initialize(&self) -> Result<(), String> {
         ensure_private_dir(&self.dir)?;
         ensure_private_dir(&self.dir.join("config"))?;
-        ensure_private_dir(&self.config_dir)?;
         ensure_private_dir(&self.dir.join("opencode"))?;
-        ensure_private_dir(&self.config_dir)?;
-
-        let opencode_json = self.config_dir.join("opencode.json");
-        let default_config = json!({
-            "mcp": {
-                "servers": {
-                    "skybox": {
-                        "type": "local",
-                        "command": [CONTAINER_MCP_PATH]
-                    }
-                }
-            }
-        });
-        let mut config_text = serde_json::to_string_pretty(&default_config)
-            .map_err(|error| format!("could not encode default opencode.json: {error}"))?;
-        config_text.push('\n');
-        ensure_private_file(&opencode_json, &config_text)?;
-
-        ensure_private_file(
-            &self.agents_md,
-            "# Global agent instructions\n\n\
-             Edit this file on the host; it is mounted read-only into every skybox session.\n",
-        )?;
+        ensure_default_config_files(&self.config_dir)?;
         ensure_private_file(&self.auth_file, "{}\n")?;
 
         // Reject symlinked files even when they already exist.
-        for path in [&opencode_json, &self.agents_md, &self.auth_file] {
-            let metadata = fs::symlink_metadata(path)
-                .map_err(|error| format!("could not stat {}: {error}", path.display()))?;
-            if metadata.file_type().is_symlink() {
-                return Err(format!("{} must not be a symlink", path.display()));
-            }
+        for path in [
+            &self.config_dir.join("opencode.json"),
+            &self.agents_md,
+            &self.auth_file,
+        ] {
+            ensure_not_symlink(path)?;
         }
         Ok(())
     }
+}
+
+/// Write the default OpenCode config and global `AGENTS.md` into `config_dir`
+/// if missing. Used for the persistent shared layer and ephemeral bootstrap
+/// configs under the runtime directory.
+pub fn ensure_default_config_files(config_dir: &Path) -> Result<(), String> {
+    ensure_private_dir(config_dir)?;
+
+    let opencode_json = config_dir.join("opencode.json");
+    let default_config = json!({
+        "mcp": {
+            "servers": {
+                "skybox": {
+                    "type": "local",
+                    "command": [CONTAINER_MCP_PATH]
+                }
+            }
+        }
+    });
+    let mut config_text = serde_json::to_string_pretty(&default_config)
+        .map_err(|error| format!("could not encode default opencode.json: {error}"))?;
+    config_text.push('\n');
+    ensure_private_file(&opencode_json, &config_text)?;
+
+    let agents_md = config_dir.join("AGENTS.md");
+    ensure_private_file(
+        &agents_md,
+        "# Global agent instructions\n\n\
+         Edit this file on the host; it is mounted read-only into every skybox session.\n",
+    )?;
+    for path in [&opencode_json, &agents_md] {
+        ensure_not_symlink(path)?;
+    }
+    Ok(())
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("could not stat {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("{} must not be a symlink", path.display()));
+    }
+    Ok(())
 }
 
 /// Descriptor entry for a path-identical exported project (kept for callers
@@ -179,6 +199,26 @@ mod tests {
         symlink(&elsewhere, &layer.auth_file).unwrap();
         let error = layer.initialize().unwrap_err();
         assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn ephemeral_bootstrap_config_writes_only_the_requested_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let bootstrap = temp.path().join("run/ephemeral/id/bootstrap/opencode");
+        ensure_default_config_files(&bootstrap).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(bootstrap.join("opencode.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["mcp"]["servers"]["skybox"]["command"][0],
+            CONTAINER_MCP_PATH
+        );
+        assert!(bootstrap.join("AGENTS.md").is_file());
+        assert!(!temp.path().join("run/ephemeral/id/auth.json").exists());
+        assert!(!temp
+            .path()
+            .join("run/ephemeral/id/bootstrap/opencode/auth.json")
+            .exists());
     }
 
     #[test]

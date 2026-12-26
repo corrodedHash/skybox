@@ -182,6 +182,7 @@ case "$1" in
     pwd > "$state/last-exec.cwd"
     ps -o pgid= -p "$PPID" | tr -d ' ' > "$state/last-exec.parent.pgid"
     ps -o pgid= -p "$$" | tr -d ' ' > "$state/last-exec.child.pgid"
+    if [ -n "${FAKE_PODMAN_EXEC_EXIT:-}" ]; then exit "$FAKE_PODMAN_EXEC_EXIT"; fi
     exit 0
     ;;
   *)
@@ -412,6 +413,13 @@ exit 0
     fn record(&self, project: &Path) -> serde_json::Value {
         let (_, _, state, _) = self.session_dirs(project);
         serde_json::from_str(&fs::read_to_string(state.join("record.json")).unwrap()).unwrap()
+    }
+
+    fn ephemeral(&self, project: &Path) -> (String, PathBuf) {
+        let (session_id, _, _, _) = self.session_dirs(project);
+        let ephemeral_id = format!("e-{session_id}");
+        let run_dir = self.runtime.join("skybox/ephemeral").join(&ephemeral_id);
+        (ephemeral_id, run_dir)
     }
 }
 
@@ -2027,4 +2035,649 @@ fn preflight_failures_are_actionable_and_refuse_before_state() {
     let error = stderr(&output);
     assert!(error.contains("cannot clone"), "{error}");
     assert!(error.contains("podman system migrate"), "{error}");
+}
+
+fn write_skybox_config(env: &FakeEnv, text: &str) {
+    let path = env.config.join("skybox/config.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn network_arg_of(args: &[String]) -> String {
+    let mut network: Vec<&String> = args
+        .iter()
+        .filter(|arg| arg.starts_with("--network="))
+        .collect();
+    assert_eq!(network.len(), 1, "expected one network argument: {args:?}");
+    network.pop().unwrap().clone()
+}
+
+#[test]
+fn network_policy_host_only_argv_recreation_and_cli_overrides() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    assert_ok(&env.skybox(&project, &[]));
+    let (id, data_dir, _, _) = env.session_dirs(&project);
+    let marker = data_dir.join("home/history");
+    fs::write(&marker, "keep").unwrap();
+
+    let invocations = env.podman_invocations();
+    let first = run_invocation(&invocations, true).expect("first persistent run");
+    assert_eq!(network_arg_of(first), "--network=pasta:-T,4097-4197");
+
+    write_skybox_config(
+        &env,
+        r#"{"network":"host-only","host_loopback_ports":[11434]}"#,
+    );
+    assert_ok(&env.skybox(&project, &[]));
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(
+        runs.len(),
+        2,
+        "network policy change must recreate container"
+    );
+    assert!(invocations.iter().any(|args| {
+        args.first().map(String::as_str) == Some("rm") && args.contains(&format!("skybox-{id}"))
+    }));
+    assert_eq!(
+        network_arg_of(runs[1]),
+        "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434"
+    );
+    assert!(!runs[1].iter().any(|arg| arg.contains("4097-4197")));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+
+    write_skybox_config(
+        &env,
+        r#"{"network":"host-only","host_loopback_ports":[11434,8080]}"#,
+    );
+    assert_ok(&env.skybox(&project, &[]));
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(runs.len(), 3, "host port change must recreate container");
+    assert_eq!(
+        network_arg_of(runs[2]),
+        "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434,-T,8080"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+
+    // CLI --host-port replaces the configured port list for that launch.
+    assert_ok(&env.skybox(&project, &["--host-port", "9000"]));
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(runs.len(), 4);
+    let network = network_arg_of(runs[3]);
+    assert!(network.ends_with("-T,9000"), "{network}");
+    assert!(!network.contains("-T,11434"), "{network}");
+    assert!(!network.contains("-T,8080"), "{network}");
+
+    // CLI --network open overrides the configured mode for one launch.
+    assert_ok(&env.skybox(&project, &["--network", "open"]));
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(runs.len(), 5);
+    assert_eq!(network_arg_of(runs[4]), "--network=pasta:-T,4097-4197");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+}
+
+#[test]
+fn invalid_network_config_and_flags_refuse_before_image_or_state_work() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (_, data_dir, state_dir, _) = env.session_dirs(&project);
+    let invalid_configs = [
+        (r#"{"network":"lan"}"#, "unknown network mode"),
+        (r#"{"host_loopback_ports":[0]}"#, "out of range"),
+        (r#"{"host_loopback_ports":[65536]}"#, "out of range"),
+        (
+            r#"{"network":"host-only","host_loopback_ports":[11434,11434]}"#,
+            "duplicate host loopback port",
+        ),
+        (r#"{"host_loopback_ports":["11434"]}"#, "integers"),
+        (
+            r#"{"network":"host-only","bogus":1}"#,
+            "unknown field `bogus`",
+        ),
+    ];
+    for (text, needle) in invalid_configs {
+        write_skybox_config(&env, text);
+        let output = env.skybox(&project, &[]);
+        assert!(!output.status.success(), "{text}");
+        assert!(
+            stderr(&output).contains(needle),
+            "{text}: {}",
+            stderr(&output)
+        );
+        assert!(
+            env.podman_invocations().is_empty(),
+            "{text}: {:?}",
+            env.podman_invocations()
+        );
+        assert!(!data_dir.exists());
+        assert!(!state_dir.exists());
+    }
+
+    fs::remove_file(env.config.join("skybox/config.json")).unwrap();
+    let cases: &[&[&str]] = &[
+        &["--network", "lan"],
+        &["--network", ""],
+        &["--host-port", "0"],
+        &["--host-port", "65536"],
+        &["--host-port", "abc"],
+        &["--host-port", "1.5"],
+        &["--host-port", "11434"],
+        &["--network", "open", "--host-port", "11434"],
+        &["--host-port"],
+    ];
+    for args in cases {
+        let output = env.skybox(&project, args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(env.podman_invocations().is_empty(), "{args:?}");
+        assert!(!data_dir.exists(), "{args:?}");
+        assert!(!state_dir.exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn config_command_sets_gets_unsets_network_without_session_side_effects() {
+    let env = FakeEnv::new();
+    let project = env.project("config-network-app");
+    let config_path = env.config.join("skybox/config.json");
+
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "--global", "network"])).trim(),
+        "open"
+    );
+    assert!(!config_path.exists());
+
+    assert_ok(&env.skybox(
+        &project,
+        &["config", "set", "--global", "network", "host-only"],
+    ));
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(document["network"], "host-only");
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "--global", "network"])).trim(),
+        "host-only"
+    );
+    assert!(env.podman_invocations().is_empty());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+
+    let before = fs::read(&config_path).unwrap();
+    let invalid = env.skybox(&project, &["config", "set", "--global", "network", "lan"]);
+    assert!(!invalid.status.success());
+    assert!(
+        stderr(&invalid).contains("unknown network mode `lan`"),
+        "{}",
+        stderr(&invalid)
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+
+    assert_ok(&env.skybox(&project, &["config", "unset", "--global", "network"]));
+    let document: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert!(document.get("network").is_none());
+    assert_eq!(
+        assert_ok(&env.skybox(&project, &["config", "get", "--global", "network"])).trim(),
+        "open"
+    );
+
+    let before = fs::read(&config_path).unwrap();
+    let missing = env.skybox(&project, &["config", "unset", "--global", "network"]);
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("no explicit global network mode"),
+        "{}",
+        stderr(&missing)
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+    assert!(env.podman_invocations().is_empty());
+}
+
+#[test]
+fn opencode_one_off_uses_host_only_policy_and_running_exec_inherits_it() {
+    let env = FakeEnv::new();
+    let standalone = env.project("standalone");
+    let app = env.project("app");
+    write_skybox_config(
+        &env,
+        r#"{"network":"host-only","host_loopback_ports":[11434]}"#,
+    );
+
+    assert_ok(&env.skybox(&standalone, &["opencode", "--help"]));
+    let invocations = env.podman_invocations();
+    let one_offs = run_invocations(&invocations, false);
+    assert_eq!(one_offs.len(), 1);
+    assert_eq!(
+        network_arg_of(one_offs[0]),
+        "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434"
+    );
+
+    assert_ok(&env.skybox(&app, &[]));
+    let (id, data_dir, _, _) = env.session_dirs(&app);
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        network_arg_of(runs[0]),
+        "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434"
+    );
+
+    let before_one_offs = run_invocations(&env.podman_invocations(), false).len();
+    assert_ok(&env.skybox(&app, &["opencode", "auth", "list"]));
+    let invocations = env.podman_invocations();
+    assert_eq!(
+        run_invocations(&invocations, false).len(),
+        before_one_offs,
+        "running session exec must not create a new one-off container"
+    );
+    let exec = invocations
+        .iter()
+        .find(|args| {
+            args.first().map(String::as_str) == Some("exec") && args.iter().any(|arg| arg == "auth")
+        })
+        .expect("opencode exec into running restricted container");
+    assert_eq!(
+        exec,
+        &vec![
+            "exec".to_owned(),
+            "--interactive".to_owned(),
+            "--workdir".to_owned(),
+            app.display().to_string(),
+            format!("skybox-{id}"),
+            "opencode".to_owned(),
+            "auth".to_owned(),
+            "list".to_owned(),
+        ]
+    );
+
+    // A stopped session falls back to a one-off container using the configured
+    // host-only policy and the session state mounts.
+    let container = env.fake.join("containers").join(format!("skybox-{id}"));
+    fs::write(container.join("running"), "false\n").unwrap();
+    assert_ok(&env.skybox(&app, &["opencode", "mcp", "list"]));
+    let invocations = env.podman_invocations();
+    let one_offs = run_invocations(&invocations, false);
+    assert_eq!(one_offs.len(), before_one_offs + 1);
+    let run = one_offs.last().unwrap();
+    assert_eq!(
+        network_arg_of(run),
+        "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434"
+    );
+    let volumes = value_after(run, "--volume");
+    let data_s = data_dir.display().to_string();
+    assert!(volumes.contains(&format!("{data_s}:{data_s}:rw").as_str()));
+}
+
+#[test]
+fn ephemeral_launch_uses_runtime_paths_mounts_and_cleans_up_on_exit() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (id, persistent_data, persistent_state, _) = env.session_dirs(&project);
+    let (eid, run_dir) = env.ephemeral(&project);
+    let data_dir = run_dir.join("data");
+    let home = data_dir.join("home");
+    let runtime_dir = run_dir.join("runtime");
+
+    assert_ok(&env.skybox(&project, &["--ephemeral"]));
+
+    let invocations = env.podman_invocations();
+    let run = run_invocation(&invocations, true).expect("ephemeral container run");
+    assert_eq!(
+        value_after(run, "--name"),
+        vec![format!("skybox-{eid}").as_str()]
+    );
+    assert!(value_after(run, "--label").contains(&format!("skybox.session={eid}").as_str()));
+    let volumes = value_after(run, "--volume");
+    let project_s = project.display().to_string();
+    let data_s = data_dir.display().to_string();
+    assert!(volumes.contains(&format!("{project_s}:{project_s}:rw").as_str()));
+    assert!(volumes.contains(&format!("{data_s}:{data_s}:rw").as_str()));
+    assert!(volumes.contains(&format!("{}:/run/skybox:ro", runtime_dir.display()).as_str()));
+    assert!(volumes.contains(
+        &format!(
+            "{}:{}/.config/opencode:ro",
+            run_dir.join("bootstrap/opencode").display(),
+            home.display()
+        )
+        .as_str()
+    ));
+    assert!(volumes.contains(
+        &format!(
+            "{}:{}/.local/share/opencode/auth.json:rw",
+            run_dir.join("auth.json").display(),
+            home.display()
+        )
+        .as_str()
+    ));
+    let persistent_data_s = persistent_data.display().to_string();
+    let persistent_state_s = persistent_state.display().to_string();
+    for volume in &volumes {
+        assert!(!volume.contains(&persistent_data_s), "{volume}");
+        assert!(!volume.contains(&persistent_state_s), "{volume}");
+    }
+    let envs = value_after(run, "--env");
+    assert!(envs.contains(&format!("HOME={}", home.display()).as_str()));
+    assert!(envs.contains(&format!("PWD={project_s}").as_str()));
+
+    assert!(
+        !run_dir.exists(),
+        "ephemeral run dir must be deleted on exit"
+    );
+    assert!(!env
+        .fake
+        .join("containers")
+        .join(format!("skybox-{eid}"))
+        .exists());
+    assert!(!env
+        .fake
+        .join("containers")
+        .join(format!("skybox-{id}"))
+        .exists());
+    assert!(invocations.iter().any(|args| {
+        args.first().map(String::as_str) == Some("rm") && args.contains(&format!("skybox-{eid}"))
+    }));
+    assert!(!persistent_data.exists());
+    assert!(!persistent_state.exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(
+        !env.agent.exists(),
+        "ephemeral bootstrap must not create the persistent shared agent layer"
+    );
+    assert_eq!(session::list_count(&env.state), 0);
+    let list = assert_ok(&env.skybox(&project, &["list"]));
+    assert!(list.contains("no sessions"), "{list}");
+    let unmount = env.skybox(&project, &["unmount"]);
+    assert!(!unmount.status.success());
+    assert!(
+        stderr(&unmount).contains("no skybox session"),
+        "{}",
+        stderr(&unmount)
+    );
+    let delete = env.skybox(&project, &["session", "delete"]);
+    assert!(!delete.status.success());
+    assert!(
+        stderr(&delete).contains("no skybox session"),
+        "{}",
+        stderr(&delete)
+    );
+}
+
+#[test]
+fn ephemeral_refuses_bridge_before_image_or_state_work() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (_, run_dir) = env.ephemeral(&project);
+
+    let output = env.skybox(&project, &["--ephemeral", "--bridge"]);
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(error.contains("--ephemeral"), "{error}");
+    assert!(error.contains("--bridge"), "{error}");
+    assert!(env.podman_invocations().is_empty());
+    assert!(!run_dir.exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(!env.agent.exists());
+    assert!(env.invocations("setsid.log").is_empty());
+}
+
+#[test]
+fn ephemeral_runs_honor_the_effective_network_policy() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    write_skybox_config(
+        &env,
+        r#"{"network":"host-only","host_loopback_ports":[11434]}"#,
+    );
+    assert_ok(&env.skybox(&project, &["--ephemeral"]));
+    let invocations = env.podman_invocations();
+    let run = run_invocation(&invocations, true).expect("ephemeral run");
+    assert_eq!(
+        network_arg_of(run),
+        "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434"
+    );
+    assert!(!run.iter().any(|arg| arg.contains("4097-4197")));
+    assert!(!env.data.join("skybox/sessions").exists());
+    assert!(!env.state.join("skybox/sessions").exists());
+}
+
+#[test]
+fn ephemeral_shared_config_is_read_only_and_persistent_auth_is_not_mounted() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let shared_config = env.agent.join("config/opencode");
+    fs::create_dir_all(&shared_config).unwrap();
+    fs::write(
+        shared_config.join("opencode.json"),
+        r#"{"provider":{"ollama":{"options":{"baseURL":"http://127.0.0.1:11434/v1"}}}}"#,
+    )
+    .unwrap();
+    fs::write(shared_config.join("AGENTS.md"), "global rules\n").unwrap();
+    let shared_auth = env.agent.join("opencode/auth.json");
+    fs::create_dir_all(shared_auth.parent().unwrap()).unwrap();
+    fs::write(&shared_auth, "{\"token\":\"persistent-secret\"}\n").unwrap();
+    let agent_before = snapshot_tree(&env.agent);
+    let (eid, run_dir) = env.ephemeral(&project);
+    let home = run_dir.join("data/home");
+
+    assert_ok(&env.skybox(&project, &["--ephemeral"]));
+    let invocations = env.podman_invocations();
+    let run = run_invocation(&invocations, true).expect("ephemeral run");
+    let volumes = value_after(run, "--volume");
+    assert!(volumes.contains(
+        &format!(
+            "{}:{}/.config/opencode:ro",
+            shared_config.display(),
+            home.display()
+        )
+        .as_str()
+    ));
+    assert!(volumes.contains(
+        &format!(
+            "{}:{}/.local/share/opencode/auth.json:rw",
+            run_dir.join("auth.json").display(),
+            home.display()
+        )
+        .as_str()
+    ));
+    for arg in run {
+        assert!(
+            !arg.contains(&shared_auth.display().to_string()),
+            "persistent shared auth must not be mounted or passed: {arg}"
+        );
+    }
+    assert_eq!(snapshot_tree(&env.agent), agent_before);
+    assert!(shared_auth.is_file());
+    assert!(!run_dir.exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(!env
+        .fake
+        .join("containers")
+        .join(format!("skybox-{eid}"))
+        .exists());
+}
+
+#[test]
+fn ephemeral_cleanup_runs_on_chat_error_and_stale_residue_is_replaced() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (eid, run_dir) = env.ephemeral(&project);
+    let output = env.skybox_env(
+        &project,
+        &["--ephemeral"],
+        &[("FAKE_PODMAN_EXEC_EXIT", "7")],
+    );
+    assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+    assert!(!run_dir.exists());
+    assert!(!env
+        .fake
+        .join("containers")
+        .join(format!("skybox-{eid}"))
+        .exists());
+    assert!(env.podman_invocations().iter().any(|args| {
+        args.first().map(String::as_str) == Some("rm") && args.contains(&format!("skybox-{eid}"))
+    }));
+    assert!(!env.data.join("skybox/sessions").exists());
+    assert!(!env.state.join("skybox/sessions").exists());
+    assert!(!env.agent.exists());
+
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (eid, run_dir) = env.ephemeral(&project);
+    let container = env.fake.join("containers").join(format!("skybox-{eid}"));
+    let name = format!("skybox-{eid}");
+    let plant_stale = || {
+        fs::create_dir_all(&container).unwrap();
+        fs::write(container.join("running"), "true\n").unwrap();
+        fs::write(container.join("session"), &eid).unwrap();
+        fs::create_dir_all(run_dir.join("data/home")).unwrap();
+        fs::write(run_dir.join("data/home/stale-marker"), "old").unwrap();
+    };
+
+    plant_stale();
+    let failed = env.skybox_env(
+        &project,
+        &["--ephemeral"],
+        &[("FAKE_PODMAN_FAIL_BUILD", "1")],
+    );
+    assert!(!failed.status.success());
+    assert!(
+        !run_dir.exists(),
+        "stale ephemeral runtime directory must be removed before image work"
+    );
+    assert!(!container.exists());
+    assert!(env
+        .podman_invocations()
+        .iter()
+        .any(|args| { args.first().map(String::as_str) == Some("rm") && args.contains(&name) }));
+
+    plant_stale();
+    assert_ok(&env.skybox(&project, &["--ephemeral"]));
+    assert!(!run_dir.exists());
+    assert!(!container.exists());
+    let invocations = env.podman_invocations();
+    let rm_index = invocations
+        .iter()
+        .position(|args| args.first().map(String::as_str) == Some("rm") && args.contains(&name))
+        .expect("stale container removal");
+    let run_index = invocations
+        .iter()
+        .position(|args| {
+            args.first().map(String::as_str) == Some("run")
+                && args.iter().any(|arg| arg == "--detach")
+                && args.contains(&name)
+        })
+        .expect("fresh ephemeral container run");
+    assert!(
+        rm_index < run_index,
+        "stale container must be removed before starting the fresh run"
+    );
+    assert!(
+        invocations
+            .iter()
+            .filter(|args| args.first().map(String::as_str) == Some("rm") && args.contains(&name))
+            .count()
+            >= 2,
+        "cleanup must also remove the fresh container after exit"
+    );
+}
+
+#[test]
+fn ephemeral_explicit_image_is_non_sticky_and_leaves_persistent_record_untouched() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    discovered_image(&env, "rust");
+    assert_ok(&env.skybox(&project, &[]));
+    let (id, data_dir, state_dir, _) = env.session_dirs(&project);
+    let marker = data_dir.join("home/history");
+    fs::write(&marker, "keep").unwrap();
+    let record_path = state_dir.join("record.json");
+    let record_before = fs::read(&record_path).unwrap();
+    let container_dir = env.fake.join("containers").join(format!("skybox-{id}"));
+    let container_before = snapshot_tree(&container_dir);
+    let (eid, _) = env.ephemeral(&project);
+
+    assert_ok(&env.skybox(&project, &["--ephemeral", "--image", "rust"]));
+    assert_eq!(fs::read(&record_path).unwrap(), record_before);
+    assert_eq!(snapshot_tree(&container_dir), container_before);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        value_after(runs[1], "--name"),
+        vec![format!("skybox-{eid}").as_str()]
+    );
+    assert!(runs[1]
+        .iter()
+        .any(|arg| arg.starts_with("localhost/skybox/rust:")));
+    assert!(value_after(runs[1], "--label").contains(&"skybox.image=rust".to_owned().as_str()));
+    assert!(!env
+        .fake
+        .join("containers")
+        .join(format!("skybox-{eid}"))
+        .exists());
+
+    assert_ok(&env.skybox(&project, &[]));
+    assert_eq!(run_invocations(&env.podman_invocations(), true).len(), 2);
+    assert_eq!(fs::read(&record_path).unwrap(), record_before);
+
+    let fresh = FakeEnv::new();
+    discovered_image(&fresh, "rust");
+    let fresh_project = fresh.project("app");
+    assert_ok(&fresh.skybox(&fresh_project, &["--ephemeral", "--image", "rust"]));
+    let (_, fresh_data, fresh_state, _) = fresh.session_dirs(&fresh_project);
+    assert!(!fresh_data.exists());
+    assert!(!fresh_state.exists());
+    assert!(!fresh.agent.exists());
+    let invocations = fresh.podman_invocations();
+    let run = run_invocation(&invocations, true).expect("ephemeral run");
+    assert!(run
+        .iter()
+        .any(|arg| arg.starts_with("localhost/skybox/rust:")));
+}
+
+#[test]
+fn ephemeral_coexists_with_persistent_session_and_stays_out_of_list() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    assert_ok(&env.skybox(&project, &[]));
+    let (id, data_dir, state_dir, runtime_dir) = env.session_dirs(&project);
+    let marker = data_dir.join("home/history");
+    fs::write(&marker, "persistent").unwrap();
+    let record_path = state_dir.join("record.json");
+    let record_before = fs::read(&record_path).unwrap();
+    let container_dir = env.fake.join("containers").join(format!("skybox-{id}"));
+    let container_before = snapshot_tree(&container_dir);
+    let (eid, run_dir) = env.ephemeral(&project);
+
+    assert_ok(&env.skybox(&project, &["--ephemeral"]));
+    assert_eq!(fs::read(&record_path).unwrap(), record_before);
+    assert_eq!(snapshot_tree(&container_dir), container_before);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "persistent");
+    assert!(data_dir.exists());
+    assert!(state_dir.exists());
+    assert!(runtime_dir.exists());
+    assert!(!run_dir.exists());
+    assert!(!env
+        .fake
+        .join("containers")
+        .join(format!("skybox-{eid}"))
+        .exists());
+    let invocations = env.podman_invocations();
+    assert!(!invocations.iter().any(|args| {
+        args.first().map(String::as_str) == Some("rm") && args.contains(&format!("skybox-{id}"))
+    }));
+    assert!(invocations.iter().any(|args| {
+        args.first().map(String::as_str) == Some("rm") && args.contains(&format!("skybox-{eid}"))
+    }));
+    let list = assert_ok(&env.skybox(&project, &["list"]));
+    assert!(list.contains(&id), "{list}");
+    assert!(!list.contains(&eid), "{list}");
+    assert_eq!(session::list_count(&env.state), 1);
 }
