@@ -85,12 +85,11 @@ change's design says otherwise).
   widened into host home, credentials, toolchains, or host-only state by
   running in the wrong directory.
 - The shared agent layer is `$XDG_DATA_HOME/skybox/agent/`:
-  `config/opencode/` (writable at `<session-home>/.config/opencode`),
-  `opencode/auth.json` (writable at
-  `<session-home>/.local/share/opencode/auth.json`), and
-  `config/opencode/AGENTS.md` (mounted read-only at
-  `<session-home>/.config/opencode/AGENTS.md`); histories/caches/user-local
-  installs stay per-session and project `AGENTS.md` stays in the project tree.
+  `config/opencode/` (mounted read-only at `<session-home>/.config/opencode`,
+  including global `AGENTS.md`; edit on the host) and `opencode/auth.json`
+  (writable at `<session-home>/.local/share/opencode/auth.json`); histories/
+  caches/user-local installs stay per-session and project `AGENTS.md` stays in
+  the project tree.
 - Host-only session state is `$XDG_STATE_HOME/skybox/sessions/<session-id>/`
   (`record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`,
   `bridge.pid`) and must never be mounted, not even a parent directory. Only the
@@ -132,8 +131,7 @@ change's design says otherwise).
   container via `podman exec --interactive [--tty] --workdir <path>` (or
   otherwise a one-off container with a known project's session
   home/project/session/runtime mounts and exports descriptor or, outside a
-  known project, only shared config/auth/global `AGENTS.md` mounts with
-  `HOME=/home/agent`.
+  known project, only shared config/auth mounts with `HOME=/home/agent`.
 - `skybox list` reports known sessions (project, session id, image, state);
   `skybox unmount [project|id]` removes container+bridge and keeps state;
   `skybox session delete [project|id]` removes container+bridge+data/state/runtime
