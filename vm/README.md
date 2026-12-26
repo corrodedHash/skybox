@@ -132,9 +132,11 @@ diagnostics. Cloud-init completion or failure is reported after ssh comes up.
 `up` ends with a colored summary (run, domain, alias, ssh/rsync/stop/list
 commands) and prints no "ready" line on `--dry-run`. On a non-terminal, with
 `NO_COLOR` set, or with `TERM=dumb`, output is plain: no ANSI color, no spinner
-animation, and no carriage-return overwrites. The failing stage is still named in
-the concise red error output, and detail lines are printed on failure or with
-`--verbose`.
+animation, and no carriage-return overwrites. When a phase needs an interactive
+prompt (the `sudo` password prompt), the live spinner line is cleared and paused
+until the prompt exits, then resumed so the prompt and input stay visible. The
+failing stage is still named in the concise red error output, and detail lines
+are printed on failure or with `--verbose`.
 
 ## List them
 

@@ -137,8 +137,11 @@ pub fn warm_sudo(cfg: &Config) -> Result<()> {
     if !cfg.sudo {
         return Ok(());
     }
-    // Inherit the terminal: the password prompt must be visible. Every later
-    // privileged call can then use captured/piped stdio without hiding it.
+    // Inherit the terminal: the password prompt must be visible. Pause and
+    // clear any live spinner first so it cannot erase the prompt or typed
+    // input, then resume it once sudo exits. Every later privileged call can
+    // then use captured/piped stdio without hiding a prompt.
+    let _live = crate::ui::suspend_live();
     let status = Command::new("sudo").arg("-v").status().context("sudo -v")?;
     if !status.success() {
         bail!("sudo is not usable");
