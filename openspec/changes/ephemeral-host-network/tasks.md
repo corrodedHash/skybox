@@ -29,6 +29,10 @@
 
 ## 5. Live rootless Podman/pasta verification
 
+> Note: this container environment has no rootless Podman/pasta host, so tasks
+> 5.1–5.3 remain unverified. `host-only` is gated by a fail-closed preflight
+> capability check on the installed `pasta` helper until verified live.
+
 - [ ] 5.1 On a real rootless Podman host, verify `host-only` with `--host-port 11434`: Ollama on host `127.0.0.1:11434` is reachable at container `http://127.0.0.1:11434`, an unlisted host-loopback port is not reachable through the forwarded path, and off-host TCP/UDP/ICMP/DNS attempts fail (including DNS queries). If the installed pasta cannot satisfy this, record the failure and make `host-only` fail closed with a diagnostic.
 - [ ] 5.2 On a real rootless Podman host, verify a persistent container recreates once when switching `open` <-> `host-only` while preserving session state, and verify `open` mode still maps the VM SSH range while `host-only` does not.
 - [ ] 5.3 On a real rootless Podman host, verify `skybox --ephemeral` creates no persistent XDG session/agent files, mounts a fresh empty auth file without touching persistent shared auth, removes the container and runtime directories on exit, and preserves a persistent session for the same project.

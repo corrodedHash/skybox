@@ -79,7 +79,11 @@ change's design says otherwise).
   `config/opencode/` read-only when present, never mounts/changes persistent
   shared auth, uses fresh runtime auth/bootstrap config, cleans up on exit and
   stale residue on the next ephemeral launch, refuses `--bridge` before
-  image/state work, and treats explicit `--image` as per-run only.
+  image/state work, and treats explicit `--image` as per-run only. Only one
+  ephemeral run per project is supported: the deterministic slot is replaced by
+  a new launch, and a per-run ownership token (runtime file + container label)
+  ensures an older exiting run never removes a newer run's container or runtime
+  directory; container removal happens before runtime-directory deletion.
 - Session identity is `<sanitized-basename>-<sha256(canonical realpath)[:12]>`;
   one persistent logical session per canonical project directory; container name
   `skybox-<session-id>`; labels `skybox.managed=true`, `skybox.session`,
@@ -91,10 +95,14 @@ change's design says otherwise).
 - Container egress is open by default (`--network=pasta:-T,<vm-range>`
   unchanged). Opt-in `network: "host-only"` (config or `--network` with
   repeatable `--host-port`, validated before image/state work and included in
-  the container fingerprint) emits only rootless pasta
+  the container fingerprint as one canonical `NetworkPolicy` in `network.rs`)
+  emits only rootless pasta
   `--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp` plus per-port `-T` and
-  no VM SSH range; it is a network-namespace boundary, not a host-service
-  firewall, and adds no egress/HTTP/TLS dependency to `skybox-cli`. → D14
+  no VM SSH range; it is gated by a fail-closed pasta option capability
+  preflight before image/state/container work, still requires live rootless
+  Podman/pasta verification, is a network-namespace boundary rather than a
+  host-service firewall, and adds no egress/HTTP/TLS dependency to `skybox-cli`.
+  → D14
 - `skybox` refuses to export protected host paths (root, `$HOME`, system
   directories, ancestors of the home/XDG roots, or paths inside the skybox
   data/state/config/runtime trees), so the container mount list cannot be
@@ -250,10 +258,6 @@ NixOS module must not add system services, accounts, or groups.
 - **Docs change nothing.** `README.md`, `AGENTS.md`, `openspec/` and `.agents/`
   are not in `source=()`, so a commit touching only them needs no revision at
   all.
-- **Ephemeral/network work carries no packaging revision.** The pure CLI/config
-  ephemeral-session and host-only-network work touches only Rust code, tests,
-  and docs; keep `packaging/`, `flake.nix`, `nix/`, the product version, and
-  `pkgrel` untouched for it.
 
 ## Where things go
 

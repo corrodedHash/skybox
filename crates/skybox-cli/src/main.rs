@@ -15,8 +15,10 @@ mod bridge;
 mod config;
 mod config_cli;
 mod config_store;
+mod ephemeral;
 mod images;
 mod install;
+mod network;
 mod paths;
 mod podman;
 mod preflight;
@@ -29,13 +31,11 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use agent::{ensure_default_config_files, AgentLayer};
-use config::{parse_host_port_text, Config, NetworkMode, NetworkPolicy};
+use agent::AgentLayer;
+use config::Config;
 use images::PreparedImage;
-use paths::{
-    canonical_project, container_name, ephemeral_session_id, session_id, validate_project_path,
-    Paths,
-};
+use network::NetworkPolicy;
+use paths::{canonical_project, session_id, validate_project_path, Paths};
 use podman::{ContainerSpec, SharedLayer};
 use session::{BridgeState, SessionRecord};
 use skybox_types::session::{exports_descriptor, ExportEntry};
@@ -202,47 +202,6 @@ fn parse_flags(args: &mut Vec<OsString>) -> Result<Flags, String> {
         }
     }
     Ok(flags)
-}
-
-fn resolve_network_policy(config: &Config, flags: &Flags) -> Result<NetworkPolicy, String> {
-    let mode = match &flags.network {
-        None => config.network.mode,
-        Some(value) => match value.to_str() {
-            Some(text) if !text.is_empty() => NetworkMode::parse(text)?,
-            _ => return Err("`--network` requires a UTF-8 mode (`open` or `host-only`)".to_owned()),
-        },
-    };
-    let explicit_ports = !flags.host_ports.is_empty();
-    let mut ports = Vec::new();
-    if explicit_ports {
-        for value in &flags.host_ports {
-            let Some(text) = value.to_str() else {
-                return Err("`--host-port` requires a UTF-8 integer port".to_owned());
-            };
-            let port = parse_host_port_text(text)?;
-            if ports.contains(&port) {
-                return Err(format!("duplicate `--host-port` value `{port}`"));
-            }
-            ports.push(port);
-        }
-    } else {
-        ports = config.network.host_loopback_ports.clone();
-    }
-    if mode == NetworkMode::Open {
-        if explicit_ports {
-            return Err(
-                "`--host-port` requires `host-only` network mode (effective mode is `open`)"
-                    .to_owned(),
-            );
-        }
-        // Host-loopback ports only affect host-only; keep the open policy
-        // canonical so the default container fingerprint/argv stays unchanged.
-        ports.clear();
-    }
-    Ok(NetworkPolicy {
-        mode,
-        host_loopback_ports: ports,
-    })
 }
 
 fn print_usage() {
@@ -605,15 +564,7 @@ fn ensure_session_directories(
     let home = data_dir.join("home");
     session::ensure_private_dir(&data_dir)?;
     session::ensure_private_dir(&data_dir.join("worktrees"))?;
-    session::ensure_private_dir(&home)?;
-    // Mount targets inside the path-identical session home; the actual shared
-    // config/auth mounts hide these placeholders.
-    session::ensure_private_dir(&home.join(".config"))?;
-    session::ensure_private_dir(&home.join(".config/opencode"))?;
-    session::ensure_private_dir(&home.join(".local"))?;
-    session::ensure_private_dir(&home.join(".local/share"))?;
-    session::ensure_private_dir(&home.join(".local/share/opencode"))?;
-    session::ensure_private_file(&home.join(".local/share/opencode/auth.json"), "")?;
+    session::ensure_session_home(&home)?;
     // Include the session's staged VM SSH config in the sandbox home only;
     // the human's host ~/.ssh is never read or written.
     vm_access::ensure_session_ssh_config(&home)?;
@@ -685,91 +636,9 @@ fn session_spec(
         mcp_binary: mcp_binary.to_path_buf(),
         runtime_dir: Some(runtime_dir),
         network: network.clone(),
-        network_arg: vm_access::network_arg_for_policy(network),
+        ephemeral_token: None,
         exports_descriptor: descriptor_for(record),
     }
-}
-
-fn ensure_ephemeral_directories(
-    paths: &Paths,
-    ephemeral_id: &str,
-) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let run_dir = paths.ephemeral_dir(ephemeral_id);
-    let data_dir = paths.ephemeral_data_dir(ephemeral_id);
-    let home = data_dir.join("home");
-    let state_dir = paths.ephemeral_state_dir(ephemeral_id);
-    let runtime_dir = paths.ephemeral_runtime_dir(ephemeral_id);
-
-    session::ensure_private_dir(&paths.runtime_home)?;
-    session::ensure_private_dir(&paths.runtime_home.join("skybox"))?;
-    session::ensure_private_dir(&paths.ephemeral_root())?;
-    session::ensure_private_dir(&run_dir)?;
-    session::ensure_private_dir(&data_dir)?;
-    session::ensure_private_dir(&data_dir.join("worktrees"))?;
-    session::ensure_private_dir(&home)?;
-    session::ensure_private_dir(&home.join(".config"))?;
-    session::ensure_private_dir(&home.join(".config/opencode"))?;
-    session::ensure_private_dir(&home.join(".local"))?;
-    session::ensure_private_dir(&home.join(".local/share"))?;
-    session::ensure_private_dir(&home.join(".local/share/opencode"))?;
-    session::ensure_private_file(&home.join(".local/share/opencode/auth.json"), "")?;
-    vm_access::ensure_session_ssh_config(&home)?;
-    session::ensure_private_dir(&state_dir)?;
-    session::ensure_private_dir(&runtime_dir)?;
-    vm_access::stage_runtime_snapshot(paths, &runtime_dir)?;
-    Ok((data_dir, home, runtime_dir))
-}
-
-fn ephemeral_shared_layer(paths: &Paths, ephemeral_id: &str) -> Result<SharedLayer, String> {
-    let persistent_layer = AgentLayer::for_paths(paths);
-    let config_dir = match std::fs::symlink_metadata(&persistent_layer.config_dir) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "{} must not be a symlink",
-                    persistent_layer.config_dir.display()
-                ));
-            }
-            if !metadata.is_dir() {
-                return Err(format!(
-                    "{} is not a directory",
-                    persistent_layer.config_dir.display()
-                ));
-            }
-            persistent_layer.config_dir.clone()
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let bootstrap = paths.ephemeral_bootstrap_dir(ephemeral_id);
-            ensure_default_config_files(&bootstrap)?;
-            bootstrap
-        }
-        Err(error) => {
-            return Err(format!(
-                "could not stat {}: {error}",
-                persistent_layer.config_dir.display()
-            ))
-        }
-    };
-    let auth_file = paths.ephemeral_auth_file(ephemeral_id);
-    session::ensure_private_file(&auth_file, "{}\n")?;
-    Ok(SharedLayer {
-        config_dir,
-        auth_file,
-    })
-}
-
-fn remove_ephemeral_residue(
-    podman: &Path,
-    paths: &Paths,
-    ephemeral_id: &str,
-) -> Result<(), String> {
-    let container = container_name(ephemeral_id);
-    let container_result = podman::remove_container(podman, &container).map_err(|code| {
-        format!("could not remove ephemeral container `{container}` (exit {code})")
-    });
-    let dir_result = session::remove_dir_leaf(&paths.ephemeral_dir(ephemeral_id));
-    container_result?;
-    dir_result
 }
 
 fn ignore_terminal_interrupts() {
@@ -836,10 +705,18 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         eprintln!("skybox: {error}");
         1
     })?;
-    let network = resolve_network_policy(&config, flags).map_err(|error| {
-        eprintln!("skybox: {error}");
-        2
-    })?;
+    let network =
+        NetworkPolicy::resolve(&config.network, flags.network.as_deref(), &flags.host_ports)
+            .map_err(|error| {
+                eprintln!("skybox: {error}");
+                2
+            })?;
+    if network.is_host_only() {
+        preflight::host_only_network_preflight().map_err(|error| {
+            eprintln!("skybox: {error}");
+            1
+        })?;
+    }
     let cwd = current_directory()?;
     let project = canonical_project(&cwd).map_err(|error| {
         eprintln!("skybox: {error}");
@@ -851,15 +728,15 @@ fn launch(flags: &Flags) -> Result<(), i32> {
     })?;
     let session_id = session_id(&project);
     if flags.ephemeral {
-        return launch_ephemeral(
-            flags,
-            &paths,
-            &config,
-            &project,
-            &session_id,
-            &flag_image,
-            &network,
-        );
+        return ephemeral::launch(ephemeral::LaunchRequest {
+            paths: &paths,
+            config: &config,
+            project: &project,
+            session_id: &session_id,
+            image_override: &flag_image,
+            network: &network,
+            verbose: flags.verbose,
+        });
     }
     let state_dir = paths.session_state_dir(&session_id);
     let existing = session::read_record(&state_dir).map_err(|error| {
@@ -983,115 +860,6 @@ fn launch(flags: &Flags) -> Result<(), i32> {
     run_chat(&podman, &record.container_name)
 }
 
-fn launch_ephemeral(
-    flags: &Flags,
-    paths: &Paths,
-    config: &Config,
-    project: &Path,
-    session_id: &str,
-    flag_image: &Option<String>,
-    network: &NetworkPolicy,
-) -> Result<(), i32> {
-    let ephemeral_id = ephemeral_session_id(session_id);
-    let effective_image = match flag_image {
-        Some(name) => {
-            config.validate_image_name(name).map_err(|error| {
-                eprintln!("skybox: {error}");
-                1
-            })?;
-            name.clone()
-        }
-        None => config.resolve_name(None, project).map_err(|error| {
-            eprintln!("skybox: {error}");
-            1
-        })?,
-    };
-
-    preflight::preflight().map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    let podman = podman_for_state_commands()?;
-    let version = env!("CARGO_PKG_VERSION");
-    let images_dir = images::images_dir();
-    let mcp_binary = podman::skybox_mcp_binary().map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-
-    // A previous interrupted ephemeral run leaves a deterministic container
-    // and runtime directory; remove both before preparing a fresh run.
-    remove_ephemeral_residue(&podman, paths, &ephemeral_id).map_err(|error| {
-        eprintln!("skybox: {error}");
-        1
-    })?;
-    let prepared_image = images::prepare_image(
-        &podman,
-        config,
-        &effective_image,
-        &images_dir,
-        version,
-        flags.verbose,
-    )?;
-
-    let setup = (|| -> Result<ContainerSpec, i32> {
-        let (data_dir, home, runtime_dir) = ensure_ephemeral_directories(paths, &ephemeral_id)
-            .map_err(|error| {
-                eprintln!("skybox: {error}");
-                1
-            })?;
-        let shared = ephemeral_shared_layer(paths, &ephemeral_id).map_err(|error| {
-            eprintln!("skybox: {error}");
-            1
-        })?;
-        let record = SessionRecord::new(&ephemeral_id, project, flag_image.clone());
-        Ok(ContainerSpec {
-            container_name: Some(record.container_name.clone()),
-            session_id: Some(record.session_id.clone()),
-            image_name: effective_image.clone(),
-            image: prepared_image.clone(),
-            project: Some(project.to_path_buf()),
-            session_dir: Some(data_dir.clone()),
-            home,
-            workdir: project.to_path_buf(),
-            shared,
-            mcp_binary: mcp_binary.clone(),
-            runtime_dir: Some(runtime_dir),
-            network: network.clone(),
-            network_arg: vm_access::network_arg_for_policy(network),
-            exports_descriptor: descriptor_for(&record),
-        })
-    })();
-    let spec = match setup {
-        Ok(spec) => spec,
-        Err(code) => {
-            if let Err(error) = remove_ephemeral_residue(&podman, paths, &ephemeral_id) {
-                eprintln!("skybox: {error}");
-            }
-            return Err(code);
-        }
-    };
-
-    let container = container_name(&ephemeral_id);
-    let result = (|| -> Result<(), i32> {
-        podman::ensure_container(&podman, &spec)?;
-        run_chat(&podman, &container)
-    })();
-    let cleanup = remove_ephemeral_residue(&podman, paths, &ephemeral_id);
-    match (result, cleanup) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(error)) => {
-            eprintln!("skybox: {error}");
-            Err(1)
-        }
-        (Err(code), Ok(())) => Err(code),
-        (Err(code), Err(error)) => {
-            eprintln!("skybox: {error}");
-            Err(code)
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Explicit agent-side OpenCode CLI
 // ---------------------------------------------------------------------------
@@ -1118,7 +886,10 @@ fn known_session<'a>(records: &'a [SessionRecord], path: &Path) -> Option<&'a Se
 fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     use std::os::unix::process::CommandExt;
     let (paths, config) = load_paths_and_config()?;
-    let network = config.network_policy();
+    let network = NetworkPolicy::resolve(&config.network, None, &[]).map_err(|error| {
+        eprintln!("skybox: {error}");
+        1
+    })?;
     let cwd = current_directory()?;
     let project = canonical_project(&cwd).map_err(|error| {
         eprintln!("skybox: {error}");
@@ -1217,6 +988,13 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         }
     }
 
+    if network.is_host_only() {
+        preflight::host_only_network_preflight().map_err(|error| {
+            eprintln!("skybox: {error}");
+            1
+        })?;
+    }
+
     let prepared_image = images::prepare_image(
         &podman,
         &config,
@@ -1259,7 +1037,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                 mcp_binary: mcp_binary.clone(),
                 runtime_dir: Some(runtime_dir),
                 network: network.clone(),
-                network_arg: vm_access::network_arg_for_policy(&network),
+                ephemeral_token: None,
                 exports_descriptor: descriptor_for(&record),
             }
         }
@@ -1276,7 +1054,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             mcp_binary,
             runtime_dir: None,
             network: network.clone(),
-            network_arg: vm_access::network_arg_for_policy(&network),
+            ephemeral_token: None,
             exports_descriptor: exports_descriptor(&[]).to_string(),
         },
     };
@@ -1391,52 +1169,60 @@ mod tests {
     }
 
     #[test]
-    fn resolve_network_policy_validates_overrides_and_defaults() {
+    fn flags_resolve_through_the_canonical_network_policy() {
+        use crate::network::NetworkMode;
+
         let default_config = Config::default();
-        let mut flags = Flags::default();
+        let resolve = |config: &Config, flags: &Flags| {
+            NetworkPolicy::resolve(&config.network, flags.network.as_deref(), &flags.host_ports)
+        };
+        let flags = Flags::default();
         assert_eq!(
-            resolve_network_policy(&default_config, &flags).unwrap(),
+            resolve(&default_config, &flags).unwrap(),
             NetworkPolicy::default()
         );
 
-        flags.network = Some(OsString::from("host-only"));
-        flags.host_ports = vec![OsString::from("11434"), OsString::from("8080")];
-        let policy = resolve_network_policy(&default_config, &flags).unwrap();
-        assert_eq!(policy.mode, NetworkMode::HostOnly);
-        assert_eq!(policy.host_loopback_ports, vec![11434, 8080]);
+        let flags = Flags {
+            network: Some(OsString::from("host-only")),
+            host_ports: vec![OsString::from("11434"), OsString::from("8080")],
+            ..Flags::default()
+        };
+        let policy = resolve(&default_config, &flags).unwrap();
+        assert_eq!(policy.mode(), NetworkMode::HostOnly);
+        assert_eq!(policy.host_loopback_ports(), &[11434, 8080]);
 
         // --host-port replaces configured ports, while an omitted flag keeps
         // configured ports when host-only is configured.
         let config =
             Config::parse(r#"{"network":"host-only","host_loopback_ports":[11434, 11435]}"#)
                 .unwrap();
-        let mut flags = Flags::default();
         assert_eq!(
-            resolve_network_policy(&config, &flags)
+            resolve(&config, &Flags::default())
                 .unwrap()
-                .host_loopback_ports,
-            vec![11434, 11435]
+                .host_loopback_ports(),
+            &[11434, 11435]
         );
-        flags.host_ports = vec![OsString::from("9999")];
+        let flags = Flags {
+            host_ports: vec![OsString::from("9999")],
+            ..Flags::default()
+        };
         assert_eq!(
-            resolve_network_policy(&config, &flags)
-                .unwrap()
-                .host_loopback_ports,
-            vec![9999]
+            resolve(&config, &flags).unwrap().host_loopback_ports(),
+            &[9999]
         );
 
         // Open canonicalizes away configured host ports and refuses explicit
         // --host-port.
         let open_config =
             Config::parse(r#"{"network":"open","host_loopback_ports":[11434]}"#).unwrap();
-        let policy = resolve_network_policy(&open_config, &Flags::default()).unwrap();
-        assert_eq!(policy.mode, NetworkMode::Open);
-        assert!(policy.host_loopback_ports.is_empty());
+        let policy = resolve(&open_config, &Flags::default()).unwrap();
+        assert_eq!(policy.mode(), NetworkMode::Open);
+        assert!(policy.host_loopback_ports().is_empty());
         let flags = Flags {
             host_ports: vec![OsString::from("11434")],
             ..Flags::default()
         };
-        let error = resolve_network_policy(&open_config, &flags).unwrap_err();
+        let error = resolve(&open_config, &flags).unwrap_err();
         assert!(error.contains("requires `host-only`"), "{error}");
 
         for bad in [
@@ -1449,7 +1235,7 @@ mod tests {
         ] {
             let mut args: Vec<OsString> = bad.iter().map(OsString::from).collect();
             let flags = parse_flags(&mut args).unwrap();
-            let error = resolve_network_policy(&default_config, &flags).unwrap_err();
+            let error = resolve(&default_config, &flags).unwrap_err();
             assert!(!error.is_empty(), "{bad:?}");
         }
 
@@ -1458,7 +1244,7 @@ mod tests {
             host_ports: vec![OsString::from("11434"), OsString::from("11434")],
             ..Flags::default()
         };
-        let error = resolve_network_policy(&default_config, &flags).unwrap_err();
+        let error = resolve(&default_config, &flags).unwrap_err();
         assert!(error.contains("duplicate"), "{error}");
     }
 
@@ -1570,6 +1356,8 @@ mod tests {
             include_str!("config.rs"),
             include_str!("config_cli.rs"),
             include_str!("config_store.rs"),
+            include_str!("ephemeral.rs"),
+            include_str!("network.rs"),
             include_str!("images.rs"),
             include_str!("install.rs"),
             include_str!("session.rs"),

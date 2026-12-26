@@ -63,6 +63,12 @@ hypervisor boundary — use the disposable `vm/` guests for untrusted code. See
   `~/.ssh/config`). Both are optional.
 - For `skybox vm`: x86_64, `/dev/kvm`, and the optional `libvirt`, `qemu-base`,
   `qemu-img`, `cloud-image-utils`, and `passt` dependencies.
+- For the opt-in `host-only` network policy: the rootless `pasta` helper
+  (`passt`) advertising `--ipv4-only`, loopback outbound (`-o`/`--outbound`),
+  DNS control (`-D`/`--dns`), `--no-icmp`, `--no-udp`, and TCP forwarding
+  (`-T`/`--tcp-ports`). `skybox` refuses `host-only` fail-closed before
+  image/state/container work when that capability is missing or incomplete;
+  verify the policy on a real rootless Podman host.
 
 Install the rootless prerequisites on Arch if they are missing:
 
@@ -333,10 +339,15 @@ created under the ephemeral run directory. If no shared config exists, a
 bootstrap config is written into that run directory instead of creating the
 persistent shared layer. Ephemeral runs are not registered in `record.json` or
 `skybox list` and are removed on exit; stale residue from an interrupted run is
-cleaned on the next ephemeral launch. `--bridge` is refused with `--ephemeral`
-because bridge state, origins, and audit logs are persistent. `XDG_RUNTIME_DIR`
-is usually tmpfs, but swap can still hold pages; a SIGKILL leaves residue in the
-runtime directory until the next ephemeral launch or logout.
+cleaned on the next ephemeral launch. Only **one ephemeral run per project** is
+supported: the slot is deterministic, so a new `skybox --ephemeral` launch
+replaces an active prior run's container and runtime directory. Each run records
+an ownership token in its runtime directory and container label, and an older
+exiting run does not remove a newer run's container or runtime directory.
+`--bridge` is refused with `--ephemeral` because bridge state, origins, and
+audit logs are persistent. `XDG_RUNTIME_DIR` is usually tmpfs, but swap can
+still hold pages; a SIGKILL leaves residue in the runtime directory until the
+next ephemeral launch or logout.
 
 The host-only record is a JSON document owned by the launcher and read by the
 capability bridge. Its schema (`version` is currently `1`):
@@ -408,14 +419,18 @@ access and session containers map only the configured VM loopback port range
 through rootless pasta `-T`. Opt-in `host-only` mode replaces that argument with
 `--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp` plus one
 `-T,<port>` for each configured or passed host-loopback TCP port (for example
-`-T,11434`); it omits the VM SSH range because a VM guest has open egress. The
-effective network policy is part of the container fingerprint, so changing it
-recreates the persistent container while preserving session state. `host-only`
-blocks off-host TCP/UDP/ICMP/DNS but is a network-namespace boundary, not a
-host-service firewall: depending on host routing, host-local non-loopback
+`-T,11434`); it omits the VM SSH range because a VM guest has open egress. This
+argv is intended to deny off-host TCP/UDP/ICMP/DNS and forward only the listed
+host-loopback ports. Before using it, skybox probes the installed `pasta`
+helper and refuses `host-only` **fail-closed** with a diagnostic if the helper
+does not advertise the required options; the mode still requires verification
+on a real rootless Podman host and is a network-namespace boundary, not a
+host-service firewall. Depending on host routing, host-local non-loopback
 addresses may still be reachable and a host firewall is still required to
-isolate other host services. For `skybox --ephemeral`, the shared config mount
-is reused read-only when present and the writable auth mount is the fresh
+isolate other host services. The effective network policy is part of the
+container fingerprint, so changing it recreates the persistent container while
+preserving session state. For `skybox --ephemeral`, the shared config mount is
+reused read-only when present and the writable auth mount is the fresh
 ephemeral auth file instead of the persistent shared auth.
 
 The persistent container runs `sleep infinity` detached. The chat command is a
@@ -554,11 +569,12 @@ rejected with the `skybox opencode` hint rather than forwarded to OpenCode.
   that run only and is never stored.
 - **`--network <open|host-only>`** (also `--network=<mode>`) — override the
   configured network mode for this launch only. `open` is the existing behavior
-  (VM SSH range mapped, open egress); `host-only` restricts off-host
-  TCP/UDP/ICMP/DNS via rootless pasta and forwards only the effective
-  host-loopback TCP ports. The policy is included in the container fingerprint,
-  so changing config or flags recreates a mismatched persistent container while
-  preserving state.
+  (VM SSH range mapped, open egress); `host-only` is intended to restrict
+  off-host TCP/UDP/ICMP/DNS via rootless pasta and forwards only the effective
+  host-loopback TCP ports, gated by the fail-closed pasta capability preflight
+  and requiring verification on a real rootless Podman host. The policy is
+  included in the container fingerprint, so changing config or flags recreates
+  a mismatched persistent container while preserving state.
 - **`--host-port <port>`** (also `--host-port=<port>`, repeatable) — replace the
   configured `host_loopback_ports` list for this launch. Each port must be an
   integer in `1..=65535`; duplicates are refused. Using `--host-port` when the
@@ -842,20 +858,26 @@ skybox --network host-only --host-port 11434
 skybox --ephemeral --network host-only --host-port 11434
 ```
 
-In `host-only` mode the container has no off-host IPv4/IPv6 TCP, UDP, ICMP, or
-DNS egress; only the listed host-loopback TCP ports are forwarded, and the VM
-SSH range is not mapped. Unlisted host-loopback ports are not forwarded. This
-is a network-namespace boundary, not a host-service firewall: depending on host
-routing, host-local non-loopback addresses may still be reachable, so use a
-host firewall if other host services must be isolated. With `--ephemeral`, the
-session home, worktrees, auth, and state live under the runtime directory and
-are deleted on exit (no persistent session record); the shared config is reused
-read-only while persistent shared auth is neither mounted nor changed (a fresh
-ephemeral auth file is used), and `--bridge` is refused. The project tree,
-Podman image layers/cache, and any persistent session state are unchanged by an
-ephemeral run. `$XDG_RUNTIME_DIR` is usually tmpfs, but swap can still contain
-tmpfs pages; an interrupted (for example SIGKILL) run leaves runtime residue
-until the next ephemeral launch or logout.
+In `host-only` mode the emitted pasta arguments are intended to deny off-host
+IPv4/IPv6 TCP, UDP, ICMP, and DNS egress; only the listed host-loopback TCP
+ports are forwarded, and the VM SSH range is not mapped. Unlisted host-loopback
+ports are not forwarded. `skybox` refuses `host-only` fail-closed before image,
+state, or container work unless the installed `pasta` helper advertises the
+required option set, and this mode still requires verification on a real
+rootless Podman host. It is a network-namespace boundary, not a host-service
+firewall: depending on host routing, host-local non-loopback addresses may
+still be reachable, so use a host firewall if other host services must be
+isolated. With `--ephemeral`, only one ephemeral run per project is supported;
+a new launch replaces an active prior run and the older exiting run does not
+remove the newer container/runtime directory. The session home, worktrees,
+auth, and state live under the runtime directory and are deleted on exit (no
+persistent session record); the shared config is reused read-only while
+persistent shared auth is neither mounted nor changed (a fresh ephemeral auth
+file is used), and `--bridge` is refused. The project tree, Podman image
+layers/cache, and any persistent session state are unchanged by an ephemeral
+run. `$XDG_RUNTIME_DIR` is usually tmpfs, but swap can still contain tmpfs
+pages; an interrupted (for example SIGKILL) run leaves runtime residue until
+the next ephemeral launch or logout.
 
 ### Built-in and user images
 
@@ -1179,11 +1201,14 @@ restart.
   prompt-injected agent can send anything it can read (including project/session
   contents and provider credentials in the shared auth file) to any reachable
   destination; use per-session/provider scoping if that matters. Opt-in
-  `host-only` mode restricts rootless pasta to IPv4, loopback-bound outbound
-  sockets, no DNS/ICMP/UDP, and explicitly listed host-loopback TCP ports (no VM
-  SSH range). It blocks off-host traffic but is not a host-service firewall;
-  host-local non-loopback addresses may still be reachable depending on host
-  routing, and a host firewall is still needed to isolate other host services.
+  `host-only` mode emits rootless pasta options intended to restrict traffic to
+  IPv4, loopback-bound outbound sockets, no DNS/ICMP/UDP, and explicitly listed
+  host-loopback TCP ports (no VM SSH range); it is gated by a fail-closed
+  preflight capability check on the installed `pasta` helper and still requires
+  verification on a real rootless Podman host. It is not a host-service
+  firewall: host-local non-loopback addresses may still be reachable depending
+  on host routing, and a host firewall is still needed to isolate other host
+  services.
 - **The shared agent layer is host-owned: config is read-only, auth is
   writable.** Shared `config/opencode/` (including global `AGENTS.md`, MCP
   registration, and agent/command/skill definitions) is mounted read-only in

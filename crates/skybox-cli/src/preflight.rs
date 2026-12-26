@@ -4,6 +4,7 @@
 //! small probe trait so the failure modes can be unit-tested without root
 //! files, setuid binaries or a working rootless Podman.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -13,6 +14,20 @@ use std::process::{Command, Stdio};
 use crate::podman::{find_in_path, is_executable};
 
 pub const DEFAULT_PODMAN: &str = "podman";
+
+/// Option groups the `host-only` pasta argv depends on. `host-only` fails
+/// closed unless the installed pasta helper advertises all of them.
+const HOST_ONLY_PASTA_OPTIONS: &[(&str, &[&str])] = &[
+    ("`--ipv4-only`", &["--ipv4-only"]),
+    (
+        "loopback outbound (`-o`/`--outbound`)",
+        &["-o", "--outbound"],
+    ),
+    ("DNS control (`-D`/`--dns`)", &["-D", "--dns"]),
+    ("`--no-icmp`", &["--no-icmp"]),
+    ("`--no-udp`", &["--no-udp"]),
+    ("TCP forward (`-T`/`--tcp-ports`)", &["-T", "--tcp-ports"]),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperStatus {
@@ -348,6 +363,83 @@ pub fn preflight() -> Result<(), String> {
     }
 }
 
+/// Resolve the pasta helper; `SKYBOX_PASTA` is a test/developer override,
+/// otherwise the first `pasta` on PATH, then the common Podman libexec path.
+pub fn resolve_pasta_binary() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("SKYBOX_PASTA").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.components().count() > 1 || path.is_absolute() {
+            return is_executable(&path).then_some(path);
+        }
+        if let Some(text) = path.to_str() {
+            return find_in_path(text);
+        }
+    }
+    find_in_path("pasta").or_else(|| {
+        let libexec = PathBuf::from("/usr/libexec/podman/pasta");
+        is_executable(&libexec).then_some(libexec)
+    })
+}
+
+fn missing_host_only_pasta_options(help: &str) -> Vec<&'static str> {
+    let tokens: HashSet<&str> = help
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+        .filter(|token| token.starts_with('-') && token.len() > 1)
+        .collect();
+    HOST_ONLY_PASTA_OPTIONS
+        .iter()
+        .filter(|(_, aliases)| !aliases.iter().any(|alias| tokens.contains(alias)))
+        .map(|(label, _)| *label)
+        .collect()
+}
+
+fn check_host_only_pasta(pasta: &Path) -> Result<(), String> {
+    let output = Command::new(pasta)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| {
+            format!(
+                "host-only network policy capability check could not run {}: {error}; refusing \
+                 host-only fail-closed — use `--network open` or verify pasta on a real \
+                 rootless Podman host",
+                pasta.display()
+            )
+        })?;
+    let mut help = String::from_utf8_lossy(&output.stdout).into_owned();
+    help.push('\n');
+    help.push_str(&String::from_utf8_lossy(&output.stderr));
+    let missing = missing_host_only_pasta_options(&help);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "host-only network policy requires rootless pasta options but {} does not advertise \
+         {} ({}); refusing host-only fail-closed — update passt/pasta and verify the mode on a \
+         real rootless Podman host, or use `--network open`",
+        pasta.display(),
+        missing.join(", "),
+        output.status
+    ))
+}
+
+/// Fail-closed capability guard for the unverified `host-only` pasta argv.
+/// Called before image preparation, container, or state work when the
+/// effective network policy is `host-only`.
+pub fn host_only_network_preflight() -> Result<(), String> {
+    let Some(pasta) = resolve_pasta_binary() else {
+        return Err(
+            "host-only network policy requires the rootless `pasta` helper (passt) but it is \
+             not installed or not on PATH; refusing host-only fail-closed — install passt and \
+             verify host-only on a real rootless Podman host, or use `--network open`"
+                .to_owned(),
+        );
+    };
+    check_host_only_pasta(&pasta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +637,60 @@ mod tests {
         assert!(!range_present("bob:100000:65536\n", "alice", 1000));
         assert!(!range_present("alice:bad:65536\n", "alice", 1000));
         assert!(!range_present("", "alice", 1000));
+    }
+
+    #[test]
+    fn host_only_pasta_help_requires_every_required_option() {
+        let complete = "Usage: pasta [OPTIONS]\n  -o, --outbound ADDR\n  -D, --dns ADDR\n  \
+                        -T, --tcp-ports SPEC\n  --ipv4-only\n  --no-icmp\n  --no-udp\n";
+        assert!(missing_host_only_pasta_options(complete).is_empty());
+        for omitted in [
+            "--ipv4-only",
+            "--no-icmp",
+            "--no-udp",
+            "-o, --outbound",
+            "-D, --dns",
+            "-T, --tcp-ports",
+        ] {
+            let help: String = complete
+                .lines()
+                .filter(|line| !line.contains(omitted))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !missing_host_only_pasta_options(&help).is_empty(),
+                "{omitted} must be required"
+            );
+        }
+        assert_eq!(missing_host_only_pasta_options("").len(), 6);
+        // Short aliases are accepted when long names are absent.
+        let short = " -o, -D, -T, --ipv4-only, --no-icmp, --no-udp\n";
+        assert!(missing_host_only_pasta_options(short).is_empty());
+    }
+
+    #[test]
+    fn host_only_pasta_check_fails_closed_on_missing_or_incomplete_helper() {
+        let temp = tempfile::tempdir().unwrap();
+        let good = temp.path().join("pasta");
+        write_executable(
+            &good,
+            "#!/bin/sh\nprintf '%s\\n' 'Usage: pasta' ' -o, --outbound ADDR' ' -D, --dns ADDR' ' -T, --tcp-ports SPEC' ' --ipv4-only' ' --no-icmp' ' --no-udp'\n",
+        );
+        assert_eq!(check_host_only_pasta(&good), Ok(()));
+
+        let incomplete = temp.path().join("old-pasta");
+        write_executable(
+            &incomplete,
+            "#!/bin/sh\nprintf '%s\\n' 'Usage: pasta' ' -T, --tcp-ports SPEC' ' --no-icmp' ' --no-udp'\n",
+        );
+        let error = check_host_only_pasta(&incomplete).unwrap_err();
+        assert!(error.contains("refusing host-only fail-closed"), "{error}");
+        assert!(error.contains("--ipv4-only"), "{error}");
+        assert!(error.contains("--network open"), "{error}");
+
+        let error = check_host_only_pasta(&temp.path().join("missing")).unwrap_err();
+        assert!(error.contains("could not run"), "{error}");
+        assert!(error.contains("fail-closed"), "{error}");
     }
 
     #[test]

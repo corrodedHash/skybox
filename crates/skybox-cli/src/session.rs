@@ -92,6 +92,18 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("could not set permissions on {}: {error}", path.display()))
 }
 
+/// Create the shared session-home layout used by both persistent and ephemeral
+/// sessions: `HOME` plus the OpenCode config/auth mount-target placeholders.
+pub fn ensure_session_home(home: &Path) -> Result<(), String> {
+    ensure_private_dir(home)?;
+    ensure_private_dir(&home.join(".config"))?;
+    ensure_private_dir(&home.join(".config/opencode"))?;
+    ensure_private_dir(&home.join(".local"))?;
+    ensure_private_dir(&home.join(".local/share"))?;
+    ensure_private_dir(&home.join(".local/share/opencode"))?;
+    ensure_private_file(&home.join(".local/share/opencode/auth.json"), "")
+}
+
 /// Create a file private to the user (0600) if missing, rejecting symlinks.
 pub fn ensure_private_file(path: &Path, initial: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -683,6 +695,29 @@ mod tests {
         assert!(unknown.contains("no skybox session"), "{unknown}");
         assert!(find_session(&records, None, &project(&temp, "three/none")).is_err());
         let _ = paths;
+    }
+
+    #[test]
+    fn session_home_layout_is_created_private_and_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("session/home");
+        ensure_session_home(&home).unwrap();
+        for directory in [
+            &home,
+            &home.join(".config/opencode"),
+            &home.join(".local/share/opencode"),
+        ] {
+            let metadata = fs::metadata(directory).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+        let auth = home.join(".local/share/opencode/auth.json");
+        assert_eq!(
+            fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::write(&auth, "token").unwrap();
+        ensure_session_home(&home).unwrap();
+        assert_eq!(fs::read_to_string(&auth).unwrap(), "token");
     }
 
     #[test]
