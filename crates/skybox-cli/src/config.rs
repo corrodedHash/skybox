@@ -11,7 +11,9 @@
 //!       "context": "/abs/images/rust"
 //!     },
 //!     "node": { "image": "docker.io/library/node:24-bookworm-slim" }
-//!   }
+//!   },
+//!   "network": "open",
+//!   "host_loopback_ports": [11434]
 //! }
 //! ```
 //!
@@ -27,6 +29,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::images::{self, ImageDefinition, BUILTIN_DEFAULT, BUILTIN_IMAGES};
+use crate::network::NetworkPolicy;
 use crate::paths::{parse_absolute_path, Paths};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +37,7 @@ pub struct Config {
     pub default_image: String,
     pub projects: Vec<(PathBuf, String)>,
     pub images: BTreeMap<String, ImageDefinition>,
+    pub network: NetworkPolicy,
 }
 
 impl Default for Config {
@@ -42,6 +46,7 @@ impl Default for Config {
             default_image: BUILTIN_DEFAULT.to_owned(),
             projects: Vec::new(),
             images: BTreeMap::new(),
+            network: NetworkPolicy::default(),
         }
     }
 }
@@ -85,10 +90,18 @@ impl Config {
             return Err("expected a JSON object".to_owned());
         };
         for key in object.keys() {
-            if !matches!(key.as_str(), "default_image" | "projects" | "images") {
+            if !matches!(
+                key.as_str(),
+                "default_image" | "projects" | "images" | "network" | "host_loopback_ports"
+            ) {
                 return Err(format!("unknown field `{key}`"));
             }
         }
+
+        let network = NetworkPolicy::parse_config_fields(
+            object.get("network"),
+            object.get("host_loopback_ports"),
+        )?;
 
         let mut images_map = BTreeMap::new();
         if let Some(images_value) = object.get("images") {
@@ -144,6 +157,7 @@ impl Config {
             default_image,
             projects,
             images: images_map,
+            network,
         };
 
         config.validate_image_name(&config.default_image)?;
@@ -441,5 +455,59 @@ mod tests {
         assert!(Config::parse(r#"{"images":{"x":1}}"#)
             .unwrap_err()
             .contains("string reference or an object"));
+    }
+
+    #[test]
+    fn network_defaults_to_open_and_parses_host_only_with_unique_ports() {
+        use crate::network::NetworkMode;
+
+        let default = Config::parse("{}").unwrap();
+        assert_eq!(default.network, NetworkPolicy::default());
+        assert_eq!(default.network.mode(), NetworkMode::Open);
+        assert!(default.network.host_loopback_ports().is_empty());
+
+        let config =
+            Config::parse(r#"{"network":"host-only","host_loopback_ports":[11434,8080]}"#).unwrap();
+        assert_eq!(config.network.mode(), NetworkMode::HostOnly);
+        assert_eq!(config.network.host_loopback_ports(), &[11434, 8080]);
+
+        let explicit = Config::parse(r#"{"network":"open","host_loopback_ports":[]}"#).unwrap();
+        assert_eq!(explicit.network.mode(), NetworkMode::Open);
+        assert!(explicit.network.host_loopback_ports().is_empty());
+        let canonical_open =
+            Config::parse(r#"{"network":"open","host_loopback_ports":[11434]}"#).unwrap();
+        assert!(canonical_open.network.host_loopback_ports().is_empty());
+    }
+
+    #[test]
+    fn invalid_network_modes_and_host_ports_are_rejected() {
+        let cases = [
+            (r#"{"network":"lan"}"#, "unknown network mode `lan`"),
+            (r#"{"network":true}"#, "must be a string"),
+            (r#"{"network":null}"#, "must be a string"),
+            (r#"{"host_loopback_ports":null}"#, "must be an array"),
+            (r#"{"host_loopback_ports":"11434"}"#, "must be an array"),
+            (r#"{"host_loopback_ports":[0]}"#, "out of range"),
+            (r#"{"host_loopback_ports":[65536]}"#, "out of range"),
+            (r#"{"host_loopback_ports":[-1]}"#, "out of range"),
+            (r#"{"host_loopback_ports":[1.5]}"#, "integer"),
+            (r#"{"host_loopback_ports":["11434"]}"#, "integer"),
+            (
+                r#"{"network":"host-only","host_loopback_ports":[11434,11434]}"#,
+                "duplicate host loopback port 11434",
+            ),
+            (
+                r#"{"network":"open","host_loopback_ports":[11434,11434]}"#,
+                "duplicate host loopback port 11434",
+            ),
+            (
+                r#"{"network":"host-only","extra":1}"#,
+                "unknown field `extra`",
+            ),
+        ];
+        for (text, needle) in cases {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(needle), "{text}: {error}");
+        }
     }
 }

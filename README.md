@@ -63,6 +63,12 @@ hypervisor boundary — use the disposable `vm/` guests for untrusted code. See
   `~/.ssh/config`). Both are optional.
 - For `skybox vm`: x86_64, `/dev/kvm`, and the optional `libvirt`, `qemu-base`,
   `qemu-img`, `cloud-image-utils`, and `passt` dependencies.
+- For the opt-in `host-only` network policy: the rootless `pasta` helper
+  (`passt`) advertising `--ipv4-only`, loopback outbound (`-o`/`--outbound`),
+  DNS control (`-D`/`--dns`), `--no-icmp`, `--no-udp`, and TCP forwarding
+  (`-T`/`--tcp-ports`). `skybox` refuses `host-only` fail-closed before
+  image/state/container work when that capability is missing or incomplete;
+  verify the policy on a real rootless Podman host.
 
 Install the rootless prerequisites on Arch if they are missing:
 
@@ -247,8 +253,10 @@ state.
 implicitly**:
 
 ```text
-skybox [--bridge] [--image <name>]    start or attach this project's session
-skybox list                            list sessions
+skybox [--bridge] [--image <name>] [--ephemeral]
+       [--network <open|host-only>] [--host-port <port>]... [--verbose]
+                                       start or attach this project's session
+skybox list                            list persistent sessions
 skybox unmount [project|id]            close a session, keep its state
 skybox session delete [project|id]     delete a session's container and state
 skybox config get|set|unset [--global] <setting> [<value>]
@@ -310,7 +318,8 @@ subdirectory of a known session project when resolving the current directory.
 | Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted read-only at `<session-home>/.config/opencode` (including global `AGENTS.md`; edit on the host), and `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`. |
 | Host-only session state | `$XDG_STATE_HOME/skybox/sessions/<session-id>/` (default `~/.local/state/skybox/sessions/<session-id>/`) | **Never mounted.** Holds `record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`, and `bridge.pid` (mode `0700` directory; files `0600`). |
 | Runtime session dir | `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/` | Mounted read-only at `/run/skybox`; contains `bridge.sock` and, once `skybox vm up` has staged them for this session, the `vm/` SSH snapshot (`config`, per-run key/`known_hosts`). Removed on unmount/delete. If `XDG_RUNTIME_DIR` is unset, falls back to `/run/user/<euid>` when that directory exists, then a per-user temp dir. |
-| User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image and project selection; validated before state changes. |
+| Ephemeral run dir (opt-in) | `$XDG_RUNTIME_DIR/skybox/ephemeral/e-<session-id>/` | `skybox --ephemeral` only: `data/` (`home/`, `worktrees/`), `state/`, `runtime/` (mounted at `/run/skybox`), a fresh `auth.json`, and `bootstrap/opencode/` when shared config is absent. Removed on exit; no persistent record. |
+| User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image, project, and network selection; validated before state changes. |
 
 The shared agent layer is intentionally separate from per-session state: login
 and host-edited OpenCode configuration/MCP registration/global instructions are
@@ -319,6 +328,28 @@ in each session's `home/`. The shared `config/opencode/` directory (including
 global `AGENTS.md`) is mounted read-only inside containers and edited on the
 host; shared provider auth stays writable so `skybox opencode auth login`
 persists. Project `AGENTS.md` files stay in the project tree.
+
+`skybox --ephemeral` uses a separate container identity
+(`skybox-e-<session-id>`) and lifecycle: its `home/`, `worktrees/`, state, and
+auth live under `$XDG_RUNTIME_DIR/skybox/ephemeral/e-<session-id>/` (normally
+tmpfs), not under the persistent XDG session roots. If the shared
+`config/opencode/` directory exists it is mounted read-only; the persistent
+shared `auth.json` is never mounted or changed, and a fresh empty auth file is
+created under the ephemeral run directory. If no shared config exists, a
+bootstrap config is written into that run directory instead of creating the
+persistent shared layer. Ephemeral runs are not registered in `record.json` or
+`skybox list` and are removed on exit; stale residue from an interrupted run is
+cleaned on the next ephemeral launch. Only **one ephemeral run per project** is
+supported: the slot is deterministic, so a new `skybox --ephemeral` launch
+replaces an active prior run's container and runtime directory. Slot
+replacement and cleanup are serialized by a per-project lock; each run records
+an ownership token in its runtime directory and container label, and an older
+exiting or failing run does not remove a newer run's container or runtime
+directory.
+`--bridge` is refused with `--ephemeral` because bridge state, origins, and
+audit logs are persistent. `XDG_RUNTIME_DIR` is usually tmpfs, but swap can
+still hold pages; a SIGKILL leaves residue in the runtime directory until the
+next ephemeral launch or logout.
 
 The host-only record is a JSON document owned by the launcher and read by the
 capability bridge. Its schema (`version` is currently `1`):
@@ -385,9 +416,24 @@ disposable-VM snapshot under `/run/skybox/vm`, never the host VM SSH tree or
 the only packaged binary mounted from a system prefix: it is validated as a
 regular executable before image/state changes and mounted read-only at
 `/usr/local/bin/skybox-mcp` for persistent and one-off containers alike.
-Container networking/egress is open (there is no egress filter); session
-containers additionally map only the configured VM loopback port range through
-rootless pasta `-T`.
+Container networking is **open** by default: the container has normal network
+access and session containers map only the configured VM loopback port range
+through rootless pasta `-T`. Opt-in `host-only` mode replaces that argument with
+`--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp` plus one
+`-T,<port>` for each configured or passed host-loopback TCP port (for example
+`-T,11434`); it omits the VM SSH range because a VM guest has open egress. This
+argv is intended to deny off-host TCP/UDP/ICMP/DNS and forward only the listed
+host-loopback ports. Before using it, skybox probes the installed `pasta`
+helper and refuses `host-only` **fail-closed** with a diagnostic if the helper
+does not advertise the required options; the mode still requires verification
+on a real rootless Podman host and is a network-namespace boundary, not a
+host-service firewall. Depending on host routing, host-local non-loopback
+addresses may still be reachable and a host firewall is still required to
+isolate other host services. The effective network policy is part of the
+container fingerprint, so changing it recreates the persistent container while
+preserving session state. For `skybox --ephemeral`, the shared config mount is
+reused read-only when present and the writable auth mount is the fresh
+ephemeral auth file instead of the persistent shared auth.
 
 The persistent container runs `sleep infinity` detached. The chat command is a
 child of `skybox`:
@@ -482,7 +528,8 @@ mounted or read.
 ## CLI reference
 
 ```text
-skybox [--bridge] [--image <name>] [--verbose]
+skybox [--bridge] [--image <name>] [--ephemeral]
+       [--network <open|host-only>] [--host-port <port>]... [--verbose]
 skybox list
 skybox unmount [project|id]
 skybox session delete [project|id]
@@ -496,7 +543,8 @@ skybox --version | -V
 ### Plain `skybox`
 
 Starts or attaches the current canonical project's session, optionally starting
-its capability bridge and using a per-session image override. `skybox --help` and
+its capability bridge, using a per-session image override, selecting a network
+policy for that launch, or running an ephemeral runtime-only session. `skybox --help` and
 `skybox --version` are skybox's own help and version (the latter prints
 `skybox <version>`). `--unmount` is retired and refused with the
 `skybox unmount [project]` hint (exit code 2). Unknown flags/subcommands are
@@ -506,7 +554,12 @@ rejected with the `skybox opencode` hint rather than forwarded to OpenCode.
   (one bridge/socket per session, persistent until `skybox unmount` or
   `skybox session delete`). It starts or reuses the bridge after the session
   record and container are ensured. Without `--bridge`, no bridge process is
-  started.
+  started. Refused with `--ephemeral`.
+- **`--ephemeral`** — run a fresh runtime-only session whose data, state, auth,
+  and container are discarded when the chat exits (or cleaned as stale residue
+  on the next ephemeral launch). No persistent `record.json`, session data, or
+  shared agent files are created or changed, the persistent project record and
+  container are ignored, and an explicit `--image` applies only to that run.
 - **`--image <name>`** (also `--image=<name>`) — validate and store a
   per-session image override in `record.json`. The override persists across
   launches and container recreations, takes precedence over project config and
@@ -514,7 +567,21 @@ rejected with the `skybox opencode` hint rather than forwarded to OpenCode.
   recreates the container while preserving session state. Because the override
   is sticky, use a different `--image` to change it; to return to project
   selection, edit `image_override` to `null` in the host-only `record.json` or
-  delete and recreate the session.
+  delete and recreate the session. With `--ephemeral`, `--image` applies to
+  that run only and is never stored.
+- **`--network <open|host-only>`** (also `--network=<mode>`) — override the
+  configured network mode for this launch only. `open` is the existing behavior
+  (VM SSH range mapped, open egress); `host-only` is intended to restrict
+  off-host TCP/UDP/ICMP/DNS via rootless pasta and forwards only the effective
+  host-loopback TCP ports, gated by the fail-closed pasta capability preflight
+  and requiring verification on a real rootless Podman host. The policy is
+  included in the container fingerprint, so changing config or flags recreates
+  a mismatched persistent container while preserving state.
+- **`--host-port <port>`** (also `--host-port=<port>`, repeatable) — replace the
+  configured `host_loopback_ports` list for this launch. Each port must be an
+  integer in `1..=65535`; duplicates are refused. Using `--host-port` when the
+  effective mode is `open` is refused before image preparation or state
+  changes.
 - **`--verbose`** (also `-v`; or `SKYBOX_VERBOSE=1` for any command including
   `skybox opencode ...`) — stream the full `podman build`/`podman pull` output
   instead of concise status lines. Without it, image preparation captures
@@ -546,6 +613,8 @@ PROJECT  SESSION  IMAGE  STATE
 `STATE` is `running` or `stopped` (or `stopped` if Podman is unavailable). With
 no sessions it prints `skybox: no sessions`. It works without a running
 container and ends with a `close one: skybox unmount <project|id>` hint.
+Ephemeral sessions are never registered or listed; only persistent session
+records appear.
 
 ### `skybox unmount [project|id]`
 
@@ -585,7 +654,9 @@ it runs a one-off
 `podman run --rm --interactive [--tty]` container (using the session
 home/project/session/runtime mounts and exports descriptor for a known project,
 or the shared config/auth mounts plus the installed `skybox-mcp` shim mount only
-from any other directory). It works with every
+from any other directory). One-off containers use the configured network policy;
+executing inside an already-running matching session container inherits that
+container's policy. It works with every
 session container stopped, creates or modifies no session record, and never
 runs host `opencode` or `sudo`. Arguments after `opencode` are passed to
 OpenCode unchanged.
@@ -601,11 +672,13 @@ container-facing configs) under `$XDG_DATA_HOME/skybox/vm/ssh`. Each session
 container gets its own staged copy under `<session-runtime-dir>/vm`, exposed
 read-only at `/run/skybox/vm`, and includes `/run/skybox/vm/config` from the
 session home's `~/.ssh/config`; the human host `~/.ssh/config` is never written
-or included from. Session containers map only the configured VM loopback port
-range via rootless pasta `-T` (`VM_SSH_PORT`..`VM_SSH_PORT_MAX`, default
-`4097..4197`), while the guest forward stays on host loopback and is not
-exposed to the LAN. `VM_STATE` remains the state override; `VM_AGENT_USER` and
-`VM_AGENT_HOME` are retired and VM SSH files are owned by the invoking user.
+or included from. In `open` mode session containers map only the configured VM
+loopback port range via rootless pasta `-T` (`VM_SSH_PORT`..`VM_SSH_PORT_MAX`,
+default `4097..4197`), while the guest forward stays on host loopback and is
+not exposed to the LAN; `host-only` deliberately omits the VM SSH range because
+a VM guest has open egress (use `open` mode when you need VM access). `VM_STATE`
+remains the state override; `VM_AGENT_USER` and `VM_AGENT_HOME` are retired and
+VM SSH files are owned by the invoking user.
 See [Disposable test VMs](#disposable-test-vms).
 
 ---
@@ -623,7 +696,12 @@ JSON object with only these keys:
 - `projects` — map from an absolute project-tree path prefix to an image name;
 - `images` — user image names mapped to either a prebuilt image reference or a
   Containerfile plus build context. A string reference shorthand is also
-  accepted (`"alias": "reference"`).
+  accepted (`"alias": "reference"`);
+- `network` — `"open"` (default, existing behavior) or `"host-only"` (block
+  off-host TCP/UDP/ICMP/DNS and forward only explicit host-loopback TCP ports);
+- `host_loopback_ports` — array of unique host-loopback TCP ports (`1..=65535`,
+  default `[]`) forwarded into the container loopback when the effective mode
+  is `host-only`.
 
 ```json
 {
@@ -640,13 +718,16 @@ JSON object with only these keys:
     "node": {
       "image": "docker.io/library/node:24-bookworm-slim"
     }
-  }
+  },
+  "network": "open",
+  "host_loopback_ports": []
 }
 ```
 
 Validation happens before any session state or container is touched. It rejects
-unknown fields, malformed or reserved image names (lowercase names using ASCII
-letters/digits plus `_`, `.`, `-`; `default` is reserved),
+unknown fields, unknown network modes, non-integer/out-of-range or duplicate
+`host_loopback_ports`, malformed or reserved image names (lowercase names using
+ASCII letters/digits plus `_`, `.`, `-`; `default` is reserved),
 unknown images referenced by `default_image`/`projects`, non-absolute paths or
 paths containing `..`, non-file/unreadable `containerfile`, non-directory
 `context`, invalid image references (empty, leading `-`, whitespace/control
@@ -687,18 +768,23 @@ per-session override (`skybox --image <name>`)
 
 `skybox config get|set|unset [--global] <setting> [<value>]` reads and edits
 logical settings in `config.json`; `--global` may appear before or after the
-verb. `image` is the current logical setting and supports both scopes:
+verb. `image` supports both scopes; `network` supports global scope only (it
+defaults to global when `--global` is omitted):
 
-- **Project scope (default):** `get` reports the image selected for the current
-  project tree by the longest-prefix rule, falling back to the global default;
-  `set` writes the canonical absolute project path under `projects`; `unset`
-  removes only that exact project entry (revealing any inherited prefix rule or
-  the global default) and refuses when no exact entry exists.
-- **Global scope (`--global`):** `get` reports `default_image` or the built-in
-  `default`; `set` writes `default_image`; `unset` removes it and refuses when
-  it is not explicitly configured.
+- **Project scope (default for `image`):** `get` reports the image selected for
+  the current project tree by the longest-prefix rule, falling back to the
+  global default; `set` writes the canonical absolute project path under
+  `projects`; `unset` removes only that exact project entry (revealing any
+  inherited prefix rule or the global default) and refuses when no exact entry
+  exists.
+- **Global scope (`--global`):** for `image`, `get` reports `default_image` or
+  the built-in `default`, `set` writes `default_image`, and `unset` removes it
+  and refuses when it is not explicitly configured. For `network`, `get`
+  reports the configured mode or the default `open`, `set` writes a validated
+  `network` value (`open` or `host-only`), and `unset` removes it and refuses
+  when it is not explicitly configured.
 
-Project-scope commands require the current directory to be a valid,
+Project-scope `image` commands require the current directory to be a valid,
 non-protected project path. Config updates load the existing JSON or start
 empty, mutate only the targeted value, validate the complete candidate with the
 session-launch rules (including unknown image names and image definitions), and
@@ -719,7 +805,81 @@ skybox config unset image                  # remove this project's exact entry
 skybox config get --global image           # configured default or "default"
 skybox config set --global image rust-mise # set default_image
 skybox config unset --global image         # restore built-in default
+skybox config get --global network         # configured network mode or "open"
+skybox config set --global network host-only # restrict egress via rootless pasta
+skybox config set --global network open    # restore the default open network
+skybox config unset --global network       # restore the default open network
 ```
+
+### Local Ollama, host-only network, and ephemeral sessions
+
+For a local model served by host Ollama, keep Ollama on its default host
+loopback listener (`127.0.0.1:11434`, for example `OLLAMA_HOST=127.0.0.1:11434`)
+and configure the OpenCode Ollama provider in the shared
+`$XDG_DATA_HOME/skybox/agent/config/opencode/opencode.json` on the host:
+
+```json
+{
+  "provider": {
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:11434/v1"
+      },
+      "models": {
+        "qwen2.5-coder:7b": {
+          "name": "Qwen 2.5 Coder 7B"
+        }
+      }
+    }
+  }
+}
+```
+
+Pasta forwards the container's `127.0.0.1:11434` to host `127.0.0.1:11434`, so
+Ollama does not need to listen on a LAN address. Enable the configured policy
+with the port list from `config.json`:
+
+```json
+{
+  "network": "host-only",
+  "host_loopback_ports": [11434]
+}
+```
+
+```nu
+skybox config set --global network host-only
+skybox --ephemeral
+```
+
+Or select the policy and port for one launch without editing config:
+
+```nu
+skybox --network host-only --host-port 11434
+skybox --ephemeral --network host-only --host-port 11434
+```
+
+In `host-only` mode the emitted pasta arguments are intended to deny off-host
+IPv4/IPv6 TCP, UDP, ICMP, and DNS egress; only the listed host-loopback TCP
+ports are forwarded, and the VM SSH range is not mapped. Unlisted host-loopback
+ports are not forwarded. `skybox` refuses `host-only` fail-closed before image,
+state, or container work unless the installed `pasta` helper advertises the
+required option set, and this mode still requires verification on a real
+rootless Podman host. It is a network-namespace boundary, not a host-service
+firewall: depending on host routing, host-local non-loopback addresses may
+still be reachable, so use a host firewall if other host services must be
+isolated. With `--ephemeral`, only one ephemeral run per project is supported;
+a new launch replaces an active prior run and the older exiting run does not
+remove the newer container/runtime directory. The session home, worktrees,
+auth, and state live under the runtime directory and are deleted on exit (no
+persistent session record); the shared config is reused read-only while
+persistent shared auth is neither mounted nor changed (a fresh ephemeral auth
+file is used), and `--bridge` is refused. The project tree, Podman image
+layers/cache, and any persistent session state are unchanged by an ephemeral
+run. `$XDG_RUNTIME_DIR` is usually tmpfs, but swap can still contain tmpfs
+pages; an interrupted (for example SIGKILL) run leaves runtime residue until
+the next ephemeral launch or logout.
 
 ### Built-in and user images
 
@@ -1038,11 +1198,19 @@ restart.
   the boundary, the agent already runs code from the project/session mounts, and
   W^X denial breaks V8/WASM, `hk`, and `gdb`. Rationale and evidence: D2 in
   `openspec/changes/archive/0000-baseline/decisions.md`.
-- **Egress is open.** The container has normal network access for OpenCode model
-  calls and image builds; there is no egress filtering. A prompt-injected agent
-  can send anything it can read (including project/session contents and provider
-  credentials in the shared auth file) to any reachable destination. Use
-  per-session/provider scoping if that matters.
+- **Egress is open by default; `host-only` is opt-in.** The default container
+  has normal network access for OpenCode model calls and image builds. A
+  prompt-injected agent can send anything it can read (including project/session
+  contents and provider credentials in the shared auth file) to any reachable
+  destination; use per-session/provider scoping if that matters. Opt-in
+  `host-only` mode emits rootless pasta options intended to restrict traffic to
+  IPv4, loopback-bound outbound sockets, no DNS/ICMP/UDP, and explicitly listed
+  host-loopback TCP ports (no VM SSH range); it is gated by a fail-closed
+  preflight capability check on the installed `pasta` helper and still requires
+  verification on a real rootless Podman host. It is not a host-service
+  firewall: host-local non-loopback addresses may still be reachable depending
+  on host routing, and a host firewall is still needed to isolate other host
+  services.
 - **The shared agent layer is host-owned: config is read-only, auth is
   writable.** Shared `config/opencode/` (including global `AGENTS.md`, MCP
   registration, and agent/command/skill definitions) is mounted read-only in
@@ -1051,7 +1219,9 @@ restart.
   auth stays writable so `skybox opencode auth login` persists across sessions.
   This layer lives under your XDG data directory and is never read as host
   OpenCode config, so it is not a host execution path; do not put host
-  credentials in it.
+  credentials in it. `skybox --ephemeral` reuses the shared config read-only
+  when present, never mounts or changes shared auth, and uses a fresh runtime
+  auth file and a runtime bootstrap config when the shared config is absent.
 - **No host tooling / no runtime system installs.** Toolchains come from images;
   the non-root capability-dropped container cannot install system packages at
   runtime. User-local installs live in session `home/` and persist, but are not
@@ -1065,9 +1235,13 @@ restart.
   launch, requires a GitHub SSH remote, accepts only the session's recorded
   exported project(s), and never hands the agent a GitHub/SSH credential. The
   same-uid peer limitation above applies.
-- **State is never auto-deleted.** Container kill/remove/reboot preserves
-  session state, worktrees, histories, and user-local installs. Only explicit
-  `skybox session delete` removes them; there is no automatic GC or quota in v1.
+- **Persistent state is never auto-deleted.** Container kill/remove/reboot
+  preserves persistent session state, worktrees, histories, and user-local
+  installs. Only explicit `skybox session delete` removes them; there is no
+  automatic GC or quota in v1. Opt-in `skybox --ephemeral` data instead lives
+  under the runtime directory and is deleted on exit (stale residue is cleaned
+  on the next ephemeral launch or runtime teardown; SIGKILL residue can remain
+  until then).
 
 ---
 

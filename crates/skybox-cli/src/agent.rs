@@ -47,43 +47,75 @@ impl AgentLayer {
     pub fn initialize(&self) -> Result<(), String> {
         ensure_private_dir(&self.dir)?;
         ensure_private_dir(&self.dir.join("config"))?;
-        ensure_private_dir(&self.config_dir)?;
         ensure_private_dir(&self.dir.join("opencode"))?;
-        ensure_private_dir(&self.config_dir)?;
-
-        let opencode_json = self.config_dir.join("opencode.json");
-        let default_config = json!({
-            "mcp": {
-                "servers": {
-                    "skybox": {
-                        "type": "local",
-                        "command": [CONTAINER_MCP_PATH]
-                    }
-                }
-            }
-        });
-        let mut config_text = serde_json::to_string_pretty(&default_config)
-            .map_err(|error| format!("could not encode default opencode.json: {error}"))?;
-        config_text.push('\n');
-        ensure_private_file(&opencode_json, &config_text)?;
-
-        ensure_private_file(
-            &self.agents_md,
-            "# Global agent instructions\n\n\
-             Edit this file on the host; it is mounted read-only into every skybox session.\n",
-        )?;
+        ensure_default_config_files(&self.config_dir)?;
         ensure_private_file(&self.auth_file, "{}\n")?;
-
-        // Reject symlinked files even when they already exist.
-        for path in [&opencode_json, &self.agents_md, &self.auth_file] {
-            let metadata = fs::symlink_metadata(path)
-                .map_err(|error| format!("could not stat {}: {error}", path.display()))?;
-            if metadata.file_type().is_symlink() {
-                return Err(format!("{} must not be a symlink", path.display()));
-            }
-        }
         Ok(())
     }
+
+    /// Choose the read-only config directory for an ephemeral run without
+    /// creating or modifying the persistent shared agent layer: reuse the
+    /// existing shared config directory if present, otherwise write a
+    /// bootstrap config under `bootstrap_dir`.
+    pub fn ephemeral_config_dir(&self, bootstrap_dir: &Path) -> Result<PathBuf, String> {
+        let existing = self.existing_shared_config()?;
+        if existing {
+            Ok(self.config_dir.clone())
+        } else {
+            ensure_default_config_files(bootstrap_dir)?;
+            Ok(bootstrap_dir.to_path_buf())
+        }
+    }
+
+    fn existing_shared_config(&self) -> Result<bool, String> {
+        for path in [&self.dir, &self.dir.join("config"), &self.config_dir] {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        return Err(format!("{} must not be a symlink", path.display()));
+                    }
+                    if !metadata.is_dir() {
+                        return Err(format!("{} is not a directory", path.display()));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(format!("could not stat {}: {error}", path.display())),
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Write the default OpenCode config and global `AGENTS.md` into `config_dir`
+/// if missing. Used for the persistent shared layer and ephemeral bootstrap
+/// configs under the runtime directory.
+pub fn ensure_default_config_files(config_dir: &Path) -> Result<(), String> {
+    ensure_private_dir(config_dir)?;
+
+    let opencode_json = config_dir.join("opencode.json");
+    let default_config = json!({
+        "mcp": {
+            "servers": {
+                "skybox": {
+                    "type": "local",
+                    "command": [CONTAINER_MCP_PATH]
+                }
+            }
+        }
+    });
+    let mut config_text = serde_json::to_string_pretty(&default_config)
+        .map_err(|error| format!("could not encode default opencode.json: {error}"))?;
+    config_text.push('\n');
+    ensure_private_file(&opencode_json, &config_text)?;
+
+    ensure_private_file(
+        &config_dir.join("AGENTS.md"),
+        "# Global agent instructions\n\n\
+         Edit this file on the host; it is mounted read-only into every skybox session.\n",
+    )?;
+    Ok(())
 }
 
 /// Descriptor entry for a path-identical exported project (kept for callers
@@ -179,6 +211,58 @@ mod tests {
         symlink(&elsewhere, &layer.auth_file).unwrap();
         let error = layer.initialize().unwrap_err();
         assert!(error.contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn ephemeral_config_dir_reuses_shared_dir_or_writes_bootstrap_without_creating_shared() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_paths, layer) = layer(&temp);
+        let bootstrap = temp.path().join("run/ephemeral/id/bootstrap/opencode");
+        let chosen = layer.ephemeral_config_dir(&bootstrap).unwrap();
+        assert_eq!(chosen, bootstrap);
+        assert!(bootstrap.join("opencode.json").is_file());
+        assert!(
+            !layer.dir.exists(),
+            "must not create persistent shared layer"
+        );
+
+        fs::create_dir_all(&layer.config_dir).unwrap();
+        fs::write(layer.config_dir.join("opencode.json"), "{\"mine\":true}\n").unwrap();
+        let chosen = layer
+            .ephemeral_config_dir(&temp.path().join("other-bootstrap"))
+            .unwrap();
+        assert_eq!(chosen, layer.config_dir);
+        assert!(!temp.path().join("other-bootstrap").exists());
+
+        fs::remove_dir_all(&layer.dir).unwrap();
+        fs::create_dir_all(layer.dir.join("config")).unwrap();
+        let target = temp.path().join("elsewhere");
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, &layer.config_dir).unwrap();
+        let error = layer
+            .ephemeral_config_dir(&temp.path().join("third-bootstrap"))
+            .unwrap_err();
+        assert!(error.contains("must not be a symlink"), "{error}");
+    }
+
+    #[test]
+    fn ephemeral_bootstrap_config_writes_only_the_requested_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let bootstrap = temp.path().join("run/ephemeral/id/bootstrap/opencode");
+        ensure_default_config_files(&bootstrap).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(bootstrap.join("opencode.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["mcp"]["servers"]["skybox"]["command"][0],
+            CONTAINER_MCP_PATH
+        );
+        assert!(bootstrap.join("AGENTS.md").is_file());
+        assert!(!temp.path().join("run/ephemeral/id/auth.json").exists());
+        assert!(!temp
+            .path()
+            .join("run/ephemeral/id/bootstrap/opencode/auth.json")
+            .exists());
     }
 
     #[test]

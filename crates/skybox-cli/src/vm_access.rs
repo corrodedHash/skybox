@@ -39,22 +39,10 @@ fn port_range_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> (u16, u16)
     (start, max)
 }
 
-/// The VM SSH port range a new session container will be able to reach.
-/// Mirrors `vm/src/config.rs` (`VM_SSH_PORT` / `VM_SSH_PORT_MAX`).
+/// The VM SSH port range an `open`-mode session container will be able to
+/// reach. Mirrors `vm/src/config.rs` (`VM_SSH_PORT` / `VM_SSH_PORT_MAX`).
 pub fn planned_port_range() -> (u16, u16) {
     port_range_from_lookup(|name| env::var(name).ok())
-}
-
-pub fn network_arg_for_range(start: u16, max: u16) -> String {
-    format!("--network=pasta:-T,{start}-{max}")
-}
-
-/// Pasta `-T` maps only the configured VM loopback port range from the
-/// container's loopback to the host's loopback; the VM's passt forward stays
-/// bound to `127.0.0.1` and is not exposed to the LAN or other containers.
-pub fn network_arg() -> String {
-    let (start, max) = planned_port_range();
-    network_arg_for_range(start, max)
 }
 
 fn strip_managed(text: &str) -> String {
@@ -244,14 +232,6 @@ mod tests {
             config_home: root.join("config"),
             runtime_home: root.join("run"),
         }
-    }
-
-    #[test]
-    fn network_argument_is_scoped_to_the_vm_port_range() {
-        let arg = network_arg_for_range(4097, 4197);
-        assert_eq!(arg, "--network=pasta:-T,4097-4197");
-        assert!(!arg.contains("--map-host-loopback"));
-        assert!(!arg.contains("--network=host"));
     }
 
     #[test]

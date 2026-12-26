@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::config_store;
+use crate::network;
 use crate::paths::{
     canonical_project, parse_absolute_path, session_id, validate_project_path, Paths,
 };
@@ -44,6 +45,7 @@ impl Verb {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingKind {
     Image,
+    Network,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,11 +55,18 @@ struct SettingSpec {
     scopes: &'static [Scope],
 }
 
-const SETTINGS: &[SettingSpec] = &[SettingSpec {
-    name: "image",
-    kind: SettingKind::Image,
-    scopes: &[Scope::Project, Scope::Global],
-}];
+const SETTINGS: &[SettingSpec] = &[
+    SettingSpec {
+        name: "image",
+        kind: SettingKind::Image,
+        scopes: &[Scope::Project, Scope::Global],
+    },
+    SettingSpec {
+        name: "network",
+        kind: SettingKind::Network,
+        scopes: &[Scope::Global],
+    },
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
@@ -258,6 +267,18 @@ fn execute(paths: &Paths, cwd: &Path, request: &Request) -> Result<Outcome, Stri
             }),
             Action::Unset => update(paths, &target, &document.value, |document| {
                 unset_image(document, &target)
+            }),
+        },
+        SettingKind::Network => match &request.action {
+            Action::Get => Ok(Outcome {
+                stdout: Some(format!("{}\n", document.config.network.mode().as_str())),
+                note: None,
+            }),
+            Action::Set(mode) => update(paths, &target, &document.value, |document| {
+                network::set_config_network(document, mode)
+            }),
+            Action::Unset => update(paths, &target, &document.value, |document| {
+                network::unset_config_network(document)
             }),
         },
     }
@@ -904,4 +925,6 @@ mod tests {
         assert_eq!(outcome.note, None);
         assert_eq!(fs::read(&record_path).unwrap(), before);
     }
+
+    mod network_tests;
 }

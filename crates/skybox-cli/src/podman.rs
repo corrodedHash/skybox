@@ -20,6 +20,7 @@ use skybox_types::session::{BRIDGE_SOCKET_PATH, EXPORTS_ENV};
 use crate::agent::CONTAINER_MCP_PATH;
 use crate::images::PreparedImage;
 use crate::install;
+use crate::network::NetworkPolicy;
 use crate::preflight::resolve_podman_binary;
 
 pub fn podman_binary() -> Result<PathBuf, String> {
@@ -122,9 +123,12 @@ pub struct ContainerSpec {
     /// Host per-session runtime directory mounted at `/run/skybox` read-only;
     /// it contains the bridge socket and optional staged `vm/` SSH snapshot.
     pub runtime_dir: Option<PathBuf>,
-    /// Rootless pasta network argument mapping only the configured VM SSH
-    /// loopback port range into the container's loopback.
-    pub vm_network: String,
+    /// Effective network mode and allowed host-loopback TCP ports. The rootless
+    /// pasta argument is derived from this single canonical policy.
+    pub network: NetworkPolicy,
+    /// Per-run ownership token for ephemeral containers (used so an older
+    /// exiting run cannot remove a newer run's container).
+    pub ephemeral_token: Option<String>,
     pub exports_descriptor: String,
 }
 
@@ -169,7 +173,16 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.shared.auth_file));
     hash_path(&mut hasher, Some(&spec.mcp_binary));
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
-    hash_field(&mut hasher, spec.vm_network.as_bytes());
+    hash_field(
+        &mut hasher,
+        spec.network
+            .args(crate::vm_access::planned_port_range())
+            .as_bytes(),
+    );
+    hash_field(
+        &mut hasher,
+        spec.ephemeral_token.as_deref().unwrap_or("").as_bytes(),
+    );
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -222,6 +235,9 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
         "--label",
         format!("skybox.config={}", spec_fingerprint(spec)),
     );
+    if let Some(token) = &spec.ephemeral_token {
+        push_pair(&mut args, "--label", format!("skybox.ephemeral={token}"));
+    }
 
     // Rootless keep-id maps the image's non-root agent user (uid/gid 1000) to
     // the invoking host user; container root maps to a subuid.
@@ -232,7 +248,11 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
     args.push("--security-opt=no-new-privileges".into());
     args.push("--pids-limit=2048".into());
     push_pair(&mut args, "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g");
-    args.push(spec.vm_network.clone().into());
+    args.push(
+        spec.network
+            .args(crate::vm_access::planned_port_range())
+            .into(),
+    );
     push_pair(&mut args, "--workdir", &spec.workdir);
 
     let env_pairs = [
@@ -613,7 +633,8 @@ mod tests {
             shared: shared.clone(),
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
-            vm_network: crate::vm_access::network_arg_for_range(4097, 4197),
+            network: NetworkPolicy::open(),
+            ephemeral_token: None,
             exports_descriptor: exports_descriptor(&exports).to_string(),
         }
     }
@@ -712,6 +733,9 @@ mod tests {
             |label| label.starts_with("skybox.config=") && label.len() > "skybox.config=".len()
         ));
         assert!(labels.contains(&"skybox.managed=true"));
+        assert!(!labels
+            .iter()
+            .any(|label| label.starts_with("skybox.ephemeral=")));
         assert_eq!(&args[args.len() - 2..], ["sleep", "infinity"]);
     }
 
@@ -810,7 +834,8 @@ mod tests {
             shared,
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: None,
-            vm_network: crate::vm_access::network_arg_for_range(4097, 4197),
+            network: NetworkPolicy::open(),
+            ephemeral_token: None,
             exports_descriptor: r#"{"exports":[]}"#.to_owned(),
         };
         let args = strings(&run_args(
@@ -885,8 +910,61 @@ mod tests {
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
 
         let mut changed = spec.clone();
-        changed.vm_network = crate::vm_access::network_arg_for_range(4097, 4100);
+        changed.ephemeral_token = Some("token-a".to_owned());
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
+    }
+
+    #[test]
+    fn network_policy_changes_the_container_fingerprint() {
+        use crate::network::NetworkMode;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("work/project");
+        let session = temp.path().join("data/project-id");
+        let shared = SharedLayer {
+            config_dir: temp.path().join("agent/config/opencode"),
+            auth_file: temp.path().join("agent/opencode/auth.json"),
+        };
+        let spec = spec(&project, &session, &shared);
+
+        let mut host_only = spec.clone();
+        host_only.network = NetworkPolicy::canonical(NetworkMode::HostOnly, vec![11434]).unwrap();
+        assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&host_only));
+
+        let mut other_port = host_only.clone();
+        other_port.network =
+            NetworkPolicy::canonical(NetworkMode::HostOnly, vec![11434, 8080]).unwrap();
+        assert_ne!(spec_fingerprint(&host_only), spec_fingerprint(&other_port));
+    }
+
+    #[test]
+    fn host_only_args_restrict_egress_and_omit_the_vm_port_range() {
+        use crate::network::NetworkMode;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("work/project");
+        let session = temp.path().join("data/project-id");
+        let shared = SharedLayer {
+            config_dir: temp.path().join("agent/config/opencode"),
+            auth_file: temp.path().join("agent/opencode/auth.json"),
+        };
+        let mut spec = spec(&project, &session, &shared);
+        spec.network = NetworkPolicy::canonical(NetworkMode::HostOnly, vec![11434, 8080]).unwrap();
+        let args = strings(&run_args(&spec, RunKind::Persistent, &persistent_command()));
+        let network_args: Vec<&String> = args
+            .iter()
+            .filter(|arg| arg.starts_with("--network="))
+            .collect();
+        assert_eq!(network_args.len(), 1, "{network_args:?}");
+        let network = network_args[0];
+        assert_eq!(
+            network,
+            "--network=pasta:--ipv4-only,-o,127.0.0.1,-D,none,--no-icmp,--no-udp,-T,11434,-T,8080"
+        );
+        assert!(!network.contains("4097-4197"));
+        assert!(!network.contains("--network=host"));
+        assert!(!network.contains("--map-host-loopback"));
+        assert!(!network.contains("--map-gw"));
     }
 
     #[test]
