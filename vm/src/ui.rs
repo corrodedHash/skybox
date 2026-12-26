@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -20,9 +20,9 @@ macro_rules! warn {
     ($($arg:tt)*) => { crate::ui::warn(format_args!($($arg)*)) };
 }
 
-/// Terminal capabilities for one output stream.
+/// Capabilities for the stdout stream, which hosts the live spinner.
 ///
-/// `color` and `live` are both disabled by a non-terminal stream, `NO_COLOR`,
+/// `color` and `live` are both disabled by a non-terminal stdout, `NO_COLOR`,
 /// or `TERM=dumb`; plain output never emits ANSI escapes, spinner frames, or
 /// carriage-return overwrites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,16 +31,38 @@ pub struct Caps {
     pub live: bool,
 }
 
-pub fn detect_caps<F>(tty: bool, env: F) -> Caps
+/// Styling-only capability for a stream that never hosts the spinner (stderr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StyleCaps {
+    pub color: bool,
+}
+
+fn stream_enabled<F>(tty: bool, env: &F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
     let term_dumb = matches!(env("TERM").as_deref(), Some("dumb"));
     let no_color = env("NO_COLOR").is_some_and(|value| !value.is_empty());
-    let allowed = tty && !term_dumb && !no_color;
+    tty && !term_dumb && !no_color
+}
+
+pub fn detect_caps<F>(tty: bool, env: F) -> Caps
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let allowed = stream_enabled(tty, &env);
     Caps {
         color: allowed,
         live: allowed,
+    }
+}
+
+pub fn detect_style_caps<F>(tty: bool, env: F) -> StyleCaps
+where
+    F: Fn(&str) -> Option<String>,
+{
+    StyleCaps {
+        color: stream_enabled(tty, &env),
     }
 }
 
@@ -169,200 +191,8 @@ impl<T> Stage<T> {
     }
 }
 
-struct Active {
-    base: String,
-    sub: Option<String>,
-    note: Option<String>,
-    started: Instant,
-    frame: usize,
-}
-
-/// Stream-aware line/spinner renderer.
-///
-/// stdout and stderr have independent capabilities. The spinner always lives on
-/// stdout; other lines clear and re-render it only when it is actually active,
-/// and stderr output never receives stdout's clear/color sequences.
-struct Renderer {
-    stdout: Caps,
-    stderr: Caps,
-    active: Mutex<Option<Active>>,
-}
-
-impl Renderer {
-    fn new(stdout: Caps, stderr: Caps) -> Self {
-        Self {
-            stdout,
-            stderr,
-            active: Mutex::new(None),
-        }
-    }
-
-    fn stdout_style(&self) -> Style {
-        Style {
-            color: self.stdout.color,
-        }
-    }
-
-    fn stderr_style(&self) -> Style {
-        Style {
-            color: self.stderr.color,
-        }
-    }
-
-    fn lock_active(&self) -> MutexGuard<'_, Option<Active>> {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn render_active(&self, active: &Active) -> String {
-        render_live_line(
-            self.stdout_style(),
-            SPINNER[active.frame % SPINNER.len()],
-            &active.base,
-            active.sub.as_deref(),
-            active.note.as_deref(),
-            active.started.elapsed(),
-        )
-    }
-
-    fn active_for_output<'a>(&self, active: &'a Option<Active>) -> Option<&'a Active> {
-        if self.stdout.live {
-            active.as_ref()
-        } else {
-            None
-        }
-    }
-
-    fn update_active<W: Write>(&self, out: &mut W, update: impl FnOnce(&mut Active)) {
-        if !self.stdout.live {
-            return;
-        }
-        let mut active = self.lock_active();
-        if let Some(active) = active.as_mut() {
-            update(active);
-            let rendered = self.render_active(active);
-            let _ = write!(out, "\r\x1b[2K{rendered}");
-            let _ = out.flush();
-        }
-    }
-
-    fn begin<W: Write>(&self, base: String, sub: Option<String>, out: &mut W) {
-        if !self.stdout.live {
-            return;
-        }
-        let mut active = self.lock_active();
-        *active = Some(Active {
-            base,
-            sub,
-            note: None,
-            started: Instant::now(),
-            frame: 0,
-        });
-        if let Some(active) = active.as_ref() {
-            let rendered = self.render_active(active);
-            let _ = write!(out, "\r\x1b[2K{rendered}");
-            let _ = out.flush();
-        }
-    }
-
-    fn update_sub<W: Write>(&self, sub: Option<String>, out: &mut W) {
-        self.update_active(out, |active| active.sub = sub);
-    }
-
-    fn set_note<W: Write>(&self, note: Option<String>, out: &mut W) {
-        self.update_active(out, |active| active.note = note);
-    }
-
-    fn tick<W: Write>(&self, out: &mut W) {
-        self.update_active(out, |active| {
-            active.frame = active.frame.wrapping_add(1);
-        });
-    }
-
-    fn finish<W: Write>(&self, ok: bool, label: &str, elapsed: Duration, out: &mut W) {
-        let mut active = self.lock_active();
-        let had_active = active.take().is_some();
-        let line = render_result_line(self.stdout_style(), ok, label, elapsed);
-        if had_active {
-            let _ = writeln!(out, "\r\x1b[2K{line}");
-        } else {
-            let _ = writeln!(out, "{line}");
-        }
-        let _ = out.flush();
-    }
-
-    fn emit_stdout_line<W: Write>(&self, line: &str, out: &mut W) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
-            let _ = write!(
-                out,
-                "\r\x1b[2K{line}\n\r\x1b[2K{}",
-                self.render_active(active)
-            );
-        } else {
-            let _ = writeln!(out, "{line}");
-        }
-        let _ = out.flush();
-    }
-
-    fn emit_stderr_line<WOut: Write, WErr: Write>(
-        &self,
-        line: &str,
-        out: &mut WOut,
-        err: &mut WErr,
-    ) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
-            let _ = write!(out, "\r\x1b[2K");
-            let _ = out.flush();
-            let _ = writeln!(err, "{line}");
-            let _ = err.flush();
-            let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
-            let _ = out.flush();
-        } else {
-            let _ = writeln!(err, "{line}");
-            let _ = err.flush();
-        }
-    }
-
-    fn emit_raw_stdout<W: Write>(&self, text: &str, out: &mut W) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
-            let _ = write!(out, "\r\x1b[2K{text}");
-            if !text.ends_with('\n') {
-                let _ = writeln!(out);
-            }
-            let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
-        } else {
-            let _ = write!(out, "{text}");
-        }
-        let _ = out.flush();
-    }
-
-    fn emit_raw_stderr<WOut: Write, WErr: Write>(
-        &self,
-        text: &str,
-        out: &mut WOut,
-        err: &mut WErr,
-    ) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
-            let _ = write!(out, "\r\x1b[2K");
-            let _ = out.flush();
-            let _ = write!(err, "{text}");
-            if !text.ends_with('\n') {
-                let _ = writeln!(err);
-            }
-            let _ = err.flush();
-            let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
-            let _ = out.flush();
-        } else {
-            let _ = write!(err, "{text}");
-            let _ = err.flush();
-        }
-    }
-}
+mod renderer;
+use renderer::Renderer;
 
 struct Global {
     verbose: bool,
@@ -374,7 +204,8 @@ struct Global {
 impl Global {
     fn new(verbose: bool, dry_run: bool) -> Self {
         let stdout_caps = detect_caps(io::stdout().is_terminal(), |name| std::env::var(name).ok());
-        let stderr_caps = detect_caps(io::stderr().is_terminal(), |name| std::env::var(name).ok());
+        let stderr_caps =
+            detect_style_caps(io::stderr().is_terminal(), |name| std::env::var(name).ok());
         Self {
             verbose,
             show_details: verbose || dry_run,
@@ -611,7 +442,7 @@ pub fn run_stages<T>(ctx: &mut T, stages: &[Stage<T>]) -> Result<()> {
 fn run_one_stage<T>(ctx: &mut T, label: &str, run: fn(&mut T) -> Result<()>) -> Result<()> {
     clear_pending();
     let started = Instant::now();
-    let live = global().renderer.stdout.live;
+    let live = global().renderer.stdout_live();
     let spinner = if live {
         begin_active(label.to_owned(), None);
         Some(SpinnerThread::start())
@@ -641,7 +472,7 @@ fn run_phase<T>(ctx: &mut T, phase: Phase, stages: &[Stage<T>]) -> Result<()> {
     clear_pending();
     let label = phase.label();
     let started = Instant::now();
-    let live = global().renderer.stdout.live;
+    let live = global().renderer.stdout_live();
     let spinner = if live {
         begin_active(
             label.to_owned(),
@@ -691,91 +522,6 @@ mod tests {
         }
     }
 
-    fn renderer(stdout: (bool, bool), stderr: (bool, bool)) -> Renderer {
-        Renderer::new(
-            Caps {
-                color: stdout.0,
-                live: stdout.1,
-            },
-            Caps {
-                color: stderr.0,
-                live: stderr.1,
-            },
-        )
-    }
-
-    /// Shared chronological event log used to model cross-stream ordering.
-    #[derive(Clone, Default)]
-    struct EventLog(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
-
-    impl EventLog {
-        fn push(&self, text: &str) {
-            self.0.borrow_mut().push(text.to_owned());
-        }
-
-        fn take(&self) -> Vec<String> {
-            std::mem::take(&mut *self.0.borrow_mut())
-        }
-    }
-
-    /// Models Rust's line-buffered stdout: bytes before a newline stay buffered
-    /// until an explicit flush.
-    struct LineBufferedOut {
-        log: EventLog,
-        buffer: String,
-    }
-
-    impl LineBufferedOut {
-        fn new(log: EventLog) -> Self {
-            Self {
-                log,
-                buffer: String::new(),
-            }
-        }
-    }
-
-    impl Write for LineBufferedOut {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.buffer.push_str(&String::from_utf8_lossy(buf));
-            if let Some(index) = self.buffer.rfind('\n') {
-                let ready: String = self.buffer.drain(..=index).collect();
-                self.log.push(&ready);
-            }
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            if !self.buffer.is_empty() {
-                let ready = std::mem::take(&mut self.buffer);
-                self.log.push(&ready);
-            }
-            Ok(())
-        }
-    }
-
-    /// Models unbuffered stderr: each write is recorded immediately.
-    struct UnbufferedErr {
-        log: EventLog,
-    }
-
-    impl UnbufferedErr {
-        fn new(log: EventLog) -> Self {
-            Self { log }
-        }
-    }
-
-    impl Write for UnbufferedErr {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let text = String::from_utf8_lossy(buf);
-            self.log.push(&text);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn color_is_gated_by_tty_no_color_and_dumb_term() {
         assert_eq!(
@@ -812,6 +558,26 @@ mod tests {
                 color: false,
                 live: false
             }
+        );
+    }
+
+    #[test]
+    fn stderr_style_capability_is_styling_only_and_gated_by_stderr_tty() {
+        assert_eq!(
+            detect_style_caps(true, env(&[("TERM", "xterm-256color")])),
+            StyleCaps { color: true }
+        );
+        assert_eq!(
+            detect_style_caps(false, env(&[("TERM", "xterm-256color")])),
+            StyleCaps { color: false }
+        );
+        assert_eq!(
+            detect_style_caps(true, env(&[("TERM", "xterm"), ("NO_COLOR", "1")])),
+            StyleCaps { color: false }
+        );
+        assert_eq!(
+            detect_style_caps(true, env(&[("TERM", "dumb")])),
+            StyleCaps { color: false }
         );
     }
 
@@ -881,151 +647,5 @@ mod tests {
         ] {
             assert_eq!(text, "x");
         }
-    }
-
-    #[test]
-    fn non_spinner_stdout_lines_have_no_clear_sequences() {
-        let live = renderer((false, true), (false, true));
-        let mut out = Vec::new();
-        live.emit_stdout_line("skybox vm: plain", &mut out);
-        assert_eq!(String::from_utf8(out).unwrap(), "skybox vm: plain\n");
-
-        let mut out = Vec::new();
-        live.finish(true, "prepare", Duration::from_millis(400), &mut out);
-        let text = String::from_utf8(out).unwrap();
-        assert_eq!(text, "✔ prepare 0.4s\n");
-        assert!(!text.contains('\r'));
-        assert!(!text.contains('\x1b'));
-
-        let plain = renderer((false, false), (false, false));
-        let mut out = Vec::new();
-        plain.begin("prepare".to_owned(), None, &mut out);
-        plain.emit_stdout_line("line", &mut out);
-        plain.finish(true, "prepare", Duration::from_millis(400), &mut out);
-        assert_eq!(String::from_utf8(out).unwrap(), "line\n✔ prepare 0.4s\n");
-    }
-
-    #[test]
-    fn stderr_color_and_clear_are_gated_per_stream() {
-        // stdout is a color terminal with an active spinner; stderr is redirected.
-        let r = renderer((true, true), (false, false));
-        assert!(r.stdout_style().color);
-        assert!(!r.stderr_style().color);
-        assert_eq!(r.stderr_style().yellow("warning"), "warning");
-
-        let mut out = Vec::new();
-        r.begin("prepare".to_owned(), Some("preflight".to_owned()), &mut out);
-        out.clear();
-        let mut err = Vec::new();
-        r.emit_stderr_line(
-            &r.stderr_style().yellow("skybox vm: warning: x"),
-            &mut out,
-            &mut err,
-        );
-        let stderr_text = String::from_utf8(err).unwrap();
-        assert_eq!(stderr_text, "skybox vm: warning: x\n");
-        assert!(!stderr_text.contains('\x1b'));
-        assert!(!stderr_text.contains('\r'));
-        let stdout_text = String::from_utf8(out).unwrap();
-        assert!(stdout_text.starts_with("\r\x1b[2K"));
-        assert!(stdout_text.contains("prepare"));
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        r.emit_raw_stderr("raw error line", &mut out, &mut err);
-        let stderr_text = String::from_utf8(err).unwrap();
-        assert_eq!(stderr_text, "raw error line\n");
-        assert!(!stderr_text.contains('\x1b'));
-        assert!(!stderr_text.contains('\r'));
-
-        // Conversely, redirected stdout does not disable stderr color.
-        let r = renderer((false, false), (true, true));
-        assert!(!r.stdout_style().color);
-        assert!(r.stderr_style().color);
-        assert!(r.stderr_style().red("err").contains("\x1b[31m"));
-    }
-
-    #[test]
-    fn stderr_emitters_flush_stdout_clear_before_writing_stderr() {
-        // Line-buffered stdout: the clear sequence has no newline, so without an
-        // explicit flush it would enter the shared event stream only after the
-        // unbuffered stderr line.
-        let log = EventLog::default();
-        let mut out = LineBufferedOut::new(log.clone());
-        let mut err = UnbufferedErr::new(log.clone());
-        let r = renderer((false, true), (false, false));
-        r.begin(
-            "prepare".to_owned(),
-            Some("base image".to_owned()),
-            &mut out,
-        );
-        log.take();
-
-        r.emit_stderr_line("WARNING", &mut out, &mut err);
-        let text = log.take().concat();
-        assert!(text.starts_with("\r\x1b[2KWARNING\n"), "{text:?}");
-        let warning = text.find("WARNING").unwrap();
-        let redraw = text.find("prepare").unwrap();
-        assert!(warning < redraw, "{text:?}");
-
-        let log = EventLog::default();
-        let mut out = LineBufferedOut::new(log.clone());
-        let mut err = UnbufferedErr::new(log.clone());
-        let r = renderer((false, true), (false, false));
-        r.begin("prepare".to_owned(), None, &mut out);
-        log.take();
-
-        r.emit_raw_stderr("raw line", &mut out, &mut err);
-        let text = log.take().concat();
-        assert!(text.starts_with("\r\x1b[2Kraw line\n"), "{text:?}");
-        let raw = text.find("raw line").unwrap();
-        let redraw = text.find("prepare").unwrap();
-        assert!(raw < redraw, "{text:?}");
-    }
-
-    #[test]
-    fn spinner_clear_and_rerender_ordering_is_explicit() {
-        let r = renderer((false, true), (false, false));
-        let mut out = Vec::new();
-        r.begin(
-            "prepare".to_owned(),
-            Some("base image".to_owned()),
-            &mut out,
-        );
-        let initial = String::from_utf8(std::mem::take(&mut out)).unwrap();
-        assert!(initial.starts_with("\r\x1b[2K⠋ prepare"), "{initial:?}");
-        assert!(initial.contains("· base image"), "{initial:?}");
-
-        r.emit_stdout_line("skybox vm: detail", &mut out);
-        let mid = String::from_utf8(std::mem::take(&mut out)).unwrap();
-        assert!(
-            mid.starts_with("\r\x1b[2Kskybox vm: detail\n\r\x1b[2K"),
-            "{mid:?}"
-        );
-        assert!(mid.contains("prepare"), "{mid:?}");
-
-        let mut err = Vec::new();
-        r.emit_stderr_line("warning line", &mut out, &mut err);
-        assert_eq!(String::from_utf8(err).unwrap(), "warning line\n");
-        let stdout_text = String::from_utf8(std::mem::take(&mut out)).unwrap();
-        assert_eq!(
-            stdout_text.matches("\r\x1b[2K").count(),
-            2,
-            "{stdout_text:?}"
-        );
-
-        r.finish(
-            false,
-            "prepare (failed at base image)",
-            Duration::from_millis(400),
-            &mut out,
-        );
-        assert_eq!(
-            String::from_utf8(std::mem::take(&mut out)).unwrap(),
-            "\r\x1b[2K✖ prepare (failed at base image) 0.4s\n"
-        );
-
-        r.emit_stdout_line("after", &mut out);
-        assert_eq!(String::from_utf8(out).unwrap(), "after\n");
     }
 }

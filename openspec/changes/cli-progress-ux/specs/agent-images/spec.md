@@ -25,4 +25,3 @@ Plain `skybox` SHALL accept `--verbose`/`-v`, and truthy non-empty `SKYBOX_VERBO
 #### Scenario: Plain image preparation fallback
 - **WHEN** `skybox` prepares an image with non-terminal stderr, non-empty `NO_COLOR`, or `TERM=dumb`
 - **THEN** status output contains no ANSI escapes, no spinner animation, and no carriage returns, and still prints one plain `✔`/`✖` line per step (or the full verbose output when enabled).
-

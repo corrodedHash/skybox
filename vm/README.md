@@ -200,7 +200,7 @@ to it. The earlier `rust-script` bins are gone (D9 → D10 → D15 in
 | `src/access.rs` | per-run SSH material under XDG data, container staging, session runtime refresh |
 | `src/config.rs`, `src/values.rs` | environment/paths, id/port/size parsing, checksums |
 | `src/templates.rs` | `include_str!` of `templates/` plus `@NAME@` rendering |
-| `src/exec.rs`, `src/libvirt.rs`, `src/ssh.rs`, `src/ui.rs` | command plumbing, virsh, ssh, stage output |
+| `src/exec.rs`, `src/libvirt.rs`, `src/ssh.rs`, `src/ui.rs`, `src/ui/renderer.rs` | command plumbing, virsh, ssh, stage output and stream-aware line rendering |
 | `templates/` | `domain.xml.in`, `user-data.in`, `meta-data.in` |
 
 `vm/target/` is ignored. `cargo test` covers id/size parsing, the state

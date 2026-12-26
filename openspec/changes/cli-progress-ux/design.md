@@ -61,10 +61,11 @@ separate). Reopen if output grows into a richer interactive UI.
 ### 2. Global process UI config with buffered details
 
 `vm/src/ui.rs` keeps the process-wide verbose/dry-run/capability configuration
-behind a `Renderer` that tracks the active spinner line behind a mutex. stdout
-and stderr each have independent terminal capabilities (`color`/`live`), so
-stderr color and clear sequences are gated by stderr's own capability and
-never leak into a redirected file; the spinner always lives on stdout.
+behind a `Renderer` (`vm/src/ui/renderer.rs`) that tracks the active spinner line
+behind a mutex. stdout has full `Caps` (color + live spinner); stderr is modeled
+as a styling-only `StyleCaps` (color only), so stderr color and clear sequences
+are gated by stderr's own capability and never leak into a redirected file; the
+spinner always lives on stdout.
 `say!`/`detail!`/`warn!`/`error!` route through it; emitting a line while a
 spinner is actually active clears and re-renders the active line under the same
 lock, and ordinary output when no spinner is active gets no clear sequences.
