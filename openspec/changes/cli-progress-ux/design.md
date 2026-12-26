@@ -68,6 +68,10 @@ never leak into a redirected file; the spinner always lives on stdout.
 `say!`/`detail!`/`warn!`/`error!` route through it; emitting a line while a
 spinner is actually active clears and re-renders the active line under the same
 lock, and ordinary output when no spinner is active gets no clear sequences.
+When writing a stderr line around an active stdout spinner, the clear sequence
+is written and flushed to stdout before the stderr line, and stderr is flushed
+before the stdout spinner redraw, so line-buffered stdout preserves the observed
+`clear -> stderr line -> redraw` order.
 `detail!` prints immediately in verbose or dry-run mode and otherwise buffers
 per stage; the buffer is discarded on success and flushed to stderr on failure
 (`--verbose` or failure only). `set_stage_note` lets the SSH wait update an

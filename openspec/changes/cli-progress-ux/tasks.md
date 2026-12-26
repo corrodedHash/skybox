@@ -2,7 +2,7 @@
 
 ## 1. VM single-line stage/phase progress (items 1, 4)
 
-- [x] 1.1 Rework `vm/src/ui.rs` with capability gating (`NO_COLOR`, `TERM=dumb`, non-TTY), ANSI `Style`, pure `render_result_line`/`render_live_line`/`format_elapsed` helpers, a live spinner thread, clear/re-render of active line for detail output, and plain single-line fallback. Verify with `cargo test --manifest-path vm/Cargo.toml` unit tests covering color gating, plain fallback, failure lines, and elapsed formatting.
+- [x] 1.1 Rework `vm/src/ui.rs` with capability gating (`NO_COLOR`, `TERM=dumb`, non-TTY per stream), ANSI `Style`, pure `render_result_line`/`render_live_line`/`format_elapsed` helpers, a live spinner thread, clear/re-render of active line for detail output, and plain single-line fallback. Verify with `cargo test --manifest-path vm/Cargo.toml` unit tests covering color gating, plain fallback, failure lines, elapsed formatting, and flush ordering across a line-buffered stdout model.
 - [x] 1.2 Add `Phase`/`Stage` grouping: default `up` collapses to `prepare`/`boot`/`ssh`/`access`, `down` to `prepare`/`stop`/`access`/`cleanup`; `--verbose`/`-v` on `up`/`down` prints every `[n/N] name` line with timing and details; failures name the exact failing stage. Add `vm/src/cli.rs` verbose parsing tests and verify `cargo test --manifest-path vm/Cargo.toml`.
 
 ## 2. SSH probe suppression, cloud-init reporting, summary and errors (items 2, 5)

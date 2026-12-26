@@ -315,13 +315,15 @@ impl Renderer {
         let active = self.lock_active();
         if let Some(active) = self.active_for_output(&active) {
             let _ = write!(out, "\r\x1b[2K");
+            let _ = out.flush();
             let _ = writeln!(err, "{line}");
+            let _ = err.flush();
             let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
             let _ = out.flush();
         } else {
             let _ = writeln!(err, "{line}");
+            let _ = err.flush();
         }
-        let _ = err.flush();
     }
 
     fn emit_raw_stdout<W: Write>(&self, text: &str, out: &mut W) {
@@ -347,16 +349,18 @@ impl Renderer {
         let active = self.lock_active();
         if let Some(active) = self.active_for_output(&active) {
             let _ = write!(out, "\r\x1b[2K");
+            let _ = out.flush();
             let _ = write!(err, "{text}");
             if !text.ends_with('\n') {
                 let _ = writeln!(err);
             }
+            let _ = err.flush();
             let _ = write!(out, "\r\x1b[2K{}", self.render_active(active));
             let _ = out.flush();
         } else {
             let _ = write!(err, "{text}");
+            let _ = err.flush();
         }
-        let _ = err.flush();
     }
 }
 
@@ -700,6 +704,78 @@ mod tests {
         )
     }
 
+    /// Shared chronological event log used to model cross-stream ordering.
+    #[derive(Clone, Default)]
+    struct EventLog(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+    impl EventLog {
+        fn push(&self, text: &str) {
+            self.0.borrow_mut().push(text.to_owned());
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.borrow_mut())
+        }
+    }
+
+    /// Models Rust's line-buffered stdout: bytes before a newline stay buffered
+    /// until an explicit flush.
+    struct LineBufferedOut {
+        log: EventLog,
+        buffer: String,
+    }
+
+    impl LineBufferedOut {
+        fn new(log: EventLog) -> Self {
+            Self {
+                log,
+                buffer: String::new(),
+            }
+        }
+    }
+
+    impl Write for LineBufferedOut {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.buffer.push_str(&String::from_utf8_lossy(buf));
+            if let Some(index) = self.buffer.rfind('\n') {
+                let ready: String = self.buffer.drain(..=index).collect();
+                self.log.push(&ready);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if !self.buffer.is_empty() {
+                let ready = std::mem::take(&mut self.buffer);
+                self.log.push(&ready);
+            }
+            Ok(())
+        }
+    }
+
+    /// Models unbuffered stderr: each write is recorded immediately.
+    struct UnbufferedErr {
+        log: EventLog,
+    }
+
+    impl UnbufferedErr {
+        fn new(log: EventLog) -> Self {
+            Self { log }
+        }
+    }
+
+    impl Write for UnbufferedErr {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let text = String::from_utf8_lossy(buf);
+            self.log.push(&text);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn color_is_gated_by_tty_no_color_and_dumb_term() {
         assert_eq!(
@@ -867,6 +943,44 @@ mod tests {
         assert!(!r.stdout_style().color);
         assert!(r.stderr_style().color);
         assert!(r.stderr_style().red("err").contains("\x1b[31m"));
+    }
+
+    #[test]
+    fn stderr_emitters_flush_stdout_clear_before_writing_stderr() {
+        // Line-buffered stdout: the clear sequence has no newline, so without an
+        // explicit flush it would enter the shared event stream only after the
+        // unbuffered stderr line.
+        let log = EventLog::default();
+        let mut out = LineBufferedOut::new(log.clone());
+        let mut err = UnbufferedErr::new(log.clone());
+        let r = renderer((false, true), (false, false));
+        r.begin(
+            "prepare".to_owned(),
+            Some("base image".to_owned()),
+            &mut out,
+        );
+        log.take();
+
+        r.emit_stderr_line("WARNING", &mut out, &mut err);
+        let text = log.take().concat();
+        assert!(text.starts_with("\r\x1b[2KWARNING\n"), "{text:?}");
+        let warning = text.find("WARNING").unwrap();
+        let redraw = text.find("prepare").unwrap();
+        assert!(warning < redraw, "{text:?}");
+
+        let log = EventLog::default();
+        let mut out = LineBufferedOut::new(log.clone());
+        let mut err = UnbufferedErr::new(log.clone());
+        let r = renderer((false, true), (false, false));
+        r.begin("prepare".to_owned(), None, &mut out);
+        log.take();
+
+        r.emit_raw_stderr("raw line", &mut out, &mut err);
+        let text = log.take().concat();
+        assert!(text.starts_with("\r\x1b[2Kraw line\n"), "{text:?}");
+        let raw = text.find("raw line").unwrap();
+        let redraw = text.find("prepare").unwrap();
+        assert!(raw < redraw, "{text:?}");
     }
 
     #[test]

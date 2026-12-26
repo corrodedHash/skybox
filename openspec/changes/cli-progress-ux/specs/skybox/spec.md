@@ -24,11 +24,11 @@ The VM lifecycle commands SHALL present concise single-line progress. By default
 
 ### Requirement: VM terminal capability fallback
 
-VM progress SHALL overwrite a single live line with a red `✖` failure result and elapsed time on failure. When stdout is not a terminal, `NO_COLOR` is non-empty, or `TERM=dumb`, output MUST omit ANSI color, spinner animation, and carriage-return overwrites, falling back to plain single-line results; lines emitted with no active spinner MUST NOT include clear sequences.
+VM progress SHALL overwrite a single live line with a red `✖` failure result and elapsed time on failure. Color and spinner capability SHALL be detected per stream: non-terminal streams, non-empty `NO_COLOR`, and `TERM=dumb` disable ANSI color and spinner animation for that stream. Disabled output MUST use plain single-line results with no carriage returns, and lines with no active spinner MUST NOT include clear sequences.
 
 #### Scenario: Plain fallback without ANSI or overwrites
-- **WHEN** `skybox vm up`/`down` runs with non-terminal stdout, non-empty `NO_COLOR`, or `TERM=dumb`
-- **THEN** output contains no ANSI escape sequences, no spinner frames, and no carriage-return overwrites, and completed phases or verbose stages print plain `✔`/`✖` result lines with elapsed time.
+- **WHEN** `skybox vm up`/`down` runs with a non-terminal stdout, non-empty `NO_COLOR`, or `TERM=dumb`
+- **THEN** each disabled stream omits ANSI escapes, spinner frames, and carriage-return overwrites (`NO_COLOR` and `TERM=dumb` disable both streams), and completed phases or verbose stages print plain `✔`/`✖` result lines with elapsed time.
 
 #### Scenario: Non-spinner and redirected-stderr output stays clean
 - **WHEN** `skybox vm` writes an ordinary stdout line with no active spinner, or writes stderr while stderr is redirected on a terminal stdout
