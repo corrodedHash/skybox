@@ -12,15 +12,22 @@ struct Active {
     frame: usize,
 }
 
+struct State {
+    active: Option<Active>,
+    suspended: u32,
+}
+
 /// Stream-aware line/spinner renderer.
 ///
 /// stdout and stderr have independent capabilities. The spinner always lives on
 /// stdout; other lines clear and re-render it only when it is actually active,
-/// and stderr output never receives stdout's clear/color sequences.
+/// and stderr output never receives stdout's clear/color sequences. A live line
+/// can be suspended around an interactive child (for example `sudo -v`) so the
+/// child's prompt and input are neither overwritten nor redrawn over.
 pub(super) struct Renderer {
     stdout: Caps,
     stderr: StyleCaps,
-    active: Mutex<Option<Active>>,
+    state: Mutex<State>,
 }
 
 impl Renderer {
@@ -28,7 +35,10 @@ impl Renderer {
         Self {
             stdout,
             stderr,
-            active: Mutex::new(None),
+            state: Mutex::new(State {
+                active: None,
+                suspended: 0,
+            }),
         }
     }
 
@@ -48,8 +58,8 @@ impl Renderer {
         }
     }
 
-    fn lock_active(&self) -> MutexGuard<'_, Option<Active>> {
-        self.active
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -65,9 +75,9 @@ impl Renderer {
         )
     }
 
-    fn active_for_output<'a>(&self, active: &'a Option<Active>) -> Option<&'a Active> {
-        if self.stdout.live {
-            active.as_ref()
+    fn active_for_output<'a>(&self, state: &'a State) -> Option<&'a Active> {
+        if self.stdout.live && state.suspended == 0 {
+            state.active.as_ref()
         } else {
             None
         }
@@ -77,12 +87,15 @@ impl Renderer {
         if !self.stdout.live {
             return;
         }
-        let mut active = self.lock_active();
-        if let Some(active) = active.as_mut() {
+        let mut state = self.lock_state();
+        let suspended = state.suspended > 0;
+        if let Some(active) = state.active.as_mut() {
             update(active);
-            let rendered = self.render_active(active);
-            let _ = write!(out, "\r\x1b[2K{rendered}");
-            let _ = out.flush();
+            if !suspended {
+                let rendered = self.render_active(active);
+                let _ = write!(out, "\r\x1b[2K{rendered}");
+                let _ = out.flush();
+            }
         }
     }
 
@@ -90,18 +103,50 @@ impl Renderer {
         if !self.stdout.live {
             return;
         }
-        let mut active = self.lock_active();
-        *active = Some(Active {
+        let mut state = self.lock_state();
+        state.active = Some(Active {
             base,
             sub,
             note: None,
             started: Instant::now(),
             frame: 0,
         });
-        if let Some(active) = active.as_ref() {
-            let rendered = self.render_active(active);
-            let _ = write!(out, "\r\x1b[2K{rendered}");
+        if state.suspended == 0 {
+            if let Some(active) = state.active.as_ref() {
+                let rendered = self.render_active(active);
+                let _ = write!(out, "\r\x1b[2K{rendered}");
+                let _ = out.flush();
+            }
+        }
+    }
+
+    pub(super) fn suspend<W: Write>(&self, out: &mut W) {
+        if !self.stdout.live {
+            return;
+        }
+        let mut state = self.lock_state();
+        state.suspended += 1;
+        if state.suspended == 1 && state.active.is_some() {
+            let _ = write!(out, "\r\x1b[2K");
             let _ = out.flush();
+        }
+    }
+
+    pub(super) fn resume<W: Write>(&self, out: &mut W) {
+        if !self.stdout.live {
+            return;
+        }
+        let mut state = self.lock_state();
+        if state.suspended == 0 {
+            return;
+        }
+        state.suspended -= 1;
+        if state.suspended == 0 {
+            if let Some(active) = state.active.as_ref() {
+                let rendered = self.render_active(active);
+                let _ = write!(out, "\r\x1b[2K{rendered}");
+                let _ = out.flush();
+            }
         }
     }
 
@@ -120,10 +165,10 @@ impl Renderer {
     }
 
     pub(super) fn finish<W: Write>(&self, ok: bool, label: &str, elapsed: Duration, out: &mut W) {
-        let mut active = self.lock_active();
-        let had_active = active.take().is_some();
+        let mut state = self.lock_state();
+        let had_active = state.active.take().is_some();
         let line = render_result_line(self.stdout_style(), ok, label, elapsed);
-        if had_active {
+        if had_active && state.suspended == 0 {
             let _ = writeln!(out, "\r\x1b[2K{line}");
         } else {
             let _ = writeln!(out, "{line}");
@@ -132,8 +177,8 @@ impl Renderer {
     }
 
     pub(super) fn emit_stdout_line<W: Write>(&self, line: &str, out: &mut W) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
+        let state = self.lock_state();
+        if let Some(active) = self.active_for_output(&state) {
             let _ = write!(
                 out,
                 "\r\x1b[2K{line}\n\r\x1b[2K{}",
@@ -151,8 +196,8 @@ impl Renderer {
         out: &mut WOut,
         err: &mut WErr,
     ) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
+        let state = self.lock_state();
+        if let Some(active) = self.active_for_output(&state) {
             let _ = write!(out, "\r\x1b[2K");
             let _ = out.flush();
             let _ = writeln!(err, "{line}");
@@ -166,8 +211,8 @@ impl Renderer {
     }
 
     pub(super) fn emit_raw_stdout<W: Write>(&self, text: &str, out: &mut W) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
+        let state = self.lock_state();
+        if let Some(active) = self.active_for_output(&state) {
             let _ = write!(out, "\r\x1b[2K{text}");
             if !text.ends_with('\n') {
                 let _ = writeln!(out);
@@ -185,8 +230,8 @@ impl Renderer {
         out: &mut WOut,
         err: &mut WErr,
     ) {
-        let active = self.lock_active();
-        if let Some(active) = self.active_for_output(&active) {
+        let state = self.lock_state();
+        if let Some(active) = self.active_for_output(&state) {
             let _ = write!(out, "\r\x1b[2K");
             let _ = out.flush();
             let _ = write!(err, "{text}");
@@ -436,5 +481,68 @@ mod tests {
 
         r.emit_stdout_line("after", &mut out);
         assert_eq!(String::from_utf8(out).unwrap(), "after\n");
+    }
+
+    #[test]
+    fn suspended_live_line_clears_once_and_resumes_after_nested_guards() {
+        let r = renderer((false, true), false);
+        let mut out = Vec::new();
+        r.begin("prepare".to_owned(), Some("preflight".to_owned()), &mut out);
+        let initial = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(initial.starts_with("\r\x1b[2K⠋ prepare"), "{initial:?}");
+
+        r.suspend(&mut out);
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut out)).unwrap(),
+            "\r\x1b[2K"
+        );
+
+        // Spinner updates and ordinary lines must not clear or redraw the
+        // terminal while an interactive child owns the prompt.
+        r.tick(&mut out);
+        r.update_sub(Some("wait for ssh".to_owned()), &mut out);
+        r.set_note(Some("prompt".to_owned()), &mut out);
+        assert!(out.is_empty());
+        r.emit_stdout_line("prompt line", &mut out);
+        assert_eq!(
+            String::from_utf8(std::mem::take(&mut out)).unwrap(),
+            "prompt line\n"
+        );
+
+        // Nested suspension clears and resumes only once.
+        r.suspend(&mut out);
+        r.suspend(&mut out);
+        assert!(out.is_empty());
+        r.resume(&mut out);
+        assert!(out.is_empty());
+        let mut err = Vec::new();
+        r.emit_stderr_line("warning", &mut out, &mut err);
+        assert_eq!(String::from_utf8(err).unwrap(), "warning\n");
+        assert!(out.is_empty());
+        r.resume(&mut out);
+        assert!(out.is_empty());
+
+        r.resume(&mut out);
+        let redrawn = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(redrawn.starts_with("\r\x1b[2K⠙ prepare"), "{redrawn:?}");
+        assert!(redrawn.contains("wait for ssh"), "{redrawn:?}");
+        assert!(redrawn.contains("prompt"), "{redrawn:?}");
+
+        r.tick(&mut out);
+        let ticked = String::from_utf8(std::mem::take(&mut out)).unwrap();
+        assert!(ticked.starts_with("\r\x1b[2K"), "{ticked:?}");
+        assert!(ticked.contains("prepare"), "{ticked:?}");
+    }
+
+    #[test]
+    fn suspend_and_resume_are_noops_without_live_stdout() {
+        let r = renderer((false, false), false);
+        let mut out = Vec::new();
+        r.begin("prepare".to_owned(), None, &mut out);
+        r.suspend(&mut out);
+        r.resume(&mut out);
+        r.resume(&mut out);
+        r.finish(true, "prepare", Duration::from_millis(400), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "✔ prepare 0.4s\n");
     }
 }

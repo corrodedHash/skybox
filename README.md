@@ -1349,7 +1349,9 @@ waiting and only the last lines are printed if boot times out, and cloud-init
 completion/failure is reported clearly. The end-of-run summary lists the run,
 domain, alias, ssh command, latest alias, rsync copy line, and stop/list
 commands. `NO_COLOR`, `TERM=dumb`, or non-terminal output disable color and
-spinner animation and use plain single-line results. Each `up` creates a per-run ed25519
+spinner animation and use plain single-line results. During the interactive
+`sudo` password prompt the live spinner is cleared and paused, then resumed
+afterward, so the prompt and input remain visible. Each `up` creates a per-run ed25519
 key, bakes the public half into a cloud-init seed, and defines a libvirt domain
 (`qemu:///system`, KVM, 4G, ssh forwarded to the first free loopback port from
 4097) booting a pinned Debian 13 cloud image. QEMU runs as libvirt's own

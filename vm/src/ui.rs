@@ -327,6 +327,30 @@ pub fn raw_stderr(text: &str) {
     write_raw_stderr(text);
 }
 
+/// Pause the live progress line while an interactive child (such as `sudo -v`)
+/// owns the terminal. The active line is cleared before the prompt and
+/// re-rendered when the guard drops; nested guards resume only once.
+pub struct LiveSuspend {
+    _private: (),
+}
+
+impl Drop for LiveSuspend {
+    fn drop(&mut self) {
+        let global = global();
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        global.renderer.resume(&mut out);
+    }
+}
+
+pub fn suspend_live() -> LiveSuspend {
+    let global = global();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    global.renderer.suspend(&mut out);
+    LiveSuspend { _private: () }
+}
+
 fn clear_pending() {
     lock_pending(global()).clear();
 }
