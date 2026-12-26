@@ -341,9 +341,11 @@ persistent shared layer. Ephemeral runs are not registered in `record.json` or
 `skybox list` and are removed on exit; stale residue from an interrupted run is
 cleaned on the next ephemeral launch. Only **one ephemeral run per project** is
 supported: the slot is deterministic, so a new `skybox --ephemeral` launch
-replaces an active prior run's container and runtime directory. Each run records
+replaces an active prior run's container and runtime directory. Slot
+replacement and cleanup are serialized by a per-project lock; each run records
 an ownership token in its runtime directory and container label, and an older
-exiting run does not remove a newer run's container or runtime directory.
+exiting or failing run does not remove a newer run's container or runtime
+directory.
 `--bridge` is refused with `--ephemeral` because bridge state, origins, and
 audit logs are persistent. `XDG_RUNTIME_DIR` is usually tmpfs, but swap can
 still hold pages; a SIGKILL leaves residue in the runtime directory until the

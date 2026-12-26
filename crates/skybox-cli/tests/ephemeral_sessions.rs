@@ -432,6 +432,99 @@ fn stale_cleanup_keeps_runtime_dir_when_stale_container_removal_fails() {
     )));
 }
 
+#[test]
+fn setup_failure_overlapping_a_newer_launch_stays_serialized_and_owned() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (eid, run_dir) = env.ephemeral(&project);
+    let container = env.fake.join("containers").join(format!("skybox-{eid}"));
+    let run_gate_a = env.temp.path().join("run-a");
+    let run_gate_a_s = run_gate_a.display().to_string();
+    let exec_gate_b = env.temp.path().join("exec-b");
+    let exec_gate_b_s = exec_gate_b.display().to_string();
+
+    // First launch pauses inside container ensure (while holding the slot lock
+    // and after writing its run token), then will fail.
+    let mut first = env
+        .skybox_command(
+            &project,
+            &["--ephemeral"],
+            &[
+                ("FAKE_PODMAN_RUN_GATE", &run_gate_a_s),
+                ("FAKE_PODMAN_RUN_FAIL", "1"),
+            ],
+        )
+        .spawn()
+        .unwrap();
+    wait_for_file(&env.temp.path().join("run-a.started"));
+    let first_token = fs::read_to_string(run_dir.join("run-token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert!(!first_token.is_empty());
+    assert!(
+        !container.exists(),
+        "failing run must not have created a container"
+    );
+
+    // Second launch starts while the first holds the slot lock and must wait
+    // rather than replacing the active slot.
+    let mut second = env
+        .skybox_command(
+            &project,
+            &["--ephemeral"],
+            &[("FAKE_PODMAN_EXEC_GATE", &exec_gate_b_s)],
+        )
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while env
+        .podman_invocations()
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("info"))
+        .count()
+        < 2
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second launch did not reach preflight"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        fs::read_to_string(run_dir.join("run-token"))
+            .unwrap()
+            .trim(),
+        first_token,
+        "second launch must wait for the held slot lock"
+    );
+    assert!(!container.exists());
+
+    // The failing first run cleans only its own slot and releases the lock.
+    fs::write(env.temp.path().join("run-a.release"), "go").unwrap();
+    let first_status = first.wait().unwrap();
+    assert!(!first_status.success(), "paused run was configured to fail");
+
+    // Second launch now owns the slot; the older failure cleanup must not
+    // remove its container or runtime directory.
+    wait_for_file(&env.temp.path().join("exec-b.started"));
+    assert!(container.exists());
+    assert!(run_dir.exists());
+    let second_token = fs::read_to_string(run_dir.join("run-token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_ne!(second_token, first_token);
+
+    fs::write(env.temp.path().join("exec-b.release"), "go").unwrap();
+    assert!(second.wait().unwrap().success());
+    assert!(!container.exists());
+    assert!(!run_dir.exists());
+    assert!(!env.data.join("skybox/sessions").exists());
+    assert!(!env.state.join("skybox/sessions").exists());
+}
+
 fn wait_for_file(path: &std::path::Path) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !path.exists() {

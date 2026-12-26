@@ -150,6 +150,15 @@ case "$1" in
       esac
     done
     if [ "$detach" = 1 ]; then
+      run_gate="${FAKE_PODMAN_RUN_GATE:-}"
+      if [ -n "$run_gate" ]; then
+        : > "$run_gate.started"
+        while [ ! -f "$run_gate.release" ]; do sleep 0.02; done
+      fi
+      if [ "${FAKE_PODMAN_RUN_FAIL:-0}" = "1" ]; then
+        echo "run failed" >&2
+        exit 1
+      fi
       dir="$state/containers/$name"
       mkdir -p "$dir"
       echo true > "$dir/running"

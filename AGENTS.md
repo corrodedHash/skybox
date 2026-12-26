@@ -81,8 +81,9 @@ change's design says otherwise).
   stale residue on the next ephemeral launch, refuses `--bridge` before
   image/state work, and treats explicit `--image` as per-run only. Only one
   ephemeral run per project is supported: the deterministic slot is replaced by
-  a new launch, and a per-run ownership token (runtime file + container label)
-  ensures an older exiting run never removes a newer run's container or runtime
+  a new launch, a per-project slot lock serializes replacement/cleanup, and a
+  per-run ownership token (runtime file + container label) ensures an older
+  exiting or failing run never removes a newer run's container or runtime
   directory; container removal happens before runtime-directory deletion.
 - Session identity is `<sanitized-basename>-<sha256(canonical realpath)[:12]>`;
   one persistent logical session per canonical project directory; container name
