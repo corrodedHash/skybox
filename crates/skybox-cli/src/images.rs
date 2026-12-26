@@ -8,16 +8,16 @@
 //! touched.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::install;
 use crate::paths::parse_absolute_path;
+use crate::progress::Reporter;
 
 pub const BUILTIN_DEFAULT: &str = "default";
 pub const BUILTIN_IMAGES: &[&str] = &[BUILTIN_DEFAULT];
@@ -458,10 +458,6 @@ pub fn plan_image(
     }
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
-}
-
 fn report<T>(result: Result<T, String>) -> Result<T, i32> {
     result.map_err(|error| {
         eprintln!("skybox: {error}");
@@ -508,57 +504,28 @@ pub fn image_id(podman: &Path, reference: &str) -> Result<String, String> {
     Ok(id)
 }
 
-fn run_podman_display(
-    podman: &Path,
-    args: &[OsString],
-    program: &str,
-    failure: &str,
-) -> Result<(), i32> {
-    match Command::new(podman).args(args).status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => {
-            eprintln!(
-                "skybox: {failure} (exit {}) — project and session state were not changed",
-                exit_code(status)
-            );
-            Err(exit_code(status).max(1))
-        }
-        Err(error) => {
-            eprintln!("skybox: could not run {program}: {error}");
-            Err(127)
-        }
-    }
-}
-
 fn build_local_image(
     podman: &Path,
+    reporter: &Reporter,
     tag: &str,
     containerfile: &Path,
     context: &Path,
     base: Option<&BaseProfilePlan>,
     label: &str,
 ) -> Result<(), i32> {
-    eprintln!(
-        "skybox: building {label} ({tag}) from {}",
-        containerfile.display()
-    );
-    let mut args: Vec<OsString> = vec![
-        OsString::from("build"),
-        OsString::from("--tag"),
-        OsString::from(tag),
-    ];
+    let mut command = Command::new(podman);
+    command.args(["build", "--tag", tag]);
     if let Some(base) = base {
-        args.push(OsString::from("--build-arg"));
-        args.push(OsString::from(format!("SKYBOX_BASE={}", base.tag)));
+        command.args(["--build-arg", &format!("SKYBOX_BASE={}", base.tag)]);
     }
-    args.push(OsString::from("--file"));
-    args.push(containerfile.as_os_str().to_owned());
-    args.push(context.as_os_str().to_owned());
-    run_podman_display(
-        podman,
-        &args,
+    command.arg("--file").arg(containerfile).arg(context);
+    reporter.run_step(
+        command,
         "podman build",
-        &format!("image build failed for `{label}`"),
+        &format!("building {label} ({tag})"),
+        &format!("built {label} ({tag})"),
+        &format!("build failed for {label} ({tag})"),
+        &format!("image build failed for {label}"),
     )
 }
 
@@ -571,13 +538,16 @@ pub fn prepare_image(
     name: &str,
     images_dir: &Path,
     version: &str,
+    verbose: bool,
 ) -> Result<PreparedImage, i32> {
+    let reporter = Reporter::from_env(verbose);
     let plan = report(plan_image(config, name, images_dir, version))?;
     match plan {
         ImagePlan::LocalBuild(local) => {
             if let Some(base) = &local.base {
                 build_local_image(
                     podman,
+                    &reporter,
                     &base.tag,
                     &base.containerfile,
                     &base.context,
@@ -587,6 +557,7 @@ pub fn prepare_image(
             }
             build_local_image(
                 podman,
+                &reporter,
                 &local.tag,
                 &local.containerfile,
                 &local.context,
@@ -601,12 +572,14 @@ pub fn prepare_image(
         }
         ImagePlan::Prebuilt { reference } => {
             if !report(image_exists(podman, &reference))? {
-                eprintln!("skybox: pulling image `{name}` ({reference})");
-                let args = vec![OsString::from("pull"), OsString::from(reference.clone())];
-                run_podman_display(
-                    podman,
-                    &args,
+                let mut command = Command::new(podman);
+                command.args(["pull", &reference]);
+                reporter.run_step(
+                    command,
                     "podman pull",
+                    &format!("pulling image `{name}` ({reference})"),
+                    &format!("pulled image `{name}` ({reference})"),
+                    &format!("pull failed for image `{name}` ({reference})"),
                     &format!("image pull failed for `{name}`"),
                 )?;
             }

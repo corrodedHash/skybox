@@ -53,7 +53,11 @@ case "$1" in
     exit 1
     ;;
   build)
-    if [ "${FAKE_PODMAN_FAIL_BUILD:-0}" = "1" ]; then echo "Containerfile failed" >&2; exit 1; fi
+    if [ "${FAKE_PODMAN_FAIL_BUILD:-0}" = "1" ]; then
+      echo "STEP 1/1: FROM scratch" >&2
+      echo "Containerfile failed" >&2
+      exit 1
+    fi
     shift
     ref=""
     while [ $# -gt 0 ]; do
@@ -63,14 +67,27 @@ case "$1" in
         *) shift;;
       esac
     done
+    if [ "${FAKE_PODMAN_CHATTY:-0}" = "1" ]; then
+      echo "STEP 1/1: FROM scratch" >&2
+      echo "--> Using cache" >&2
+      echo "Successfully tagged $ref" >&2
+    fi
     key=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '_')
     mkdir -p "$state/images"
     echo "${FAKE_PODMAN_IMAGE_ID:-sha256:fake-image}" > "$state/images/$key"
     exit 0
     ;;
   pull)
-    if [ "${FAKE_PODMAN_FAIL_PULL:-0}" = "1" ]; then echo "pull failed" >&2; exit 1; fi
+    if [ "${FAKE_PODMAN_FAIL_PULL:-0}" = "1" ]; then
+      echo "Trying to pull $2" >&2
+      echo "pull failed" >&2
+      exit 1
+    fi
     ref="$2"
+    if [ "${FAKE_PODMAN_CHATTY:-0}" = "1" ]; then
+      echo "Trying to pull $ref" >&2
+      echo "Writing manifest to image destination" >&2
+    fi
     key=$(printf '%s' "$ref" | tr -c 'A-Za-z0-9' '_')
     mkdir -p "$state/images"
     echo "${FAKE_PODMAN_IMAGE_ID:-sha256:fake-image}" > "$state/images/$key"
@@ -1084,10 +1101,15 @@ fn invalid_config_and_failed_image_build_leave_state_untouched() {
     fs::write(&config_path, r#"{"default_image":"default"}"#).unwrap();
     let output = env.skybox_env(&project, &[], &[("FAKE_PODMAN_FAIL_BUILD", "1")]);
     assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("image build failed"), "{err}");
     assert!(
-        stderr(&output).contains("image build failed"),
-        "{}",
-        stderr(&output)
+        err.contains("✖ build failed for base profile `arch-1`"),
+        "concise failure line missing: {err}"
+    );
+    assert!(
+        err.contains("Containerfile failed") && err.contains("STEP 1/1"),
+        "full podman output must be replayed on failure: {err}"
     );
     assert!(!data_dir.exists());
     assert!(!state_dir.exists());
@@ -1388,6 +1410,108 @@ fn stale_container_image_ref_or_config_label_recreates_preserving_state() {
 }
 
 #[test]
+fn quiet_image_build_and_pull_output_collapse_and_verbose_replays_it() {
+    let version = env!("CARGO_PKG_VERSION");
+    let base_tag = format!("localhost/skybox-base/arch-1:{version}");
+    let default_tag = format!("localhost/skybox/default:{version}");
+
+    // Default launch: cached build chatter is captured, one concise line per
+    // build, no STEP/Successfully tagged lines.
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let output = env.skybox_env(&project, &[], &[("FAKE_PODMAN_CHATTY", "1")]);
+    assert_ok(&output);
+    let err = stderr(&output);
+    assert!(!err.contains("STEP 1/1"), "build chatter leaked: {err}");
+    assert!(
+        !err.contains("Successfully tagged"),
+        "build chatter leaked: {err}"
+    );
+    assert!(err.contains("✔"), "{err}");
+    assert!(
+        err.contains(&format!("built base profile `arch-1` ({base_tag})")),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("built image `default` ({default_tag})")),
+        "{err}"
+    );
+
+    // Pull chatter is captured the same way.
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let config_path = env.config.join("skybox/config.json");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        format!(
+            r#"{{"images":{{"node":"docker.io/library/node:24"}},"projects":{{"{}":"node"}}}}"#,
+            project.display()
+        ),
+    )
+    .unwrap();
+    let output = env.skybox_env(&project, &[], &[("FAKE_PODMAN_CHATTY", "1")]);
+    assert_ok(&output);
+    let err = stderr(&output);
+    assert!(
+        !err.contains("Writing manifest"),
+        "pull chatter leaked: {err}"
+    );
+    assert!(
+        err.contains("✔") && err.contains("pulled image `node` (docker.io/library/node:24)"),
+        "{err}"
+    );
+
+    // --verbose on the root launch flag streams the full podman output.
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let output = env.skybox_env(&project, &["--verbose"], &[("FAKE_PODMAN_CHATTY", "1")]);
+    assert_ok(&output);
+    let err = stderr(&output);
+    assert!(err.contains("STEP 1/1"), "verbose output missing: {err}");
+    assert!(
+        err.contains("Successfully tagged"),
+        "verbose output missing: {err}"
+    );
+    assert!(
+        err.contains(&format!("✔ built image `default` ({default_tag})")),
+        "{err}"
+    );
+
+    // Verbose failures still render the concise result line before the
+    // streamed Podman output and existing diagnostic.
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let output = env.skybox_env(&project, &["--verbose"], &[("FAKE_PODMAN_FAIL_BUILD", "1")]);
+    assert!(!output.status.success());
+    let err = stderr(&output);
+    let fail_mark = err
+        .find("✖ build failed for base profile `arch-1`")
+        .unwrap_or_else(|| panic!("concise verbose failure line missing: {err}"));
+    let diagnostic = err
+        .find("image build failed")
+        .unwrap_or_else(|| panic!("failure diagnostic missing: {err}"));
+    assert!(fail_mark < diagnostic, "{err}");
+    assert!(err.contains("STEP 1/1"), "{err}");
+    assert!(err.contains("Containerfile failed"), "{err}");
+
+    // SKYBOX_VERBOSE enables the same for subcommands that cannot take --verbose.
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let output = env.skybox_env(
+        &project,
+        &["opencode", "--help"],
+        &[("FAKE_PODMAN_CHATTY", "1"), ("SKYBOX_VERBOSE", "1")],
+    );
+    assert_ok(&output);
+    let err = stderr(&output);
+    assert!(
+        err.contains("STEP 1/1"),
+        "SKYBOX_VERBOSE output missing: {err}"
+    );
+}
+
+#[test]
 fn failed_prebuilt_pull_leaves_state_untouched() {
     let env = FakeEnv::new();
     let project = env.project("app");
@@ -1403,10 +1527,11 @@ fn failed_prebuilt_pull_leaves_state_untouched() {
     .unwrap();
     let output = env.skybox_env(&project, &[], &[("FAKE_PODMAN_FAIL_PULL", "1")]);
     assert!(!output.status.success());
+    let err = stderr(&output);
+    assert!(err.contains("image pull failed"), "{err}");
     assert!(
-        stderr(&output).contains("image pull failed"),
-        "{}",
-        stderr(&output)
+        err.contains("pull failed") && err.contains("Trying to pull"),
+        "full podman output must be replayed on failure: {err}"
     );
     let (_, data_dir, state_dir, _) = env.session_dirs(&project);
     assert!(!data_dir.exists());

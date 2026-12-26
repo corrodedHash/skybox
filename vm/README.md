@@ -16,9 +16,12 @@ from its own shell. The human runs only the `skybox vm up`/`down` lifecycle.
 `down` and `list`. On x86_64 the package installs the binary as
 `/usr/bin/skybox-vm` and reaches it through `skybox vm …`; the direct binary
 remains available for development.
-The lifecycle commands walk a table of named stages and print `[n/N] <stage>`
-plus a timing line, so a slow or failed step is named rather than inferred from
-the last command.
+The lifecycle commands walk a table of named stages grouped into four human
+phases (`prepare`, `boot`, `ssh`, `access` for `up`; `prepare`, `stop`,
+`access`, `cleanup` for `down`). The default view shows one live spinner line per
+phase and overwrites it with a single-line `✔`/`✖` result and elapsed time;
+`--verbose` shows every `[n/N] <stage>` line with timing and detailed output, so
+a slow or failed step is named rather than inferred from the last command.
 
 Nothing is shared with the host. Each guest is an overlay on a read-only base
 image; `skybox vm down <id>` undefines its domain and destroys its overlay.
@@ -118,11 +121,20 @@ rsync -az -e ssh ./ vm-<id>:/srv/ws/
 The ssh port defaults to the first free port from `VM_SSH_PORT` (4097), so
 several guests can boot without manual coordination. Useful options:
 `--mem 8G`, `--cpus 8`, `--disk 60G`, `--port 4098`, `--id NAME`,
-`--timeout SECONDS`.
+`--timeout SECONDS`, and `--verbose`/`-v` for the full stage-by-stage view.
 
-Both commands print `[n/N]` before each stage (`preflight`, `base image`,
-`start domain`, `wait for ssh`, …) and a short timing line after it, so a slow
-or failed step is named rather than inferred from the last command.
+Both commands show `[n/N] <stage>` lines and timing only with `--verbose` (or
+`-v`); the default collapsed view shows the four phases and names the exact
+failing stage on error. While waiting for ssh the probe retries are shown as an
+unobtrusive attempt count on the spinner line and ssh stderr is suppressed; if
+boot times out the last probe stderr lines are printed with the existing boot
+diagnostics. Cloud-init completion or failure is reported after ssh comes up.
+`up` ends with a colored summary (run, domain, alias, ssh/rsync/stop/list
+commands) and prints no "ready" line on `--dry-run`. On a non-terminal, with
+`NO_COLOR` set, or with `TERM=dumb`, output is plain: no ANSI color, no spinner
+animation, and no carriage-return overwrites. The failing stage is still named in
+the concise red error output, and detail lines are printed on failure or with
+`--verbose`.
 
 ## List them
 
@@ -188,7 +200,7 @@ to it. The earlier `rust-script` bins are gone (D9 → D10 → D15 in
 | `src/access.rs` | per-run SSH material under XDG data, container staging, session runtime refresh |
 | `src/config.rs`, `src/values.rs` | environment/paths, id/port/size parsing, checksums |
 | `src/templates.rs` | `include_str!` of `templates/` plus `@NAME@` rendering |
-| `src/exec.rs`, `src/libvirt.rs`, `src/ssh.rs`, `src/ui.rs` | command plumbing, virsh, ssh, stage output |
+| `src/exec.rs`, `src/libvirt.rs`, `src/ssh.rs`, `src/ui.rs`, `src/ui/renderer.rs` | command plumbing, virsh, ssh, stage output and stream-aware line rendering |
 | `templates/` | `domain.xml.in`, `user-data.in`, `meta-data.in` |
 
 `vm/target/` is ignored. `cargo test` covers id/size parsing, the state

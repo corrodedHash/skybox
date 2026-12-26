@@ -15,10 +15,10 @@ use crate::exec::{
     run as run_command, set_mode, warm_sudo, write_text,
 };
 use crate::libvirt::{libvirt_socket_active, virsh_ok, virsh_output, virsh_run, virsh_text};
-use crate::ssh::{vm_ssh, vm_ssh_ok};
+use crate::ssh::{record_probe_stderr, tail_lines, vm_ssh_output};
 use crate::state::{self, RunRecord};
 use crate::templates::{self, render};
-use crate::ui::Stage;
+use crate::ui::{self, Phase, Stage};
 use crate::values::{default_id, fail, now_iso, qemu_img_is_qcow2, to_mb, valid_id, verify_sha512};
 
 pub struct Up {
@@ -87,23 +87,33 @@ impl Up {
     }
 
     fn banner(&self) {
-        say!("run:    {}", self.id);
-        say!("domain: {}", self.name);
-        say!("alias:  {}", self.alias);
+        say!("starting run {}", self.id);
     }
 
     fn summary(&self) {
         say!("");
         if self.cfg.dry_run {
-            say!("dry-run complete: nothing was changed");
+            say!("{}", ui::yellow("dry-run complete: nothing was changed"));
         } else {
-            say!("ready: {}", self.name);
+            say!(
+                "{}",
+                ui::green(&format!("✔ ready: {}", ui::bold(&self.name)))
+            );
         }
-        say!("ssh:    ssh {}", self.alias);
-        say!("latest: ssh vm");
-        say!("copy:   rsync -az -e ssh ./ {}:/srv/ws/", self.alias);
-        say!("stop:   skybox vm down {}", self.id);
-        say!("list:   skybox vm list");
+        say!("  run:    {}", self.id);
+        say!("  domain: {}", self.name);
+        say!("  alias:  {}", self.alias);
+        say!("  ssh:    {}", ui::cyan(&format!("ssh {}", self.alias)));
+        say!("  latest: {}", ui::cyan("ssh vm"));
+        say!(
+            "  copy:   {}",
+            ui::cyan(&format!("rsync -az -e ssh ./ {}:/srv/ws/", self.alias))
+        );
+        say!(
+            "  stop:   {}",
+            ui::cyan(&format!("skybox vm down {}", self.id))
+        );
+        say!("  list:   {}", ui::cyan("skybox vm list"));
     }
 }
 
@@ -462,7 +472,7 @@ fn domain_xml(up: &mut Up) -> Result<()> {
 
     if cfg.dry_run {
         say!("--- domain.xml ---");
-        print!("{rendered}");
+        ui::raw(&rendered);
         say!("--- end domain.xml ---");
     }
     Ok(())
@@ -526,19 +536,36 @@ fn wait_for_ssh(up: &mut Up) -> Result<()> {
         return Ok(());
     }
 
-    detail!("waiting for ssh (up to {}s)", up.boot_timeout);
     let started = up.boot_start.unwrap_or_else(Instant::now);
     let deadline = started + Duration::from_secs(up.boot_timeout);
     let mut ready = false;
+    let mut attempts: u64 = 0;
+    let mut last_probe_stderr: Vec<String> = Vec::new();
     while Instant::now() < deadline {
-        if vm_ssh_ok(&up.key, up.port, &["true"]) {
-            ready = true;
-            break;
+        attempts += 1;
+        ui::set_stage_note(Some(format!("attempt {attempts}")));
+        match vm_ssh_output(&up.key, up.port, &["true"]) {
+            Ok(output) if output.status.success() => {
+                ready = true;
+                break;
+            }
+            Ok(output) => {
+                record_probe_stderr(
+                    &mut last_probe_stderr,
+                    &String::from_utf8_lossy(&output.stderr),
+                    5,
+                );
+            }
+            Err(error) => record_probe_stderr(&mut last_probe_stderr, &error.to_string(), 5),
         }
         thread::sleep(Duration::from_secs(2));
     }
+    ui::set_stage_note(None);
 
     if !ready {
+        for line in &last_probe_stderr {
+            ui::diagnostic(format_args!("ssh probe: {line}"));
+        }
         warn!("ssh did not answer within {}s", up.boot_timeout);
         diagnose_boot(&cfg, &up.name, &up.run_dir);
         bail!(
@@ -550,13 +577,30 @@ fn wait_for_ssh(up: &mut Up) -> Result<()> {
 
     let elapsed = started.elapsed().as_secs();
     detail!("ssh is up ({}s); waiting for cloud-init", elapsed);
-    match vm_ssh(
+    ui::set_stage_note(Some("waiting for cloud-init".to_string()));
+    let cloud_init = vm_ssh_output(
         &up.key,
         up.port,
-        &["timeout 240 cloud-init status --wait >/dev/null 2>&1 || true"],
-    ) {
-        Ok(status) if status.success() => {}
-        _ => warn!("cloud-init did not finish cleanly; the guest is still usable"),
+        &["timeout", "240", "cloud-init", "status", "--wait"],
+    );
+    ui::set_stage_note(None);
+    match cloud_init {
+        Ok(output) if output.status.success() => {
+            say!("cloud-init finished");
+        }
+        Ok(output) => {
+            let mut details = tail_lines(&String::from_utf8_lossy(&output.stdout), 1);
+            details.extend(tail_lines(&String::from_utf8_lossy(&output.stderr), 1));
+            let message = if details.is_empty() {
+                format!("exit {}", output.status)
+            } else {
+                details.join(" ")
+            };
+            warn!("cloud-init did not finish cleanly ({message}); the guest is still usable");
+        }
+        Err(error) => {
+            warn!("cloud-init status could not be checked ({error:#}); the guest is still usable")
+        }
     }
     Ok(())
 }
@@ -601,7 +645,7 @@ fn agent_access(up: &mut Up) -> Result<()> {
         records.push(record);
         let rendered = access::render_config(&cfg, &records);
         say!("--- ssh config ---");
-        print!("{}", rendered.container);
+        ui::raw(&rendered.container);
         say!("--- end ssh config ---");
         detail!("would write {}", cfg.generated_ssh_config().display());
         detail!("would write {}", cfg.container_ssh_config().display());
@@ -644,30 +688,33 @@ fn agent_access(up: &mut Up) -> Result<()> {
 
 fn diagnose_boot(cfg: &Config, name: &str, run_dir: &Path) {
     if let Ok(out) = virsh_output(cfg, &["domstate", name]) {
-        eprint!("{}", String::from_utf8_lossy(&out.stdout));
-        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        ui::raw_stderr(&String::from_utf8_lossy(&out.stdout));
+        ui::raw_stderr(&String::from_utf8_lossy(&out.stderr));
     }
     let serial = run_dir.join("serial.log");
     if elevated_exists(cfg, &serial, "-r") {
-        eprintln!("--- serial.log (tail) ---");
+        ui::diagnostic(format_args!("--- serial.log (tail) ---"));
         let mut tail = elevated(cfg, "tail");
         tail.args(["-n", "30"]).arg(&serial);
-        let _ = tail.status();
+        if let Ok(out) = tail.output() {
+            ui::raw_stderr(&String::from_utf8_lossy(&out.stdout));
+            ui::raw_stderr(&String::from_utf8_lossy(&out.stderr));
+        }
     }
 }
 
 const STAGES: &[Stage<Up>] = &[
-    ("preflight", preflight),
-    ("reserve", reserve),
-    ("host directories", host_directories),
-    ("base image", base_image),
-    ("ssh key", ssh_key),
-    ("cloud-init seed", cloud_init_seed),
-    ("run directory", run_directory),
-    ("domain XML", domain_xml),
-    ("start domain", start_domain),
-    ("wait for ssh", wait_for_ssh),
-    ("agent access", agent_access),
+    Stage::new(Phase::Prepare, "preflight", preflight),
+    Stage::new(Phase::Prepare, "reserve", reserve),
+    Stage::new(Phase::Prepare, "host directories", host_directories),
+    Stage::new(Phase::Prepare, "base image", base_image),
+    Stage::new(Phase::Prepare, "ssh key", ssh_key),
+    Stage::new(Phase::Prepare, "cloud-init seed", cloud_init_seed),
+    Stage::new(Phase::Prepare, "run directory", run_directory),
+    Stage::new(Phase::Prepare, "domain XML", domain_xml),
+    Stage::new(Phase::Boot, "start domain", start_domain),
+    Stage::new(Phase::Ssh, "wait for ssh", wait_for_ssh),
+    Stage::new(Phase::Access, "agent access", agent_access),
 ];
 
 pub fn run(cfg: Config, args: UpArgs) -> Result<()> {

@@ -473,7 +473,7 @@ projects. Your human `~/.config/opencode` is never mounted or read.
 ## CLI reference
 
 ```text
-skybox [--bridge] [--image <name>]
+skybox [--bridge] [--image <name>] [--verbose]
 skybox list
 skybox unmount [project|id]
 skybox session delete [project|id]
@@ -506,6 +506,25 @@ rejected with the `skybox opencode` hint rather than forwarded to OpenCode.
   is sticky, use a different `--image` to change it; to return to project
   selection, edit `image_override` to `null` in the host-only `record.json` or
   delete and recreate the session.
+- **`--verbose`** (also `-v`; or `SKYBOX_VERBOSE=1` for any command including
+  `skybox opencode ...`) — stream the full `podman build`/`podman pull` output
+  instead of concise status lines. Without it, image preparation captures
+  Podman output and prints one `✔`/`✖` status line per build or pull (label,
+  tag/reference, elapsed time); a failure replays the full captured output
+  before the existing error line. Image build/pull status lines go to stderr.
+
+Output adapts to the terminal: on an interactive terminal stages show a live
+spinner and colored `✔`/`✖` results on a single overwritten line. `NO_COLOR`
+(non-empty), `TERM=dumb`, or non-terminal output fall back to plain text with no
+ANSI escapes, no spinner animation, and no carriage returns; `SKYBOX_VERBOSE`
+and `--verbose` still work in plain mode.
+
+```nu
+skybox --verbose
+$env.SKYBOX_VERBOSE = "1"
+skybox opencode auth login
+with-env { NO_COLOR: "1" } { skybox vm up }
+```
 
 ### `skybox list`
 
@@ -744,9 +763,14 @@ contents. Local tags include the installed product version (2.2.0 in this
 release), so a product upgrade also prepares fresh images. If a rebuilt image
 has different content, an existing session container is recreated with the new
 image while preserving session state. Prebuilt images are pulled only when
-absent. Build/pull output is shown; a failure refuses the session with a clear
-diagnostic **before** project or session state is created or modified. Images
-must not bake in host credentials; the built-in images contain none.
+absent. In the default view, build/pull output is captured and each step prints
+one concise `✔` line with its label, tag, and elapsed time (a live spinner on a
+terminal; plain result lines otherwise), with the full captured Podman output
+replayed before the error on failure. Pass `--verbose` (or set
+`SKYBOX_VERBOSE=1`) to stream the full Podman output. A failure refuses the
+session with a clear diagnostic **before** project or session state is created
+or modified. Images must not bake in host credentials; the built-in images
+contain none.
 
 ### Tooling rules
 
@@ -1314,9 +1338,18 @@ skybox vm list
 
 `skybox vm` dispatch is unchanged: `skybox vm up`, `down`, and `list` exec
 `$prefix/bin/skybox-vm` (default `/usr/bin/skybox-vm`), a separate Cargo binary
-the package installs on x86_64, independent of session containers. The
-lifecycle commands print `[n/N]` stage headers, so a slow or failed step is
-named. Each `up` creates a per-run ed25519
+the package installs on x86_64, independent of session containers. By default
+`skybox vm up` collapses its stages into four human phases (`prepare`, `boot`,
+`ssh`, `access`) with a live spinner and one single-line `✔`/`✖` result per
+phase; `skybox vm down` uses the same presentation (`prepare`, `stop`, `access`,
+`cleanup`). `--verbose` (or `-v`) shows every `[n/N] name` stage with timing and
+detailed output. A failure names the exact failing stage in the concise red
+error line and shows captured detail; SSH probe stderr is suppressed while
+waiting and only the last lines are printed if boot times out, and cloud-init
+completion/failure is reported clearly. The end-of-run summary lists the run,
+domain, alias, ssh command, latest alias, rsync copy line, and stop/list
+commands. `NO_COLOR`, `TERM=dumb`, or non-terminal output disable color and
+spinner animation and use plain single-line results. Each `up` creates a per-run ed25519
 key, bakes the public half into a cloud-init seed, and defines a libvirt domain
 (`qemu:///system`, KVM, 4G, ssh forwarded to the first free loopback port from
 4097) booting a pinned Debian 13 cloud image. QEMU runs as libvirt's own

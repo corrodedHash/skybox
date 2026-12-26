@@ -15,7 +15,7 @@ use crate::exec::{elevated, have, require_not_root, run as run_command, warm_sud
 use crate::libvirt::{libvirt_socket_active, virsh_output, virsh_run, virsh_text};
 use crate::ssh::vm_ssh;
 use crate::state;
-use crate::ui::Stage;
+use crate::ui::{Phase, Stage};
 use crate::values::{fail, valid_id};
 
 pub struct Down {
@@ -84,10 +84,7 @@ impl Down {
     }
 
     fn banner(&self) {
-        say!("stopping {}", self.id);
-        say!("run:    {}", self.id);
-        say!("domain: {}", self.name);
-        say!("alias:  {}", self.alias);
+        say!("stopping {} (alias {})", self.id, self.alias);
     }
 }
 
@@ -230,11 +227,11 @@ fn last_marker(down: &mut Down) -> Result<()> {
 }
 
 const STAGES: &[Stage<Down>] = &[
-    ("preflight", preflight),
-    ("domain", domain),
-    ("agent access", agent_access),
-    ("files", files),
-    ("last-run marker", last_marker),
+    Stage::new(Phase::Prepare, "preflight", preflight),
+    Stage::new(Phase::Stop, "domain", domain),
+    Stage::new(Phase::Access, "agent access", agent_access),
+    Stage::new(Phase::Cleanup, "files", files),
+    Stage::new(Phase::Cleanup, "last-run marker", last_marker),
 ];
 
 fn run_one(cfg: Config, id: String, keep: bool, force: bool, dry_run: bool) -> Result<()> {
