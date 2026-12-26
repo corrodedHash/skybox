@@ -20,6 +20,7 @@ mod install;
 mod paths;
 mod podman;
 mod preflight;
+mod progress;
 mod session;
 mod vm_access;
 
@@ -107,6 +108,7 @@ fn run() -> Result<(), i32> {
 struct Flags {
     bridge: bool,
     image: Option<OsString>,
+    verbose: bool,
     help: bool,
     version: bool,
 }
@@ -134,6 +136,10 @@ fn parse_flags(args: &mut Vec<OsString>) -> Result<Flags, String> {
         match first.to_str() {
             Some("--bridge") => {
                 flags.bridge = true;
+                args.remove(0);
+            }
+            Some("--verbose") | Some("-v") => {
+                flags.verbose = true;
                 args.remove(0);
             }
             Some("--help") | Some("-h") => {
@@ -167,7 +173,7 @@ fn print_usage() {
         "skybox — run the OpenCode agent in a rootless Podman session container\n\
          \n\
          Usage:\n\
-         \x20\x20skybox [--bridge] [--image <name>]  start or attach the current project's session\n\
+         \x20\x20skybox [--bridge] [--image <name>] [--verbose]  start or attach the current project's session\n\
          \x20\x20skybox list                          list sessions (project, session id, image, state)\n\
          \x20\x20skybox unmount [project|id]          stop and remove the session container and bridge, keep state\n\
          \x20\x20skybox session delete [project|id]   delete the session container, bridge and persistent state\n\
@@ -179,7 +185,9 @@ fn print_usage() {
          \n\
          `--bridge` opts in to the human-owned capability bridge for this session\n\
          (one bridge/socket per session). `--image <name>` overrides the configured\n\
-         image for this session. Project image selection comes from\n\
+         image for this session. `--verbose` (or SKYBOX_VERBOSE=1) streams full\n\
+         image build/pull output instead of concise status lines. Project image\n\
+         selection comes from\n\
          $XDG_CONFIG_HOME/skybox/config.json (default ~/.config/skybox/config.json).\n\
          `skybox config` edits only that file; `image` targets the current project by\n\
          default or the global default with `--global`, for example\n\
@@ -719,8 +727,14 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         eprintln!("skybox: {error}");
         1
     })?;
-    let prepared_image =
-        images::prepare_image(&podman, &config, &effective_image, &images_dir, version)?;
+    let prepared_image = images::prepare_image(
+        &podman,
+        &config,
+        &effective_image,
+        &images_dir,
+        version,
+        flags.verbose,
+    )?;
 
     let (data_dir, _home, layer) = ensure_session_directories(&paths, &session_id, &project)
         .map_err(|error| {
@@ -906,8 +920,14 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         }
     }
 
-    let prepared_image =
-        images::prepare_image(&podman, &config, &effective_image, &images_dir, version)?;
+    let prepared_image = images::prepare_image(
+        &podman,
+        &config,
+        &effective_image,
+        &images_dir,
+        version,
+        false,
+    )?;
 
     layer.initialize().map_err(|error| {
         eprintln!("skybox: {error}");
@@ -996,11 +1016,30 @@ mod tests {
             Flags {
                 bridge: true,
                 image: Some(OsString::from("rust")),
+                verbose: false,
                 help: true,
                 version: false,
             }
         );
         assert_eq!(args, vec![OsString::from("--model"), OsString::from("x")]);
+    }
+
+    #[test]
+    fn verbose_flag_and_short_alias_are_consumed_before_positionals() {
+        for flag in ["--verbose", "-v"] {
+            let mut args = vec![OsString::from(flag), OsString::from("--model")];
+            let flags = parse_flags(&mut args).unwrap();
+            assert!(flags.verbose, "{flag}");
+            assert_eq!(args, vec![OsString::from("--model")]);
+        }
+        let mut args = vec![
+            OsString::from("--model"),
+            OsString::from("x"),
+            OsString::from("--verbose"),
+        ];
+        let flags = parse_flags(&mut args).unwrap();
+        assert!(!flags.verbose);
+        assert_eq!(args.len(), 3);
     }
 
     #[test]
@@ -1133,6 +1172,7 @@ mod tests {
             include_str!("install.rs"),
             include_str!("session.rs"),
             include_str!("preflight.rs"),
+            include_str!("progress.rs"),
             include_str!("podman.rs"),
             include_str!("agent.rs"),
             include_str!("bridge.rs"),

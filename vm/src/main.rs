@@ -23,6 +23,12 @@ use config::Config;
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let cfg = Config::from_env();
+    let (verbose, dry_run_arg) = match &cli.command {
+        Command::Up(args) => (args.verbose, args.dry_run),
+        Command::Down(args) => (args.verbose, args.dry_run),
+        Command::List(_) => (false, false),
+    };
+    ui::configure(verbose, cfg.dry_run || dry_run_arg);
 
     let result = match cli.command {
         Command::Up(args) => up::run(cfg, args),
@@ -33,7 +39,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("skybox vm: error: {error:#}");
+            ui::error(format_args!("{error:#}"));
             ExitCode::FAILURE
         }
     }
