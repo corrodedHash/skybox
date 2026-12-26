@@ -561,7 +561,7 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
     assert!(volumes.contains(&format!("{data_s}:{data_s}:rw").as_str()));
     assert!(volumes.contains(
         &format!(
-            "{}:{home_s}/.config/opencode:rw",
+            "{}:{home_s}/.config/opencode:ro",
             env.agent.join("config/opencode").display()
         )
         .as_str()
@@ -573,13 +573,9 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
         )
         .as_str()
     ));
-    assert!(volumes.contains(
-        &format!(
-            "{}:{home_s}/.config/opencode/AGENTS.md:ro",
-            env.agent.join("config/opencode/AGENTS.md").display()
-        )
-        .as_str()
-    ));
+    assert!(!volumes
+        .iter()
+        .any(|volume| volume.ends_with("/AGENTS.md:ro")));
     assert!(volumes.contains(&format!("{}:/run/skybox:ro", runtime_dir.display()).as_str()));
     let mcp_s = env.bin.join("skybox-mcp").display().to_string();
     assert!(volumes.contains(&format!("{mcp_s}:/usr/local/bin/skybox-mcp:ro").as_str()));
@@ -853,12 +849,25 @@ fn shared_agent_config_is_shared_and_session_state_is_separate() {
     let shared_config = env.agent.join("config/opencode");
     let shared_auth = env.agent.join("opencode/auth.json");
     for volumes in [&first_volumes, &second_volumes] {
-        assert!(volumes
+        let config_mount = volumes
             .iter()
-            .any(|volume| volume.starts_with(&format!("{}:", shared_config.display()))));
-        assert!(volumes
+            .find(|volume| volume.starts_with(&format!("{}:", shared_config.display())))
+            .expect("shared config mount");
+        assert!(
+            config_mount.ends_with(":ro"),
+            "shared config must be read-only: {config_mount}"
+        );
+        assert!(!volumes
             .iter()
-            .any(|volume| volume.starts_with(&format!("{}:", shared_auth.display()))));
+            .any(|volume| volume.contains("/.config/opencode/AGENTS.md:")));
+        let auth_mount = volumes
+            .iter()
+            .find(|volume| volume.starts_with(&format!("{}:", shared_auth.display())))
+            .expect("shared auth mount");
+        assert!(
+            auth_mount.ends_with(":rw"),
+            "shared auth must stay writable: {auth_mount}"
+        );
     }
     let first_data = env.session_dirs(&first).1;
     let second_data = env.session_dirs(&second).1;
@@ -1219,14 +1228,27 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
     assert!(run.contains(&"--rm".to_owned()));
     assert!(run.contains(&"--interactive".to_owned()));
     let volumes = value_after(run, "--volume");
-    assert_eq!(volumes.len(), 4, "{volumes:?}");
+    assert_eq!(volumes.len(), 3, "{volumes:?}");
     assert!(volumes.iter().all(|volume| !volume.contains("/projects/")));
     let mcp_s = env.bin.join("skybox-mcp").display().to_string();
     assert!(volumes.contains(&format!("{mcp_s}:/usr/local/bin/skybox-mcp:ro").as_str()));
-    assert!(volumes.iter().any(|volume| volume.starts_with(&format!(
-        "{}:/home/agent/",
-        env.agent.join("config/opencode").display()
-    ))));
+    assert!(volumes.contains(
+        &format!(
+            "{}:/home/agent/.config/opencode:ro",
+            env.agent.join("config/opencode").display()
+        )
+        .as_str()
+    ));
+    assert!(volumes.contains(
+        &format!(
+            "{}:/home/agent/.local/share/opencode/auth.json:rw",
+            env.agent.join("opencode/auth.json").display()
+        )
+        .as_str()
+    ));
+    assert!(!volumes
+        .iter()
+        .any(|volume| volume.ends_with("/AGENTS.md:ro")));
     let envs = value_after(run, "--env");
     assert!(envs.contains(&"HOME=/home/agent"));
     assert!(run.iter().any(|arg| arg == "opencode"));

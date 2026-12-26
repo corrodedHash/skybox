@@ -13,8 +13,9 @@ context: |
   fail-open is accepted). Project and session data are mounted path-identically
   at their canonical absolute host paths; session data lives under
   $XDG_DATA_HOME/skybox/sessions/<session-id>/{home,worktrees}, the shared agent
-  layer under $XDG_DATA_HOME/skybox/agent/ (config/opencode writable,
-  opencode/auth.json writable, config/opencode/AGENTS.md read-only),
+  layer under $XDG_DATA_HOME/skybox/agent/ (config/opencode mounted read-only
+  in containers including global AGENTS.md and edited on the host,
+  opencode/auth.json writable),
   host-only state under $XDG_STATE_HOME/skybox/sessions/<session-id>/ (record,
   origins, audit, bridge logs/pid; never mounted), and the runtime session dir
   under $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/ mounted read-only at

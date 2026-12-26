@@ -530,9 +530,6 @@ fn ensure_session_directories(
     session::ensure_private_dir(&home.join(".local/share"))?;
     session::ensure_private_dir(&home.join(".local/share/opencode"))?;
     session::ensure_private_file(&home.join(".local/share/opencode/auth.json"), "")?;
-    // The shared global AGENTS.md is bind-mounted read-only over this target;
-    // keep a placeholder so the mount target exists inside the session mount.
-    session::ensure_private_file(&home.join(".config/opencode/AGENTS.md"), "")?;
     // Include the session's staged VM SSH config in the sandbox home only;
     // the human's host ~/.ssh is never read or written.
     vm_access::ensure_session_ssh_config(&home)?;
@@ -572,7 +569,6 @@ fn shared_layer(layer: &AgentLayer) -> SharedLayer {
     SharedLayer {
         config_dir: layer.config_dir.clone(),
         auth_file: layer.auth_file.clone(),
-        agents_md: layer.agents_md.clone(),
     }
 }
 

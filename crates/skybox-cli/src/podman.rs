@@ -98,7 +98,6 @@ pub fn skybox_mcp_binary() -> Result<PathBuf, String> {
 pub struct SharedLayer {
     pub config_dir: PathBuf,
     pub auth_file: PathBuf,
-    pub agents_md: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +167,6 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.workdir));
     hash_path(&mut hasher, Some(&spec.shared.config_dir));
     hash_path(&mut hasher, Some(&spec.shared.auth_file));
-    hash_path(&mut hasher, Some(&spec.shared.agents_md));
     hash_path(&mut hasher, Some(&spec.mcp_binary));
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
     hash_field(&mut hasher, spec.vm_network.as_bytes());
@@ -283,7 +281,7 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
         &mut args,
         "--volume",
         format!(
-            "{}:{}:rw",
+            "{}:{}:ro",
             spec.shared.config_dir.display(),
             container_config.display()
         ),
@@ -295,15 +293,6 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
             "{}:{}:rw",
             spec.shared.auth_file.display(),
             container_auth.display()
-        ),
-    );
-    push_pair(
-        &mut args,
-        "--volume",
-        format!(
-            "{}:{}:ro",
-            spec.shared.agents_md.display(),
-            container_config.join("AGENTS.md").display()
         ),
     );
     // The packaged shim is the sole host `/usr` mount: one validated
@@ -650,7 +639,6 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let spec = spec(&project, &session, &shared);
         let args = strings(&run_args(&spec, RunKind::Persistent, &persistent_command()));
@@ -685,7 +673,7 @@ mod tests {
         assert!(volumes.contains(&format!("{session_s}:{session_s}:rw").as_str()));
         assert!(volumes.contains(
             &format!(
-                "{}:{}:rw",
+                "{}:{}:ro",
                 shared.config_dir.display(),
                 home.join(".config/opencode").display()
             )
@@ -699,14 +687,9 @@ mod tests {
             )
             .as_str()
         ));
-        assert!(volumes.contains(
-            &format!(
-                "{}:{}:ro",
-                shared.agents_md.display(),
-                home.join(".config/opencode/AGENTS.md").display()
-            )
-            .as_str()
-        ));
+        assert!(!volumes
+            .iter()
+            .any(|volume| volume.ends_with("/AGENTS.md:ro")));
         assert!(volumes
             .contains(&format!("{}:{CONTAINER_MCP_PATH}:ro", spec.mcp_binary.display()).as_str()));
         assert!(volumes.contains(
@@ -741,7 +724,6 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let spec = spec(&project, &session, &shared);
         let args = strings(&run_args(&spec, RunKind::Persistent, &persistent_command()));
@@ -784,7 +766,6 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let mut spec = spec(&project, &session, &shared);
         spec.container_name = None;
@@ -813,7 +794,6 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let spec = ContainerSpec {
             container_name: None,
@@ -839,14 +819,17 @@ mod tests {
             &opencode_command(&[OsString::from("--help")]),
         ));
         let volumes = value_after(&args, "--volume");
-        assert_eq!(volumes.len(), 4, "{volumes:?}");
+        assert_eq!(volumes.len(), 3, "{volumes:?}");
         assert!(volumes.contains(
             &format!(
-                "{}:/home/agent/.config/opencode:rw",
+                "{}:/home/agent/.config/opencode:ro",
                 spec.shared.config_dir.display()
             )
             .as_str()
         ));
+        assert!(!volumes
+            .iter()
+            .any(|volume| volume.ends_with("/AGENTS.md:ro")));
         assert!(volumes.contains(
             &format!(
                 "{}:/home/agent/.local/share/opencode/auth.json:rw",
@@ -895,7 +878,6 @@ mod tests {
         let shared = SharedLayer {
             config_dir: temp.path().join("agent/config/opencode"),
             auth_file: temp.path().join("agent/opencode/auth.json"),
-            agents_md: temp.path().join("agent/config/opencode/AGENTS.md"),
         };
         let spec = spec(&project, &session, &shared);
         let mut changed = spec.clone();

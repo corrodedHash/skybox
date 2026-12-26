@@ -307,15 +307,18 @@ subdirectory of a known session project when resolving the current directory.
 | Purpose | Path | Notes |
 |---|---|---|
 | Session data | `$XDG_DATA_HOME/skybox/sessions/<session-id>/` (default `~/.local/share/skybox/sessions/<session-id>/`) | Mounted read-write at the identical absolute path. Contains `home/` (container `$HOME`: histories, caches, user-local installs) and `worktrees/` (git worktrees and scratch). |
-| Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted writable at `<session-home>/.config/opencode`, `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`, and `config/opencode/AGENTS.md` mounted read-only at `<session-home>/.config/opencode/AGENTS.md`. |
+| Shared agent layer | `$XDG_DATA_HOME/skybox/agent/` (default `~/.local/share/skybox/agent/`) | `config/opencode/` mounted read-only at `<session-home>/.config/opencode` (including global `AGENTS.md`; edit on the host), and `opencode/auth.json` mounted writable at `<session-home>/.local/share/opencode/auth.json`. |
 | Host-only session state | `$XDG_STATE_HOME/skybox/sessions/<session-id>/` (default `~/.local/state/skybox/sessions/<session-id>/`) | **Never mounted.** Holds `record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`, and `bridge.pid` (mode `0700` directory; files `0600`). |
 | Runtime session dir | `$XDG_RUNTIME_DIR/skybox/sessions/<session-id>/` | Mounted read-only at `/run/skybox`; contains `bridge.sock` and, once `skybox vm up` has staged them for this session, the `vm/` SSH snapshot (`config`, per-run key/`known_hosts`). Removed on unmount/delete. If `XDG_RUNTIME_DIR` is unset, falls back to `/run/user/<euid>` when that directory exists, then a per-user temp dir. |
 | User config | `$XDG_CONFIG_HOME/skybox/config.json` (default `~/.config/skybox/config.json`) | Image and project selection; validated before state changes. |
 
-The shared agent layer is intentionally separate from per-session state: login,
-OpenCode configuration/MCP registration, and global instructions are shared
-across projects, while histories, caches, and user-local installs stay in each
-session's `home/`. Project `AGENTS.md` files stay in the project tree.
+The shared agent layer is intentionally separate from per-session state: login
+and host-edited OpenCode configuration/MCP registration/global instructions are
+shared across projects, while histories, caches, and user-local installs stay
+in each session's `home/`. The shared `config/opencode/` directory (including
+global `AGENTS.md`) is mounted read-only inside containers and edited on the
+host; shared provider auth stays writable so `skybox opencode auth login`
+persists. Project `AGENTS.md` files stay in the project tree.
 
 The host-only record is a JSON document owned by the launcher and read by the
 capability bridge. Its schema (`version` is currently `1`):
@@ -367,9 +370,8 @@ The complete bind-mount list is:
 |---|---|---|
 | canonical project directory | same absolute path | `rw` |
 | session data directory `<session-dir>` | same absolute path | `rw` |
-| shared `config/opencode/` | `<session-home>/.config/opencode` | `rw` |
+| shared `config/opencode/` | `<session-home>/.config/opencode` | `ro` |
 | shared `opencode/auth.json` | `<session-home>/.local/share/opencode/auth.json` | `rw` |
-| shared `config/opencode/AGENTS.md` | `<session-home>/.config/opencode/AGENTS.md` | `ro` |
 | `$prefix/bin/skybox-mcp` | `/usr/local/bin/skybox-mcp` | `ro` |
 | session runtime dir `<runtime-dir>` | `/run/skybox` | `ro` (`bridge.sock`, plus the per-session staged `vm/` SSH snapshot when VMs are used) |
 
@@ -424,10 +426,13 @@ overwritten and symlinks are rejected:
   }
   ```
 
-- `opencode/auth.json` — provider authentication, initially `{}`;
-- `config/opencode/AGENTS.md` — global instructions for every session, mounted
-  read-only inside containers. Edit it on the host. Project `AGENTS.md` files
-  remain in their project trees.
+- `opencode/auth.json` — provider authentication, initially `{}`, mounted
+  writable so logins persist;
+- `config/opencode/AGENTS.md` — global instructions for every session. The
+  entire shared `config/opencode/` directory (including this file, OpenCode
+  config/MCP registration, and shared agent/command/skill definitions) is
+  mounted read-only inside containers. Edit it on the host. Project `AGENTS.md`
+  files remain in their project trees.
 
 Provider login (run from any directory; it does not require a running session
 container):
@@ -450,23 +455,27 @@ host `opencode` or `sudo`.
   project and session data path-identically, exposes the session runtime dir
   read-only, and passes the session exports descriptor.
 - From any other directory: the one-off container uses only the shared
-  config/auth/global `AGENTS.md` mounts, the read-only `skybox-mcp` shim mount,
+  config/auth mounts, the read-only `skybox-mcp` shim mount,
   `HOME=/home/agent`, and no project/session mounts.
 
-MCP registration is already in the default `opencode.json`; the equivalent
-explicit command is:
+MCP registration is already in the default `opencode.json`. Because the shared
+config directory is mounted read-only inside containers, edit
+`$XDG_DATA_HOME/skybox/agent/config/opencode/opencode.json` (and shared
+agent/command/skill files) on the host; `skybox opencode mcp add` cannot persist
+changes from a container, while read-only commands such as `mcp list` still
+work:
 
 ```nu
-skybox opencode mcp add skybox --global -- /usr/local/bin/skybox-mcp
 skybox opencode mcp list
 ```
 
 If you want direct tool names rather than Code Mode, add `"codemode": false` to
-the `skybox` server entry in the shared `opencode.json`; `mcp add` cannot set
-that field. The shared config directory is writable by the agent so logins,
-plugin additions, and MCP edits persist across sessions; global `AGENTS.md` is
-mounted read-only so a session cannot silently rewrite instructions for future
-projects. Your human `~/.config/opencode` is never mounted or read.
+the `skybox` server entry in the shared `opencode.json` on the host. Shared
+provider login stays writable so `skybox opencode auth login` persists across
+sessions; the shared config directory and global `AGENTS.md` are read-only in
+containers so a session cannot silently rewrite instructions or agent
+definitions for future projects. Your human `~/.config/opencode` is never
+mounted or read.
 
 ---
 
@@ -575,8 +584,8 @@ running, it executes inside that container with
 it runs a one-off
 `podman run --rm --interactive [--tty]` container (using the session
 home/project/session/runtime mounts and exports descriptor for a known project,
-or the shared config/auth/global-`AGENTS.md` mounts plus the installed
-`skybox-mcp` shim mount only from any other directory). It works with every
+or the shared config/auth mounts plus the installed `skybox-mcp` shim mount only
+from any other directory). It works with every
 session container stopped, creates or modifies no session record, and never
 runs host `opencode` or `sudo`. Arguments after `opencode` are passed to
 OpenCode unchanged.
@@ -942,14 +951,10 @@ git remote -v
 ```
 
 The default shared `opencode.json` already registers the `skybox` MCP server
-using `/usr/local/bin/skybox-mcp`. The equivalent explicit command is:
-
-```nu
-skybox opencode mcp add skybox --global -- /usr/local/bin/skybox-mcp
-```
-
-`mcp add` cannot set `codemode`; add `"codemode": false` to the entry in the
-shared `opencode.json` if you want direct tool names instead of Code Mode. If
+using `/usr/local/bin/skybox-mcp`; edit that file on the host to change MCP
+registration (the shared config directory is read-only in containers). Add
+`"codemode": false` to the entry in the shared `opencode.json` on the host if
+you want direct tool names instead of Code Mode. If
 the agent's OpenCode policy is deny-by-default, allow `skybox_*` (for example
 `skybox_open_pr`, `skybox_list_issues`, `skybox_get_issue`,
 `skybox_create_issue`). That policy is a guardrail; it is not the boundary,
@@ -1008,10 +1013,10 @@ restart.
   human-owned capability bridge. It is not systemd/OS-user hardening (D1 is
   superseded), and the container is not a hypervisor boundary.
 - **Containment:** the container sees only the canonical project, the session
-  data directory (path-identical mounts), the shared config/auth layer, the
-  read-only global `AGENTS.md`, and the read-only runtime directory containing
-  the bridge socket plus any explicit per-session staged disposable-VM SSH
-  snapshot. It does not see your host home, host SSH keys, host credentials, or
+  data directory (path-identical mounts), the shared read-only config directory
+  (including global `AGENTS.md`), the writable shared auth file, and the
+  read-only runtime directory containing the bridge socket plus any explicit
+  per-session staged disposable-VM SSH snapshot. It does not see your host home, host SSH keys, host credentials, or
   host toolchains; the only guest key material visible is that run's disposable
   per-session copy under `/run/skybox/vm`. It runs as non-root uid/gid 1000 mapped to
   you, with all Linux capabilities dropped, `no-new-privileges`, a bounded PID
@@ -1038,12 +1043,15 @@ restart.
   can send anything it can read (including project/session contents and provider
   credentials in the shared auth file) to any reachable destination. Use
   per-session/provider scoping if that matters.
-- **The shared agent layer is agent-writable by design.** Config and provider
-  auth must stay writable so `skybox opencode auth login` and MCP registration
-  persist; global `AGENTS.md` is mounted read-only to prevent a session from
-  silently rewriting instructions for future projects. This layer lives under
-  your XDG data directory and is never read as host OpenCode config, so it is
-  not a host execution path; do not put host credentials in it.
+- **The shared agent layer is host-owned: config is read-only, auth is
+  writable.** Shared `config/opencode/` (including global `AGENTS.md`, MCP
+  registration, and agent/command/skill definitions) is mounted read-only in
+  containers and edited on the host, so a session cannot silently rewrite
+  instructions, shared definitions, or config for future projects. Provider
+  auth stays writable so `skybox opencode auth login` persists across sessions.
+  This layer lives under your XDG data directory and is never read as host
+  OpenCode config, so it is not a host execution path; do not put host
+  credentials in it.
 - **No host tooling / no runtime system installs.** Toolchains come from images;
   the non-root capability-dropped container cannot install system packages at
   runtime. User-local installs live in session `home/` and persist, but are not
