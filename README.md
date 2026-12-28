@@ -1010,6 +1010,13 @@ gh auth login
 git remote -v
 ```
 
+The bridge runs `git` and `gh` on the host with your SSH configuration and
+`ssh-agent`; it never mounts or forwards keys into the container. If the host
+agent does not have the key, load it on the host (for example with `ssh-add`).
+A failed SSH authentication reports the underlying diagnostic (for example
+`Permission denied (publickey)`) and a host-side `ssh-add` hint; fix the host
+key or agent and retry.
+
 The default shared `opencode.json` already registers the `skybox` MCP server
 using `/usr/local/bin/skybox-mcp`; edit that file on the host to change MCP
 registration (the shared config directory is read-only in containers). Add

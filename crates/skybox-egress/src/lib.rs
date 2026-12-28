@@ -118,6 +118,39 @@ pub struct Output {
     pub stderr: String,
 }
 
+const SSH_AUTH_FAILURE_MARKERS: &[&str] = &[
+    "permission denied (publickey",
+    "could not open a connection to your authentication agent",
+    "agent refused operation",
+    "sign_and_send_pubkey",
+    "the agent has no identities",
+    "too many authentication failures",
+];
+
+fn is_ssh_auth_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    SSH_AUTH_FAILURE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn is_git_remote_boilerplate(line: &str) -> bool {
+    let lower = line.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower.starts_with("please make sure you have the correct access rights")
+        || lower == "and the repository exists"
+}
+
+fn is_git_diagnostic_line(line: &str) -> bool {
+    let lower = line.trim_start().to_ascii_lowercase();
+    lower.starts_with("fatal:")
+        || lower.starts_with("error:")
+        || lower.starts_with("remote:")
+        || lower.starts_with("ssh:")
+        || lower.starts_with("git@")
+        || lower.contains("permission denied")
+        || lower.starts_with("kex_exchange_identification")
+}
+
 impl Output {
     pub fn success(&self) -> bool {
         self.status.success()
@@ -146,6 +179,52 @@ impl Output {
             .find(|line| !line.trim().is_empty())
             .map(|line| line.trim().to_owned())
             .unwrap_or_else(|| text.trim().to_owned())
+    }
+
+    /// A meaningful line from a failed Git remote command. Drops Git's
+    /// generic trailing access boilerplate and prefers SSH authentication
+    /// diagnostics, then the first `fatal:`/`error:`/`ssh:`-style line, then
+    /// the first remaining line. Falls back to [`Self::detail`] when there is
+    /// no diagnostic text at all.
+    pub fn remote_detail(&self) -> String {
+        let text = if self.stderr.trim().is_empty() {
+            &self.stdout
+        } else {
+            &self.stderr
+        };
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return self.detail();
+        }
+        let meaningful: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| !is_git_remote_boilerplate(line))
+            .collect();
+        if meaningful.is_empty() {
+            return self.detail();
+        }
+        if let Some(line) = meaningful.iter().find(|line| is_ssh_auth_line(line)) {
+            return (*line).to_owned();
+        }
+        if let Some(line) = meaningful.iter().find(|line| is_git_diagnostic_line(line)) {
+            return (*line).to_owned();
+        }
+        meaningful[0].to_owned()
+    }
+
+    /// Whether the captured output carries a recognizable OpenSSH
+    /// authentication failure (rejected key, unusable/refusing agent, or too
+    /// many identities).
+    pub fn is_ssh_auth_failure(&self) -> bool {
+        let combined = format!("{}\n{}", self.stderr, self.stdout).to_ascii_lowercase();
+        SSH_AUTH_FAILURE_MARKERS
+            .iter()
+            .any(|marker| combined.contains(marker))
     }
 }
 
@@ -740,5 +819,82 @@ mod tests {
         // then falls back to the exit code.
         assert_eq!(output("last out\n", "  \n", 1).detail(), "exit 1");
         assert_eq!(output("", "", 3).detail(), "exit 3");
+    }
+
+    #[test]
+    fn remote_detail_keeps_the_ssh_diagnostic_and_drops_git_boilerplate() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = |stdout: &str, stderr: &str, code: i32| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        };
+        let boilerplate = "\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n";
+
+        let publickey = output(
+            "",
+            &format!("git@github.com: Permission denied (publickey).{boilerplate}"),
+            128,
+        );
+        assert_eq!(
+            publickey.remote_detail(),
+            "git@github.com: Permission denied (publickey)."
+        );
+        assert!(publickey.is_ssh_auth_failure());
+
+        let missing_agent = output(
+            "",
+            &format!("ssh: Could not open a connection to your authentication agent.{boilerplate}"),
+            128,
+        );
+        assert_eq!(
+            missing_agent.remote_detail(),
+            "ssh: Could not open a connection to your authentication agent."
+        );
+        assert!(missing_agent.is_ssh_auth_failure());
+
+        for line in [
+            "sign_and_send_pubkey: signing failed for ED25519 key: agent refused operation",
+            "The agent has no identities.",
+            "Too many authentication failures",
+        ] {
+            let failure = output("", line, 128);
+            assert_eq!(failure.remote_detail(), line);
+            assert!(failure.is_ssh_auth_failure(), "{line}");
+        }
+
+        let dns = output(
+            "To github.com:owner/repo.git\n ! [rejected] feat/thing -> feat/thing (fetch first)\n",
+            "error: failed to push some refs to 'github.com:owner/repo.git'\n",
+            1,
+        );
+        assert_eq!(
+            dns.remote_detail(),
+            "error: failed to push some refs to 'github.com:owner/repo.git'"
+        );
+        assert!(!dns.is_ssh_auth_failure());
+
+        let connection = output(
+            "",
+            &format!("ssh: connect to host github.com port 22: Connection refused{boilerplate}"),
+            128,
+        );
+        assert_eq!(
+            connection.remote_detail(),
+            "ssh: connect to host github.com port 22: Connection refused"
+        );
+        assert!(!connection.is_ssh_auth_failure());
+
+        let only_boilerplate = output(
+            "",
+            "Please make sure you have the correct access rights\nand the repository exists.\n",
+            1,
+        );
+        assert_eq!(
+            only_boilerplate.remote_detail(),
+            "and the repository exists."
+        );
+        assert!(!only_boilerplate.is_ssh_auth_failure());
     }
 }
