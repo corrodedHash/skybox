@@ -54,7 +54,8 @@ pub(crate) struct RevokeSpec {
     pub(crate) read_error: &'static str,
     /// Prefix for a removal failure (`could not remove ...`).
     pub(crate) remove_error: &'static str,
-    /// Full `skybox ... <project>` hint after an ambiguous match.
+    /// Bare `skybox ... <project>` command shown after
+    /// `skybox: name the project:` on an ambiguous match.
     pub(crate) hint: String,
 }
 
@@ -82,6 +83,23 @@ fn optional_target(
             }
         },
     }
+}
+
+/// The complete stderr text for an ambiguous cross-repository match.
+pub(crate) fn ambiguity_message<T: RevocableRecord>(
+    spec: &RevokeSpec,
+    query: &str,
+    matches: &[T],
+) -> String {
+    let mut lines = vec![format!(
+        "skybox: {} {query} exists in several repositories:",
+        spec.ambiguous_subject
+    )];
+    for record in matches {
+        lines.push(format!("  {}/{}", record.owner(), record.repo()));
+    }
+    lines.push(format!("skybox: name the project: {}", spec.hint));
+    lines.join("\n")
 }
 
 fn report_removal(
@@ -149,14 +167,7 @@ where
             report_removal(result, spec, &repo_id)
         }
         _ => {
-            eprintln!(
-                "skybox: {} {query} exists in several repositories:",
-                spec.ambiguous_subject
-            );
-            for record in &matches {
-                eprintln!("  {}/{}", record.owner(), record.repo());
-            }
-            eprintln!("skybox: name the project: {}", spec.hint);
+            eprintln!("{}", ambiguity_message(spec, query, &matches));
             Err(1)
         }
     }

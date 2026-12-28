@@ -231,19 +231,33 @@ fn format_table(headers: [&str; 4], rows: &[[String; 4]]) -> Vec<String> {
     lines
 }
 
+fn remove_pr_spec(number: u64) -> RevokeSpec {
+    RevokeSpec {
+        label: "recorded pull request",
+        ambiguous_subject: "recorded pull request",
+        read_error: "could not read the recorded pull requests",
+        remove_error: "could not remove the pull-request record",
+        hint: format!("skybox provenance --remove pr {number} <project>"),
+    }
+}
+
+fn remove_branch_spec(branch: &str) -> RevokeSpec {
+    RevokeSpec {
+        label: "recorded pushed branch",
+        ambiguous_subject: "recorded pushed branch",
+        read_error: "could not read the recorded pushed branches",
+        remove_error: "could not remove the pushed-branch record",
+        hint: format!("skybox provenance --remove branch {branch} <project>"),
+    }
+}
+
 fn remove_pr(
     state: &State,
     paths: &Paths,
     number: u64,
     project: Option<&OsStr>,
 ) -> Result<(), i32> {
-    let spec = RevokeSpec {
-        label: "recorded pull request",
-        ambiguous_subject: "recorded pull request",
-        read_error: "could not read the recorded pull requests",
-        remove_error: "could not remove the pull-request record",
-        hint: format!("skybox: name the project: skybox provenance --remove pr {number} <project>"),
-    };
+    let spec = remove_pr_spec(number);
     revoke(
         state,
         paths,
@@ -263,15 +277,7 @@ fn remove_branch(
     branch: &str,
     project: Option<&OsStr>,
 ) -> Result<(), i32> {
-    let spec = RevokeSpec {
-        label: "recorded pushed branch",
-        ambiguous_subject: "recorded pushed branch",
-        read_error: "could not read the recorded pushed branches",
-        remove_error: "could not remove the pushed-branch record",
-        hint: format!(
-            "skybox: name the project: skybox provenance --remove branch {branch} <project>"
-        ),
-    };
+    let spec = remove_branch_spec(branch);
     revoke(
         state,
         paths,
@@ -312,6 +318,56 @@ mod tests {
                 sha: sha.to_owned(),
             })
             .unwrap();
+    }
+
+    #[test]
+    fn ambiguous_remove_hints_have_exactly_one_skybox_prefix() {
+        let prs = vec![
+            PrRecord {
+                owner: "owner".to_owned(),
+                repo: "repo-a".to_owned(),
+                number: 7,
+                head: "feat/x".to_owned(),
+            },
+            PrRecord {
+                owner: "owner".to_owned(),
+                repo: "repo-b".to_owned(),
+                number: 7,
+                head: "feat/x".to_owned(),
+            },
+        ];
+        let message = crate::revoke::ambiguity_message(&remove_pr_spec(7), "#7", &prs);
+        assert_eq!(message.matches("skybox: name the project:").count(), 1);
+        assert!(!message.contains("skybox: skybox"), "{message}");
+        assert!(message
+            .starts_with("skybox: recorded pull request #7 exists in several repositories:\n"));
+        assert!(message
+            .ends_with("skybox: name the project: skybox provenance --remove pr 7 <project>"));
+
+        let pushes = vec![
+            PushRecord {
+                owner: "owner".to_owned(),
+                repo: "repo-a".to_owned(),
+                branch: "feat/x".to_owned(),
+                sha: "a".repeat(40),
+            },
+            PushRecord {
+                owner: "owner".to_owned(),
+                repo: "repo-b".to_owned(),
+                branch: "feat/x".to_owned(),
+                sha: "a".repeat(40),
+            },
+        ];
+        let message =
+            crate::revoke::ambiguity_message(&remove_branch_spec("feat/x"), "feat/x", &pushes);
+        assert_eq!(message.matches("skybox: name the project:").count(), 1);
+        assert!(!message.contains("skybox: skybox"), "{message}");
+        assert!(message.starts_with(
+            "skybox: recorded pushed branch feat/x exists in several repositories:\n"
+        ));
+        assert!(message.ends_with(
+            "skybox: name the project: skybox provenance --remove branch feat/x <project>"
+        ));
     }
 
     #[test]

@@ -140,15 +140,7 @@ fn allow_pr_with_paths(action: AllowPrAction, paths: &Paths) -> Result<(), i32> 
         }
         AllowPrAction::Remove { number, project } => {
             let state = cli_state::open_or_create(paths)?;
-            let spec = RevokeSpec {
-                label: "explicit grant",
-                ambiguous_subject: "grant",
-                read_error: "could not read the grants",
-                remove_error: "could not remove the grant",
-                hint: format!(
-                    "skybox: name the project: skybox allow-pr --remove {number} <project>"
-                ),
-            };
+            let spec = remove_spec(number);
             revoke(
                 &state,
                 paths,
@@ -161,6 +153,16 @@ fn allow_pr_with_paths(action: AllowPrAction, paths: &Paths) -> Result<(), i32> 
                 |state, owner, repo| state.remove_allow(owner, repo, number),
             )
         }
+    }
+}
+
+fn remove_spec(number: u64) -> RevokeSpec {
+    RevokeSpec {
+        label: "explicit grant",
+        ambiguous_subject: "grant",
+        read_error: "could not read the grants",
+        remove_error: "could not remove the grant",
+        hint: format!("skybox allow-pr --remove {number} <project>"),
     }
 }
 
@@ -239,6 +241,28 @@ mod tests {
         let paths = paths(&temp);
         allow_pr_with_paths(AllowPrAction::List { project: None }, &paths).unwrap();
         assert!(!paths.provenance_root().exists());
+    }
+
+    #[test]
+    fn ambiguous_remove_hint_has_exactly_one_skybox_prefix() {
+        let records = vec![
+            skybox_state::AllowRecord {
+                owner: "owner".to_owned(),
+                repo: "repo-a".to_owned(),
+                number: 7,
+            },
+            skybox_state::AllowRecord {
+                owner: "owner".to_owned(),
+                repo: "repo-b".to_owned(),
+                number: 7,
+            },
+        ];
+        let message = crate::revoke::ambiguity_message(&remove_spec(7), "#7", &records);
+        assert_eq!(message.matches("skybox: name the project:").count(), 1);
+        assert!(!message.contains("skybox: skybox"), "{message}");
+        assert!(message.starts_with("skybox: grant #7 exists in several repositories:\n"));
+        assert!(message.contains("\n  owner/repo-a\n  owner/repo-b\n"));
+        assert!(message.ends_with("skybox: name the project: skybox allow-pr --remove 7 <project>"));
     }
 
     #[test]
