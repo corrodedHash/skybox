@@ -9,6 +9,11 @@
 //! `skybox-bridge`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stderr)]
+// Unit-test builds omit the `cfg(not(test))` production entrypoints, leaving
+// helpers that are only called from those entrypoints unreferenced; the normal
+// binary build still checks dead code.
+#![cfg_attr(test, allow(dead_code))]
 
 mod agent;
 mod args;
@@ -21,6 +26,7 @@ mod config_store;
 mod grants;
 mod images;
 mod install;
+mod output;
 mod paths;
 mod podman;
 mod preflight;
@@ -35,20 +41,35 @@ mod vm_access;
 #[cfg(test)]
 mod test_support;
 
-use std::ffi::{OsStr, OsString};
+#[cfg(not(test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
+#[cfg(not(test))]
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(test))]
+use std::path::PathBuf;
+#[cfg(not(test))]
 use std::process::{Command, ExitStatus};
 
+#[cfg(not(test))]
 use agent::AgentLayer;
 use config::Config;
+#[cfg(not(test))]
 use images::PreparedImage;
-use paths::{canonical_project, session_id, validate_project_path, Paths};
+use paths::canonical_project;
+#[cfg(not(test))]
+use paths::{session_id, validate_project_path, Paths};
+#[cfg(not(test))]
 use podman::{ContainerSpec, ServerBinding, SharedLayer};
+#[cfg(not(test))]
 use server::ServerState;
-use session::{BridgeState, SessionRecord};
+#[cfg(not(test))]
+use session::BridgeState;
+use session::SessionRecord;
 use skybox_types::session::{exports_descriptor, ExportEntry};
 
+#[cfg(not(test))]
 fn main() {
     let code = match run() {
         Ok(()) => 0,
@@ -61,6 +82,7 @@ fn main() {
     }
 }
 
+#[cfg(not(test))]
 fn run() -> Result<(), i32> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
@@ -96,7 +118,7 @@ fn run() -> Result<(), i32> {
     let flags = match parse_flags(&mut positional) {
         Ok(flags) => flags,
         Err(message) => {
-            eprintln!("skybox: {message}");
+            output::error!("{message}");
             return Err(2);
         }
     };
@@ -110,16 +132,14 @@ fn run() -> Result<(), i32> {
     }
     if let Some(extra) = positional.first() {
         if extra.to_str() == Some("--unmount") {
-            eprintln!("skybox: `--unmount` is now the `skybox unmount [project]` subcommand");
+            output::error!("`--unmount` is now the `skybox unmount [project]` subcommand");
             return Err(2);
         }
-        eprintln!(
-            "skybox: unexpected argument `{}` — `skybox` takes only its own flags",
+        output::error!(
+            "unexpected argument `{}` — `skybox` takes only its own flags",
             extra.to_string_lossy()
         );
-        eprintln!(
-            "skybox: use `skybox opencode ...` to run the OpenCode CLI in the agent container"
-        );
+        output::error!("use `skybox opencode ...` to run the OpenCode CLI in the agent container");
         return Err(2);
     }
     launch(&flags)
@@ -141,7 +161,7 @@ impl Flags {
             Some(value) => match value.to_str() {
                 Some(text) if !text.is_empty() => Ok(Some(text.to_owned())),
                 _ => {
-                    eprintln!("skybox: `--image` requires a non-empty UTF-8 image name");
+                    output::error!("`--image` requires a non-empty UTF-8 image name");
                     Err(2)
                 }
             },
@@ -237,16 +257,18 @@ fn is_vm_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("vm")
 }
 
+#[cfg(not(test))]
 fn vm_binary() -> PathBuf {
     install::env_path_override_or("SKYBOX_VM", || install::layout().skybox_vm_binary())
 }
 
+#[cfg(not(test))]
 fn vm_command(args: &[OsString]) -> Result<(), i32> {
     use std::os::unix::process::CommandExt;
     let binary = vm_binary();
     if !podman::is_executable(&binary) {
-        eprintln!(
-            "skybox: {} not found — install opencode-skybox or build the dev binary with \
+        output::error!(
+            "{} not found — install opencode-skybox or build the dev binary with \
              `cargo build --release --manifest-path vm/Cargo.toml` and set SKYBOX_VM",
             binary.display()
         );
@@ -259,7 +281,7 @@ fn vm_command(args: &[OsString]) -> Result<(), i32> {
         command.args(args);
     }
     let error = command.exec();
-    eprintln!("skybox: could not run {}: {error}", binary.display());
+    output::error!("could not run {}: {error}", binary.display());
     Err(if error.kind() == io::ErrorKind::NotFound {
         127
     } else {
@@ -303,29 +325,33 @@ fn is_provenance_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("provenance")
 }
 
+#[cfg(not(test))]
 fn wants_help(arg: &OsStr) -> bool {
     matches!(arg.to_str(), Some("--help") | Some("-h"))
 }
 
+#[cfg(not(test))]
 fn load_paths() -> Result<Paths, i32> {
     Paths::from_env().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })
 }
 
+#[cfg(not(test))]
 fn load_paths_and_config() -> Result<(Paths, Config), i32> {
     let paths = load_paths()?;
     let config = Config::load(&paths).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     Ok((paths, config))
 }
 
+#[cfg(not(test))]
 fn current_directory() -> Result<PathBuf, i32> {
     std::env::current_dir().map_err(|error| {
-        eprintln!("skybox: could not read the current directory: {error}");
+        output::error!("could not read the current directory: {error}");
         1
     })
 }
@@ -341,18 +367,19 @@ fn record_effective_image(config: &Config, record: &SessionRecord) -> String {
         .unwrap_or_else(|| config.default_image.clone())
 }
 
+#[cfg(not(test))]
 fn list_command(args: &[OsString]) -> Result<(), i32> {
     if let Some(first) = args.first() {
         if wants_help(first) {
             print_usage();
             return Ok(());
         }
-        eprintln!("skybox: `skybox list` takes no arguments");
+        output::error!("`skybox list` takes no arguments");
         return Err(2);
     }
     let (paths, config) = load_paths_and_config()?;
     let records = session::list_records(&paths).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     if records.is_empty() {
@@ -428,25 +455,28 @@ fn list_command(args: &[OsString]) -> Result<(), i32> {
     Ok(())
 }
 
+#[cfg(not(test))]
 fn resolve_target_record(paths: &Paths, target: Option<&OsStr>) -> Result<SessionRecord, i32> {
     let records = session::list_records(paths).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let cwd = current_directory()?;
     session::find_session(&records, target, &cwd).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })
 }
 
+#[cfg(not(test))]
 fn podman_for_state_commands() -> Result<PathBuf, i32> {
     podman::podman_binary().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })
 }
 
+#[cfg(not(test))]
 fn unmount_command(args: &[OsString]) -> Result<(), i32> {
     if let Some(first) = args.first() {
         if wants_help(first) {
@@ -455,7 +485,7 @@ fn unmount_command(args: &[OsString]) -> Result<(), i32> {
         }
     }
     if args.len() > 1 {
-        eprintln!("skybox: `skybox unmount` takes at most one project or session id");
+        output::error!("`skybox unmount` takes at most one project or session id");
         return Err(2);
     }
     let paths = load_paths()?;
@@ -464,23 +494,23 @@ fn unmount_command(args: &[OsString]) -> Result<(), i32> {
     podman::remove_container(&podman, &record.container_name)?;
     let state_dir = paths.session_state_dir(&record.session_id);
     bridge::stop_session_bridge(&paths, &record.session_id, &state_dir).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     server::remove_state(&state_dir).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let runtime_dir = paths.session_runtime_dir(&record.session_id);
     session::remove_dir_leaf(&runtime_dir).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     if record.bridge.is_some() {
         let mut updated = record.clone();
         updated.bridge = None;
         session::write_record(&state_dir, &updated).map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?;
     }
@@ -497,24 +527,28 @@ fn unmount_command(args: &[OsString]) -> Result<(), i32> {
     Ok(())
 }
 
+#[cfg(not(test))]
 fn session_command(args: &[OsString]) -> Result<(), i32> {
     if args.first().is_some_and(|arg| wants_help(arg)) {
         print_usage();
         return Ok(());
     }
     let Some(subcommand) = args.first().and_then(|arg| arg.to_str()) else {
-        eprintln!("skybox: `skybox session` requires a subcommand (`delete`)");
+        output::error!("`skybox session` requires a subcommand (`delete`)");
         return Err(2);
     };
     match subcommand {
         "delete" => session_delete_command(&args[1..]),
         other => {
-            eprintln!("skybox: unknown session subcommand `{other}` — use `skybox session delete [project|id]`");
+            output::error!(
+                "unknown session subcommand `{other}` — use `skybox session delete [project|id]`"
+            );
             Err(2)
         }
     }
 }
 
+#[cfg(not(test))]
 fn session_delete_command(args: &[OsString]) -> Result<(), i32> {
     if let Some(first) = args.first() {
         if wants_help(first) {
@@ -523,7 +557,7 @@ fn session_delete_command(args: &[OsString]) -> Result<(), i32> {
         }
     }
     if args.len() > 1 {
-        eprintln!("skybox: `skybox session delete` takes at most one project or session id");
+        output::error!("`skybox session delete` takes at most one project or session id");
         return Err(2);
     }
     let paths = load_paths()?;
@@ -532,14 +566,14 @@ fn session_delete_command(args: &[OsString]) -> Result<(), i32> {
     podman::remove_container(&podman, &record.container_name)?;
     let state_dir = paths.session_state_dir(&record.session_id);
     bridge::stop_session_bridge(&paths, &record.session_id, &state_dir).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let data_dir = paths.session_data_dir(&record.session_id);
     let runtime_dir = paths.session_runtime_dir(&record.session_id);
     for directory in [&data_dir, &state_dir, &runtime_dir] {
         session::remove_dir_leaf(directory).map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?;
     }
@@ -559,6 +593,7 @@ fn session_delete_command(args: &[OsString]) -> Result<(), i32> {
 // Shared setup
 // ---------------------------------------------------------------------------
 
+#[cfg(not(test))]
 fn ensure_session_directories(
     paths: &Paths,
     session_id: &str,
@@ -587,6 +622,7 @@ fn ensure_session_directories(
     Ok((data_dir, home, layer))
 }
 
+#[cfg(not(test))]
 fn ensure_session_runtime(paths: &Paths, session_id: &str) -> Result<PathBuf, String> {
     session::ensure_private_dir(&paths.runtime_home)?;
     session::ensure_private_dir(&paths.sessions_runtime_root())?;
@@ -612,6 +648,7 @@ fn descriptor_for(record: &SessionRecord) -> String {
     exports_descriptor(&export_entries(record)).to_string()
 }
 
+#[cfg(not(test))]
 fn shared_layer(layer: &AgentLayer) -> SharedLayer {
     SharedLayer {
         config_dir: layer.config_dir.clone(),
@@ -619,6 +656,8 @@ fn shared_layer(layer: &AgentLayer) -> SharedLayer {
     }
 }
 
+#[cfg(not(test))]
+#[allow(clippy::too_many_arguments)]
 fn session_spec(
     record: &SessionRecord,
     image_name: &str,
@@ -655,6 +694,7 @@ fn session_spec(
     }
 }
 
+#[cfg(not(test))]
 fn ignore_terminal_interrupts() {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -669,6 +709,7 @@ fn ignore_terminal_interrupts() {
     );
 }
 
+#[cfg(not(test))]
 fn last_nonempty_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -679,6 +720,7 @@ fn last_nonempty_line(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+#[cfg(not(test))]
 fn ensure_server_process(
     podman: &Path,
     container_name: &str,
@@ -690,7 +732,7 @@ fn ensure_server_process(
         Ok(output) if output.status.success() => return Ok(()),
         Ok(_) => {}
         Err(error) => {
-            eprintln!("skybox: could not probe the session OpenCode server: {error}");
+            output::error!("could not probe the session OpenCode server: {error}");
             return Err(if error.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -703,15 +745,15 @@ fn ensure_server_process(
     match podman::server_start_command(podman, container_name, project, &env_file).output() {
         Ok(output) if output.status.success() => {}
         Ok(output) => {
-            eprintln!(
-                "skybox: could not start the session OpenCode server (exit {}): {}",
+            output::error!(
+                "could not start the session OpenCode server (exit {}): {}",
                 exit_code(output.status),
                 last_nonempty_line(&output.stderr)
             );
             return Err(exit_code(output.status).max(1));
         }
         Err(error) => {
-            eprintln!("skybox: could not run podman exec for the OpenCode server: {error}");
+            output::error!("could not run podman exec for the OpenCode server: {error}");
             return Err(if error.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -732,13 +774,14 @@ fn ensure_server_process(
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    eprintln!(
-        "skybox: the session OpenCode server did not become ready on 127.0.0.1:{}: {detail}",
+    output::error!(
+        "the session OpenCode server did not become ready on 127.0.0.1:{}: {detail}",
         server::CONTAINER_SERVER_PORT
     );
     Err(1)
 }
 
+#[cfg(not(test))]
 fn host_opencode_client(opencode: &Path, server_state: &ServerState) -> Result<(), i32> {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
@@ -751,8 +794,8 @@ fn host_opencode_client(opencode: &Path, server_state: &ServerState) -> Result<(
     {
         Ok(child) => child,
         Err(error) => {
-            eprintln!(
-                "skybox: could not run host opencode {}: {error}",
+            output::error!(
+                "could not run host opencode {}: {error}",
                 opencode.display()
             );
             return Err(if error.kind() == io::ErrorKind::NotFound {
@@ -767,12 +810,13 @@ fn host_opencode_client(opencode: &Path, server_state: &ServerState) -> Result<(
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(exit_code(status)),
         Err(error) => {
-            eprintln!("skybox: could not wait for the chat client: {error}");
+            output::error!("could not wait for the chat client: {error}");
             Err(1)
         }
     }
 }
 
+#[cfg(not(test))]
 fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
@@ -781,40 +825,42 @@ fn exit_code(status: ExitStatus) -> i32 {
 // Launch
 // ---------------------------------------------------------------------------
 
+#[cfg(not(test))]
 struct PreparedSession {
     host_opencode: Option<PathBuf>,
     server: ServerState,
 }
 
+#[cfg(not(test))]
 fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSession, i32> {
     let flag_image = flags.image_name()?;
     let paths = Paths::from_env().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let config = Config::load(&paths).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let cwd = current_directory()?;
     let project = canonical_project(&cwd).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     validate_project_path(&paths, &project).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let session_id = session_id(&project);
     let state_dir = paths.session_state_dir(&session_id);
     let existing = session::read_record(&state_dir).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     if let Some(record) = &existing {
         if record.session_id != session_id {
-            eprintln!(
-                "skybox: session record at {} belongs to session `{}` — refusing to overwrite",
+            output::error!(
+                "session record at {} belongs to session `{}` — refusing to overwrite",
                 session::record_path(&state_dir).display(),
                 record.session_id
             );
@@ -825,7 +871,7 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
     let stored_override = match &flag_image {
         Some(name) => {
             config.validate_image_name(name).map_err(|error| {
-                eprintln!("skybox: {error}");
+                output::error!("{error}");
                 1
             })?;
             Some(name.clone())
@@ -836,35 +882,35 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
     };
     if let Some(name) = &stored_override {
         if let Err(error) = config.validate_image_name(name) {
-            eprintln!("skybox: session image override `{name}` is invalid: {error}");
+            output::error!("session image override `{name}` is invalid: {error}");
             return Err(1);
         }
     }
     let effective_image = match &stored_override {
         Some(name) => name.clone(),
         None => config.resolve_name(None, &project).map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?,
     };
 
     let host_opencode = if with_host_opencode {
         Some(podman::host_opencode_binary().map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?)
     } else {
         None
     };
     preflight::preflight().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let podman = podman_for_state_commands()?;
     let version = env!("CARGO_PKG_VERSION");
     let images_dir = images::images_dir();
     let mcp_binary = podman::skybox_mcp_binary().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let prepared_image = images::prepare_image(
@@ -878,29 +924,29 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
 
     let (data_dir, _home, layer) = ensure_session_directories(&paths, &session_id, &project)
         .map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?;
     session::ensure_private_dir(&state_dir).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let runtime_dir = ensure_session_runtime(&paths, &session_id).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
 
     let mut record = SessionRecord::new(&session_id, &project, stored_override);
     record.bridge = existing.as_ref().and_then(|record| record.bridge.clone());
     session::write_record(&state_dir, &record).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
 
     for export in &record.exports {
         if let Err(error) = bridge::snapshot_origin(&state_dir, &export.name, &export.source) {
-            eprintln!(
-                "skybox: could not snapshot the repository remote for {}: {error} — \
+            output::error!(
+                "could not snapshot the repository remote for {}: {error} — \
                  capabilities for it will be refused",
                 export.name
             );
@@ -908,7 +954,7 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
     }
 
     let mut server_state = server::ensure_state(&state_dir).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let mut spec = session_spec(
@@ -923,7 +969,7 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
     );
     let existing_info =
         podman::inspect_container(&podman, &record.container_name).map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?;
     let running_match = existing_info
@@ -932,16 +978,16 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
     if !running_match && !server::port_available(server_state.host_port) {
         let old_port = server_state.host_port;
         let new_port = server::allocate_loopback_port().map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?;
         server_state.host_port = new_port;
         server::write_state(&state_dir, &server_state).map_err(|error| {
-            eprintln!("skybox: {error}");
+            output::error!("{error}");
             1
         })?;
-        eprintln!(
-            "skybox: server port 127.0.0.1:{old_port} is unavailable; using 127.0.0.1:{new_port}"
+        output::error!(
+            "server port 127.0.0.1:{old_port} is unavailable; using 127.0.0.1:{new_port}"
         );
         spec = session_spec(
             &record,
@@ -964,10 +1010,10 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
                     pid_file: bridge::bridge_pid_file(&state_dir),
                 });
                 if let Err(error) = session::write_record(&state_dir, &record) {
-                    eprintln!("skybox: warning: could not update bridged session record: {error}");
+                    output::error!("warning: could not update bridged session record: {error}");
                 }
             }
-            Err(error) => eprintln!("skybox: {error}"),
+            Err(error) => output::error!("{error}"),
         }
     }
 
@@ -983,6 +1029,7 @@ fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSe
     })
 }
 
+#[cfg(not(test))]
 fn launch(flags: &Flags) -> Result<(), i32> {
     let prepared = prepare_session(flags, true)?;
     let opencode = prepared
@@ -991,12 +1038,13 @@ fn launch(flags: &Flags) -> Result<(), i32> {
     host_opencode_client(&opencode, &prepared.server)
 }
 
+#[cfg(not(test))]
 fn serve_command(args: &[OsString]) -> Result<(), i32> {
     let mut positional = args.to_vec();
     let flags = match parse_flags(&mut positional) {
         Ok(flags) => flags,
         Err(message) => {
-            eprintln!("skybox: {message}");
+            output::error!("{message}");
             return Err(2);
         }
     };
@@ -1005,7 +1053,7 @@ fn serve_command(args: &[OsString]) -> Result<(), i32> {
         return Ok(());
     }
     if flags.version || flags.verbose || !positional.is_empty() {
-        eprintln!("skybox: `skybox serve` accepts only --bridge and --image <name>");
+        output::error!("`skybox serve` accepts only --bridge and --image <name>");
         return Err(2);
     }
     let prepared = prepare_session(&flags, false)?;
@@ -1042,16 +1090,17 @@ fn known_session<'a>(records: &'a [SessionRecord], path: &Path) -> Option<&'a Se
         .map(|(_, record)| record)
 }
 
+#[cfg(not(test))]
 fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     use std::os::unix::process::CommandExt;
     let (paths, config) = load_paths_and_config()?;
     let cwd = current_directory()?;
     let project = canonical_project(&cwd).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let records = session::list_records(&paths).map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let known = known_session(&records, &project).cloned();
@@ -1060,22 +1109,20 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         Some(record) => {
             if let Some(project) = record.projects.first() {
                 validate_project_path(&paths, project).map_err(|error| {
-                    eprintln!("skybox: {error}");
+                    output::error!("{error}");
                     1
                 })?;
             }
             if let Some(override_name) = &record.image_override {
                 config.validate_image_name(override_name).map_err(|error| {
-                    eprintln!(
-                        "skybox: session image override `{override_name}` is invalid: {error}"
-                    );
+                    output::error!("session image override `{override_name}` is invalid: {error}");
                     1
                 })?;
             }
             let image = match &record.image_override {
                 Some(name) => name.clone(),
                 None => config.resolve_name(None, &project).map_err(|error| {
-                    eprintln!("skybox: {error}");
+                    output::error!("{error}");
                     1
                 })?,
             };
@@ -1087,7 +1134,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         }
         None => {
             let image = config.resolve_name(None, &project).map_err(|error| {
-                eprintln!("skybox: {error}");
+                output::error!("{error}");
                 1
             })?;
             (image, None, None)
@@ -1095,14 +1142,14 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     };
 
     preflight::preflight().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let podman = podman_for_state_commands()?;
     let version = env!("CARGO_PKG_VERSION");
     let images_dir = images::images_dir();
     let mcp_binary = podman::skybox_mcp_binary().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -1126,7 +1173,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             });
         if running_matches {
             layer.initialize().map_err(|error| {
-                eprintln!("skybox: {error}");
+                output::error!("{error}");
                 1
             })?;
             let _ = io::stdout().flush();
@@ -1134,7 +1181,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             let mut command =
                 podman::exec_command(&podman, &record.container_name, &project, args, tty);
             let error = command.exec();
-            eprintln!("skybox: could not run podman: {error}");
+            output::error!("could not run podman: {error}");
             return Err(if error.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -1153,7 +1200,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     )?;
 
     layer.initialize().map_err(|error| {
-        eprintln!("skybox: {error}");
+        output::error!("{error}");
         1
     })?;
 
@@ -1161,13 +1208,13 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
         Some(record) => {
             let data_dir = ensure_session_directories(&paths, &record.session_id, &project)
                 .map_err(|error| {
-                    eprintln!("skybox: {error}");
+                    output::error!("{error}");
                     1
                 })?
                 .0;
             let runtime_dir =
                 ensure_session_runtime(&paths, &record.session_id).map_err(|error| {
-                    eprintln!("skybox: {error}");
+                    output::error!("{error}");
                     1
                 })?;
             let project_mount = project_mount.expect("known session has project");
@@ -1211,7 +1258,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
     let _ = io::stderr().flush();
     let mut command = podman::one_off_command(&podman, &spec, args, tty);
     let error = command.exec();
-    eprintln!("skybox: could not run podman: {error}");
+    output::error!("could not run podman: {error}");
     Err(if error.kind() == io::ErrorKind::NotFound {
         127
     } else {

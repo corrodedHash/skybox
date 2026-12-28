@@ -1,0 +1,14 @@
+id: branch-policy-predicate-ownership
+language: Rust
+severity: error
+message: branch_name_is_safe belongs in skybox-policy/src/branch.rs; do not duplicate the policy branch predicate.
+note: Remote branch safety is a policy crate predicate with one owner.
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/skybox-policy/src/branch.rs
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: '^branch_name_is_safe$'

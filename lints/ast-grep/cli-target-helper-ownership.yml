@@ -1,0 +1,14 @@
+id: cli-target-helper-ownership
+language: Rust
+severity: error
+message: resolve_target belongs in skybox-cli/src/target.rs; do not duplicate the target resolver.
+note: Repository target resolution has one owner module so session/origin errors stay typed and consistent.
+files:
+  - crates/skybox-cli/src/**/*.rs
+ignores:
+  - crates/skybox-cli/src/target.rs
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: '^resolve_target$'

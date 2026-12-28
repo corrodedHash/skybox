@@ -1,0 +1,20 @@
+id: duplicate-skybox-prefix
+language: Rust
+severity: error
+message: "Do not hard-code a duplicated `skybox: skybox` prefix in non-test CLI code; output::error! owns the prefix and Hint owns `skybox ...` commands."
+note: "Checks non-test skybox-cli string literals for a repeated `skybox: skybox` prefix (colon or space separator); test modules are exempt so tests can assert diagnostics."
+files:
+  - crates/skybox-cli/src/**/*.rs
+rule:
+  kind: string_literal
+  regex: 'skybox:\s*skybox'
+  not:
+    inside:
+      kind: mod_item
+      stopBy: end
+      follows:
+        kind: attribute_item
+        stopBy:
+          not:
+            kind: attribute_item
+        regex: 'cfg\(test\)'

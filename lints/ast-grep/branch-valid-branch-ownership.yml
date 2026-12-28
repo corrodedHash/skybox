@@ -1,0 +1,14 @@
+id: branch-valid-branch-ownership
+language: Rust
+severity: error
+message: valid_branch belongs in skybox-state/src/record.rs; do not duplicate the record branch predicate.
+note: Record branch validation has one owner so stored keys and CLI listings share one alphabet.
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/skybox-state/src/record.rs
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: '^valid_branch$'

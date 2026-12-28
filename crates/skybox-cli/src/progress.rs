@@ -164,12 +164,13 @@ impl Reporter {
     ) -> Result<(), i32> {
         let started = Instant::now();
         if self.verbose {
-            eprintln!("skybox: {running}");
+            crate::output::error!("{running}");
         }
         let spinner = if self.animated() {
+            let line = render_live_line(self.style(), SPINNER[0], running, Duration::ZERO);
             write_stderr_raw(&format!(
-                "\r\x1b[2Kskybox: {}",
-                render_live_line(self.style(), SPINNER[0], running, Duration::ZERO)
+                "\r\x1b[2K{}",
+                crate::output::format_error(format_args!("{line}"))
             ));
             Some(Spinner::start(self.style(), running.to_owned()))
         } else {
@@ -240,7 +241,10 @@ impl Reporter {
                 }
                 let _ = writeln!(
                     out,
-                    "skybox: {failure} (exit {code}) — project and session state were not changed"
+                    "{}",
+                    crate::output::format_error(format_args!(
+                        "{failure} (exit {code}) — project and session state were not changed"
+                    ))
                 );
                 let _ = out.flush();
                 Err(code.max(1))
@@ -249,7 +253,11 @@ impl Reporter {
                 if self.animated() {
                     let _ = write!(out, "\r\x1b[2K");
                 }
-                let _ = writeln!(out, "skybox: could not run {program}: {message}");
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    crate::output::format_error(format_args!("could not run {program}: {message}"))
+                );
                 let _ = out.flush();
                 Err(127)
             }
@@ -257,10 +265,11 @@ impl Reporter {
     }
 
     fn write_result_line<W: Write>(&self, out: &mut W, line: &str) {
+        let rendered = crate::output::format_error(format_args!("{line}"));
         if self.animated() {
-            let _ = writeln!(out, "\r\x1b[2Kskybox: {line}");
+            let _ = writeln!(out, "\r\x1b[2K{rendered}");
         } else {
-            let _ = writeln!(out, "skybox: {line}");
+            let _ = writeln!(out, "{rendered}");
         }
         let _ = out.flush();
     }
@@ -290,6 +299,10 @@ fn write_stderr_raw(text: &str) {
     let _ = out.flush();
 }
 
+/// Replay captured external-command output verbatim.
+///
+/// This is a raw subprocess stream, not a `skybox` diagnostic, so it carries no
+/// `skybox: ` prefix and intentionally bypasses `output::format_error`.
 fn replay_stream<W: Write>(out: &mut W, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -325,7 +338,10 @@ impl Spinner {
                     &label,
                     started.elapsed(),
                 );
-                write_stderr_raw(&format!("\r\x1b[2Kskybox: {line}"));
+                write_stderr_raw(&format!(
+                    "\r\x1b[2K{}",
+                    crate::output::format_error(format_args!("{line}"))
+                ));
             }
         });
         Self {

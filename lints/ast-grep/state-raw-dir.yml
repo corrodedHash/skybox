@@ -1,0 +1,12 @@
+id: state-raw-dir
+language: Rust
+severity: error
+message: Construct RawDir only inside skybox-state/src/store.rs; expose a typed State helper instead.
+note: Directory traversal in skybox-state is confined to store.rs and listing.rs.
+files:
+  - crates/skybox-state/src/**/*.rs
+ignores:
+  - crates/skybox-state/src/store.rs
+rule:
+  kind: call_expression
+  regex: '^(?:(?:::)?[A-Za-z_][A-Za-z0-9_:]*::)?RawDir::new\('

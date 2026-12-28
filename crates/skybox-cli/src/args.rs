@@ -4,6 +4,8 @@ use std::ffi::{OsStr, OsString};
 
 use skybox_types::limits::MAX_ISSUE_NUMBER;
 
+use crate::output;
+
 use super::print_usage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub(crate) fn parse_mode(command: &str, args: &[OsString]) -> Result<Option<Pars
             Some("--list") => set_mode(command, &mut mode, Mode::List)?,
             Some("--remove") => set_mode(command, &mut mode, Mode::Remove)?,
             Some(text) if text.starts_with('-') => {
-                eprintln!("skybox: unrecognized argument for `skybox {command}`: {text}");
+                output::error!("unrecognized argument for `skybox {command}`: {text}");
                 return Err(2);
             }
             _ => positionals.push(arg.clone()),
@@ -44,7 +46,7 @@ pub(crate) fn parse_mode(command: &str, args: &[OsString]) -> Result<Option<Pars
 
 fn set_mode(command: &str, mode: &mut Option<Mode>, next: Mode) -> Result<(), i32> {
     if mode.is_some() {
-        eprintln!("skybox: `skybox {command}` takes one of --list or --remove");
+        output::error!("`skybox {command}` takes one of --list or --remove");
         return Err(2);
     }
     *mode = Some(next);
@@ -53,17 +55,17 @@ fn set_mode(command: &str, mode: &mut Option<Mode>, next: Mode) -> Result<(), i3
 
 pub(crate) fn parse_number(command: &str, arg: &OsStr) -> Result<u64, i32> {
     let Some(text) = arg.to_str() else {
-        eprintln!("skybox: `skybox {command}` expects a pull-request number");
+        output::error!("`skybox {command}` expects a pull-request number");
         return Err(2);
     };
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        eprintln!("skybox: `skybox {command}` expects a pull-request number");
+        output::error!("`skybox {command}` expects a pull-request number");
         return Err(2);
     }
     match text.parse::<u64>() {
         Ok(number) if (1..=MAX_ISSUE_NUMBER).contains(&number) => Ok(number),
         _ => {
-            eprintln!("skybox: pull-request number must be between 1 and {MAX_ISSUE_NUMBER}");
+            output::error!("pull-request number must be between 1 and {MAX_ISSUE_NUMBER}");
             Err(2)
         }
     }
