@@ -2,13 +2,15 @@
 
 use std::ffi::{OsStr, OsString};
 
-use skybox_state::{PrRecord, PushRecord, State};
-use skybox_types::limits::MAX_ISSUE_NUMBER;
+use skybox_state::{valid_branch, PrRecord, PushRecord, State};
 
-use crate::grants::resolve_grant_target;
+use crate::args::{self, Mode};
+use crate::cli_state;
 use crate::paths::Paths;
+use crate::revoke::{revoke, RevokeSpec};
+use crate::target::resolve_target;
 
-use super::{load_paths, print_usage};
+use super::load_paths;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProvenanceAction {
@@ -25,12 +27,6 @@ enum ProvenanceAction {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    List,
-    Remove,
-}
-
 pub fn provenance_command(args: &[OsString]) -> Result<(), i32> {
     let Some(action) = parse_action(args)? else {
         return Ok(());
@@ -40,37 +36,11 @@ pub fn provenance_command(args: &[OsString]) -> Result<(), i32> {
 }
 
 fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
-    let mut mode = None;
-    let mut positionals = Vec::new();
-    for arg in args {
-        match arg.to_str() {
-            Some("--help") | Some("-h") => {
-                print_usage();
-                return Ok(None);
-            }
-            Some("--list") => {
-                if mode.is_some() {
-                    eprintln!("skybox: `skybox provenance` takes one of --list or --remove");
-                    return Err(2);
-                }
-                mode = Some(Mode::List);
-            }
-            Some("--remove") => {
-                if mode.is_some() {
-                    eprintln!("skybox: `skybox provenance` takes one of --list or --remove");
-                    return Err(2);
-                }
-                mode = Some(Mode::Remove);
-            }
-            Some(text) if text.starts_with('-') => {
-                eprintln!("skybox: unrecognized argument for `skybox provenance`: {text}");
-                return Err(2);
-            }
-            _ => positionals.push(arg.clone()),
-        }
-    }
-
-    match mode {
+    let Some(parsed) = args::parse_mode("provenance", args)? else {
+        return Ok(None);
+    };
+    let positionals = parsed.positionals;
+    match parsed.mode {
         Some(Mode::List) => {
             if positionals.len() > 1 {
                 eprintln!("skybox: `skybox provenance --list` takes at most one project");
@@ -98,7 +68,7 @@ fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
             let project = positionals.get(2).cloned();
             match kind.to_str() {
                 Some("pr") => Ok(Some(ProvenanceAction::RemovePr {
-                    number: parse_number(value)?,
+                    number: args::parse_number("provenance", value)?,
                     project,
                 })),
                 Some("branch") => Ok(Some(ProvenanceAction::RemoveBranch {
@@ -121,31 +91,12 @@ fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
     }
 }
 
-fn parse_number(arg: &OsStr) -> Result<u64, i32> {
-    let Some(text) = arg.to_str() else {
-        eprintln!("skybox: `skybox provenance` expects a pull-request number");
-        return Err(2);
-    };
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        eprintln!("skybox: `skybox provenance` expects a pull-request number");
-        return Err(2);
-    }
-    match text.parse::<u64>() {
-        Ok(number) if (1..=MAX_ISSUE_NUMBER).contains(&number) => Ok(number),
-        _ => {
-            eprintln!("skybox: pull-request number must be between 1 and {MAX_ISSUE_NUMBER}");
-            Err(2)
-        }
-    }
-}
-
 fn parse_branch(arg: &OsStr) -> Result<String, i32> {
     let Some(text) = arg.to_str() else {
         eprintln!("skybox: `skybox provenance` expects a UTF-8 branch name");
         return Err(2);
     };
-    if text.is_empty() || text.len() > 4096 || text.bytes().any(|byte| byte <= b' ' || byte == 0x7f)
-    {
+    if !valid_branch(text) {
         eprintln!("skybox: `skybox provenance` expects a valid branch name");
         return Err(2);
     }
@@ -153,49 +104,41 @@ fn parse_branch(arg: &OsStr) -> Result<String, i32> {
 }
 
 fn provenance_with_paths(action: ProvenanceAction, paths: &Paths) -> Result<(), i32> {
-    let state_dir = paths.provenance_root();
-    let state = match State::open_or_create(&state_dir) {
-        Ok(state) => state,
-        Err(error) => {
-            eprintln!(
-                "skybox: could not open the state directory {}: {error}",
-                state_dir.display()
-            );
-            return Err(1);
-        }
-    };
-
     match action {
         ProvenanceAction::List { project } => {
-            let (prs, pushes) = collect_listing(&state, paths, project.as_deref())?;
+            let (prs, pushes) = collect_listing(paths, project.as_deref())?;
             for line in format_listing(&prs, &pushes) {
                 println!("{line}");
             }
             Ok(())
         }
         ProvenanceAction::RemovePr { number, project } => {
+            let state = cli_state::open_or_create(paths)?;
             remove_pr(&state, paths, number, project.as_deref())
         }
         ProvenanceAction::RemoveBranch { branch, project } => {
+            let state = cli_state::open_or_create(paths)?;
             remove_branch(&state, paths, &branch, project.as_deref())
         }
     }
 }
 
 fn collect_listing(
-    state: &State,
     paths: &Paths,
     project: Option<&OsStr>,
 ) -> Result<(Vec<PrRecord>, Vec<PushRecord>), i32> {
     let filter = match project {
-        Some(project) => match resolve_grant_target(paths, Some(project)) {
+        Some(project) => match resolve_target(paths, Some(project)) {
             Ok(target) => Some((target.owner, target.repo)),
-            Err(message) => {
-                eprintln!("skybox: {message}");
+            Err(error) => {
+                eprintln!("skybox: {error}");
                 return Err(1);
             }
         },
         None => None,
+    };
+    let Some(state) = cli_state::open_optional(paths)? else {
+        return Ok((Vec::new(), Vec::new()));
     };
     let remote = filter
         .as_ref()
@@ -288,87 +231,30 @@ fn format_table(headers: [&str; 4], rows: &[[String; 4]]) -> Vec<String> {
     lines
 }
 
-/// An explicit project is authoritative. Without one, use the current
-/// session; if a record outlived the session, return `None` so the caller can
-/// fall back to all matching records.
-fn optional_target(
-    paths: &Paths,
-    project: Option<&OsStr>,
-) -> Result<Option<(String, String)>, i32> {
-    match project {
-        Some(project) => match resolve_grant_target(paths, Some(project)) {
-            Ok(target) => Ok(Some((target.owner, target.repo))),
-            Err(message) => {
-                eprintln!("skybox: {message}");
-                Err(1)
-            }
-        },
-        None => match resolve_grant_target(paths, None) {
-            Ok(target) => Ok(Some((target.owner, target.repo))),
-            Err(message) if message.starts_with("no skybox session for") => Ok(None),
-            Err(message) => {
-                eprintln!("skybox: {message}");
-                Err(1)
-            }
-        },
-    }
-}
-
 fn remove_pr(
     state: &State,
     paths: &Paths,
     number: u64,
     project: Option<&OsStr>,
 ) -> Result<(), i32> {
-    if let Some((owner, repo)) = optional_target(paths, project)? {
-        return match state.remove_pr(&owner, &repo, number) {
-            Ok(true) => {
-                println!("removed {owner}/{repo}#{number}");
-                Ok(())
-            }
-            Ok(false) => {
-                println!("no recorded pull request for {owner}/{repo}#{number}");
-                Ok(())
-            }
-            Err(error) => {
-                eprintln!("skybox: could not remove the pull-request record: {error}");
-                Err(1)
-            }
-        };
-    }
-
-    let records = state.list_pr(None).map_err(|error| {
-        eprintln!("skybox: could not read the recorded pull requests: {error}");
-        1
-    })?;
-    let matches: Vec<_> = records
-        .into_iter()
-        .filter(|record| record.number == number)
-        .collect();
-    match matches.as_slice() {
-        [] => {
-            println!("no recorded pull request for #{number}");
-            Ok(())
-        }
-        [record] => match state.remove_pr(&record.owner, &record.repo, number) {
-            Ok(_) => {
-                println!("removed {}/{}#{number}", record.owner, record.repo);
-                Ok(())
-            }
-            Err(error) => {
-                eprintln!("skybox: could not remove the pull-request record: {error}");
-                Err(1)
-            }
-        },
-        _ => {
-            eprintln!("skybox: recorded pull request #{number} exists in several repositories:");
-            for record in matches {
-                eprintln!("  {}/{}", record.owner, record.repo);
-            }
-            eprintln!("skybox: name the project: skybox provenance --remove pr {number} <project>");
-            Err(1)
-        }
-    }
+    let spec = RevokeSpec {
+        label: "recorded pull request",
+        ambiguous_subject: "recorded pull request",
+        read_error: "could not read the recorded pull requests",
+        remove_error: "could not remove the pull-request record",
+        hint: format!("skybox: name the project: skybox provenance --remove pr {number} <project>"),
+    };
+    revoke(
+        state,
+        paths,
+        project,
+        &spec,
+        &format!("#{number}"),
+        |owner, repo| format!("{owner}/{repo}#{number}"),
+        |state| state.list_pr(None),
+        |record| record.number == number,
+        |state, owner, repo| state.remove_pr(owner, repo, number),
+    )
 }
 
 fn remove_branch(
@@ -377,106 +263,34 @@ fn remove_branch(
     branch: &str,
     project: Option<&OsStr>,
 ) -> Result<(), i32> {
-    if let Some((owner, repo)) = optional_target(paths, project)? {
-        return match state.remove_push(&owner, &repo, branch) {
-            Ok(true) => {
-                println!("removed {owner}/{repo} branch {branch}");
-                Ok(())
-            }
-            Ok(false) => {
-                println!("no recorded pushed branch for {owner}/{repo}: {branch}");
-                Ok(())
-            }
-            Err(error) => {
-                eprintln!("skybox: could not remove the pushed-branch record: {error}");
-                Err(1)
-            }
-        };
-    }
-
-    let records = state.list_push(None).map_err(|error| {
-        eprintln!("skybox: could not read the recorded pushed branches: {error}");
-        1
-    })?;
-    let matches: Vec<_> = records
-        .into_iter()
-        .filter(|record| record.branch == branch)
-        .collect();
-    match matches.as_slice() {
-        [] => {
-            println!("no recorded pushed branch for {branch}");
-            Ok(())
-        }
-        [record] => match state.remove_push(&record.owner, &record.repo, branch) {
-            Ok(_) => {
-                println!("removed {}/{} branch {branch}", record.owner, record.repo);
-                Ok(())
-            }
-            Err(error) => {
-                eprintln!("skybox: could not remove the pushed-branch record: {error}");
-                Err(1)
-            }
-        },
-        _ => {
-            eprintln!("skybox: recorded pushed branch {branch} exists in several repositories:");
-            for record in matches {
-                eprintln!("  {}/{}", record.owner, record.repo);
-            }
-            eprintln!(
-                "skybox: name the project: skybox provenance --remove branch {branch} <project>"
-            );
-            Err(1)
-        }
-    }
+    let spec = RevokeSpec {
+        label: "recorded pushed branch",
+        ambiguous_subject: "recorded pushed branch",
+        read_error: "could not read the recorded pushed branches",
+        remove_error: "could not remove the pushed-branch record",
+        hint: format!(
+            "skybox: name the project: skybox provenance --remove branch {branch} <project>"
+        ),
+    };
+    revoke(
+        state,
+        paths,
+        project,
+        &spec,
+        branch,
+        |owner, repo| format!("{owner}/{repo} branch {branch}"),
+        |state| state.list_push(None),
+        |record| record.branch == branch,
+        |state, owner, repo| state.remove_push(owner, repo, branch),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::write_record;
-    use crate::session::{ExportRecord, SessionRecord};
+    use crate::test_support::{paths, project, write_session};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
-
-    fn paths(temp: &tempfile::TempDir) -> Paths {
-        Paths {
-            home: temp.path().join("home"),
-            data_home: temp.path().join("data"),
-            state_home: temp.path().join("state"),
-            config_home: temp.path().join("config"),
-            runtime_home: temp.path().join("run"),
-        }
-    }
-
-    fn project(temp: &tempfile::TempDir, name: &str) -> PathBuf {
-        let path = temp.path().join(name);
-        fs::create_dir_all(&path).unwrap();
-        fs::canonicalize(path).unwrap()
-    }
-
-    fn write_session(paths: &Paths, project: &Path, id: &str, export_name: &str, remote: &str) {
-        let mut record = SessionRecord::new(id, project, None);
-        record.exports = vec![ExportRecord {
-            name: export_name.to_owned(),
-            path: project.to_path_buf(),
-            source: project.to_path_buf(),
-        }];
-        let state_dir = paths.session_state_dir(id);
-        write_record(&state_dir, &record).unwrap();
-        let origins = state_dir.join("origins");
-        fs::create_dir_all(&origins).unwrap();
-        fs::set_permissions(&origins, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(
-            origins.join(export_name),
-            serde_json::to_vec(&serde_json::json!({
-                "source": project.to_string_lossy(),
-                "remote": remote,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
 
     fn write_pr(state: &State, owner: &str, repo: &str, number: u64, head: &str) {
         state
@@ -566,6 +380,10 @@ mod tests {
             parse_action(&strings(&["--remove", "branch", "bad\0branch"])),
             Err(2)
         );
+        assert_eq!(
+            parse_action(&strings(&["--remove", "branch", "bad\u{1b}[31m"])),
+            Err(2)
+        );
         assert_eq!(parse_action(&strings(&["--remove", "tag", "7"])), Err(2));
         assert_eq!(
             parse_action(&strings(&["--remove", "pr", "7", "proj", "extra"])),
@@ -596,15 +414,25 @@ mod tests {
             })
             .unwrap();
 
-        let (prs, pushes) = collect_listing(&state, &paths, None).unwrap();
+        let (prs, pushes) = collect_listing(&paths, None).unwrap();
         assert_eq!(prs.len(), 2);
         assert_eq!(pushes.len(), 2);
 
-        let (prs, pushes) = collect_listing(&state, &paths, Some(OsStr::new("app"))).unwrap();
+        let (prs, pushes) = collect_listing(&paths, Some(OsStr::new("app"))).unwrap();
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].repo, "repo");
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].repo, "repo");
+    }
+
+    #[test]
+    fn list_does_not_create_the_state_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        let (prs, pushes) = collect_listing(&paths, None).unwrap();
+        assert!(prs.is_empty());
+        assert!(pushes.is_empty());
+        assert!(!paths.provenance_root().exists());
     }
 
     #[test]
@@ -769,7 +597,7 @@ mod tests {
         fs::write(&file, b"{not json").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 
-        assert_eq!(collect_listing(&state, &paths, None), Err(1));
+        assert_eq!(collect_listing(&paths, None), Err(1));
         assert_eq!(
             provenance_with_paths(ProvenanceAction::List { project: None }, &paths),
             Err(1)

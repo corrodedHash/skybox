@@ -10,8 +10,10 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod args;
 mod atomic;
 mod bridge;
+mod cli_state;
 mod config;
 mod config_cli;
 mod config_store;
@@ -23,8 +25,13 @@ mod podman;
 mod preflight;
 mod progress;
 mod provenance;
+mod revoke;
 mod session;
+mod target;
 mod vm_access;
+
+#[cfg(test)]
+mod test_support;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
