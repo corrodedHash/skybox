@@ -9,6 +9,7 @@ skybox-types.workspace = true
 skybox-proto.workspace = true
 skybox-policy.workspace = true
 skybox-egress.workspace = true
+skybox-state.workspace = true
 serde_json.workspace = true
 rustix.workspace = true
 signal-hook.workspace = true

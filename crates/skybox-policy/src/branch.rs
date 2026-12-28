@@ -29,6 +29,12 @@ pub fn validate_branch(branch: &str, base: &str) -> Result<(), Refusal> {
     validate_branch_checks(branch, base, None)
 }
 
+/// Validate a branch's lexical and `git check-ref-format` syntax, without the
+/// base or agent-prefix rules. Remote probes use this before resolving a grant.
+pub fn validate_branch_syntax(branch: &str, ref_format_ok: bool) -> Result<(), Refusal> {
+    check_branch_name(branch, Some(ref_format_ok))
+}
+
 /// Validate a branch, including the bridge's `git check-ref-format --branch`
 /// result. `ref_format_ok == false` keeps the Python message.
 pub fn validate_branch_with_ref_check(
@@ -39,20 +45,22 @@ pub fn validate_branch_with_ref_check(
     validate_branch_checks(branch, base, Some(ref_format_ok))
 }
 
+fn check_branch_name(branch: &str, ref_format_ok: Option<bool>) -> Result<(), Refusal> {
+    if branch.chars().count() > MAX_BRANCH {
+        return Err(Refusal::refused("branch is too long"));
+    }
+    if !branch_name_is_safe(branch) || ref_format_ok == Some(false) {
+        return Err(invalid_branch(branch));
+    }
+    Ok(())
+}
+
 fn validate_branch_checks(
     branch: &str,
     base: &str,
     ref_format_ok: Option<bool>,
 ) -> Result<(), Refusal> {
-    if branch.chars().count() > MAX_BRANCH {
-        return Err(Refusal::refused("branch is too long"));
-    }
-    if !branch_name_is_safe(branch) {
-        return Err(invalid_branch(branch));
-    }
-    if ref_format_ok == Some(false) {
-        return Err(invalid_branch(branch));
-    }
+    check_branch_name(branch, ref_format_ok)?;
     if branch == base {
         return Err(Refusal::refused(
             "refusing to open a PR from the default branch",
@@ -74,6 +82,30 @@ fn invalid_branch(branch: &str) -> Refusal {
     // Python uses `!r`; `{:?}` keeps the same intent (safe escaping) with
     // double quotes instead of single quotes.
     Refusal::refused(format!("invalid branch name: {branch:?}"))
+}
+
+/// Validate the head of a PR the human explicitly granted.
+///
+/// The agent-prefix convention exists so branches the *agent* creates are
+/// named for review. A granted PR already has a human-chosen branch and an
+/// open PR, so the prefix no longer applies. The default branch is still
+/// refused: appending to it is a merge, not a PR update.
+pub fn validate_granted_branch(
+    branch: &str,
+    base: &str,
+    default_branch: &str,
+    ref_format_ok: bool,
+) -> Result<(), Refusal> {
+    check_branch_name(branch, Some(ref_format_ok))?;
+    if branch == base {
+        return Err(Refusal::refused(
+            "a pull request cannot target its own branch",
+        ));
+    }
+    if branch == default_branch {
+        return Err(Refusal::refused("refusing to push to the default branch"));
+    }
+    Ok(())
 }
 
 /// Validate a pull-request base without the `git check-ref-format` step.
@@ -175,6 +207,29 @@ mod tests {
     }
 
     #[test]
+    fn a_granted_branch_needs_no_agent_prefix() {
+        validate_granted_branch("topic/thing", "main", "main", true).unwrap();
+        validate_granted_branch("release-1.2", "main", "main", true).unwrap();
+    }
+
+    #[test]
+    fn a_granted_branch_still_cannot_be_the_default_or_the_base() {
+        assert_eq!(
+            validate_granted_branch("main", "release", "main", true)
+                .unwrap_err()
+                .message,
+            "refusing to push to the default branch"
+        );
+        assert_eq!(
+            validate_granted_branch("topic/thing", "topic/thing", "main", true)
+                .unwrap_err()
+                .message,
+            "a pull request cannot target its own branch"
+        );
+        assert!(validate_granted_branch("topic/thing", "main", "main", false).is_err());
+    }
+
+    #[test]
     fn rejects_option_like_and_malformed_names() {
         for branch in [
             "-feat/x",
@@ -209,6 +264,9 @@ mod tests {
     fn uses_the_git_ref_check_result() {
         let refusal = validate_branch_with_ref_check("feat/ok", "main", false).unwrap_err();
         assert!(refusal.message.starts_with("invalid branch name:"));
+        let refusal = validate_branch_syntax("feat/ok", false).unwrap_err();
+        assert!(refusal.message.starts_with("invalid branch name:"));
+        validate_branch_syntax("topic/no-prefix", true).unwrap();
     }
 
     #[test]

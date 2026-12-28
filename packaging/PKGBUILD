@@ -37,7 +37,7 @@ license=('MIT')
 depends=('podman' 'shadow' 'libcap' 'git' 'util-linux')
 makedepends=('cargo')
 optdepends=(
-    'github-cli: open pull requests and read or create issues from the agent through the capability bridge'
+    'github-cli: open or update pull requests and read or create issues from the agent through the capability bridge'
     'openssh: push capability branches over SSH remotes'
 )
 # `skybox vm` is x86_64-only for now: the crate hardcodes qemu-system-x86_64

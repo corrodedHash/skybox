@@ -122,12 +122,14 @@ pub fn snapshot_origin(state_dir: &Path, export_name: &str, project: &Path) -> R
 }
 
 /// Args passed to `skybox-bridge` after the binary.
-pub fn bridge_launch_args(socket: &Path, state_dir: &Path) -> Vec<OsString> {
+pub fn bridge_launch_args(socket: &Path, state_dir: &Path, provenance_dir: &Path) -> Vec<OsString> {
     vec![
         "--socket".into(),
         socket.as_os_str().to_owned(),
         "--state-dir".into(),
         state_dir.as_os_str().to_owned(),
+        "--provenance-dir".into(),
+        provenance_dir.as_os_str().to_owned(),
     ]
 }
 
@@ -207,9 +209,10 @@ pub fn start_session_bridge(
         .map_err(|error| format!("could not duplicate bridge log handle: {error}"))?;
 
     let _ = fs::remove_file(&pid_file);
+    let provenance_dir = paths.provenance_root();
     let mut command = Command::new(setsid);
     command.arg("--fork").arg(&bridge);
-    command.args(bridge_launch_args(&socket, state_dir));
+    command.args(bridge_launch_args(&socket, state_dir, &provenance_dir));
     command
         .current_dir("/")
         .stdin(Stdio::null())
@@ -419,6 +422,7 @@ mod tests {
         let args: Vec<String> = bridge_launch_args(
             Path::new("/run/u/skybox/sessions/id/bridge.sock"),
             Path::new("/state/u/skybox/sessions/id"),
+            Path::new("/state/u/skybox"),
         )
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -429,7 +433,9 @@ mod tests {
                 "--socket",
                 "/run/u/skybox/sessions/id/bridge.sock",
                 "--state-dir",
-                "/state/u/skybox/sessions/id"
+                "/state/u/skybox/sessions/id",
+                "--provenance-dir",
+                "/state/u/skybox"
             ]
         );
         assert!(!args.iter().any(|arg| arg.contains("allow-uid")

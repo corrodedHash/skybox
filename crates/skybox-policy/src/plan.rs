@@ -45,3 +45,18 @@ impl OpenPrPlan {
         format!("{}:refs/heads/{}", self.branch, self.branch)
     }
 }
+
+/// Everything `edit_pr` needs after the policy checks passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdatePrPlan {
+    /// The validated remote, from the export's recorded origin.
+    pub remote: GithubSshRemote,
+    /// The pull-request number.
+    pub number: u64,
+    /// New title, if the request changes it.
+    pub title: Option<String>,
+    /// New body, sent on stdin to `gh pr edit`.
+    pub body: Option<String>,
+    /// New base branch, already checked against the remote and the PR's head.
+    pub base: Option<String>,
+}

@@ -245,6 +245,7 @@ dependencies = [
  "skybox-egress",
  "skybox-policy",
  "skybox-proto",
+ "skybox-state",
  "skybox-types",
  "tempfile",
 ]
@@ -259,6 +260,7 @@ dependencies = [
  "sha2",
  "signal-hook",
  "skybox-policy",
+ "skybox-state",
  "skybox-types",
  "tempfile",
 ]
@@ -297,6 +299,17 @@ name = "skybox-proto"
 version = "2.7.0"
 dependencies = [
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "skybox-state"
+version = "2.7.0"
+dependencies = [
+ "hex",
+ "rustix",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 

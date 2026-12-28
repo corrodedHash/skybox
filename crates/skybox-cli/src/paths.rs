@@ -78,6 +78,11 @@ impl Paths {
         self.state_home.join("skybox/sessions")
     }
 
+    /// Human-owned capability provenance and grants root.
+    pub fn provenance_root(&self) -> PathBuf {
+        self.state_home.join("skybox")
+    }
+
     pub fn sessions_runtime_root(&self) -> PathBuf {
         self.runtime_home.join("skybox/sessions")
     }

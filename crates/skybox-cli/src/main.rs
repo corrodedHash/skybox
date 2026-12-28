@@ -15,6 +15,7 @@ mod bridge;
 mod config;
 mod config_cli;
 mod config_store;
+mod grants;
 mod images;
 mod install;
 mod paths;
@@ -66,6 +67,9 @@ fn run() -> Result<(), i32> {
     }
     if is_config_command(&args) {
         return config_cli::config_command(&args[1..]);
+    }
+    if is_allow_pr_command(&args) {
+        return grants::allow_pr_command(&args[1..]);
     }
     if is_opencode_command(&args) {
         return opencode_command(&args[1..]);
@@ -179,6 +183,10 @@ fn print_usage() {
          \x20\x20skybox session delete [project|id]   delete the session container, bridge and persistent state\n\
          \x20\x20skybox config get|set|unset [--global] <setting> [<value>]\n\
          \x20\x20                                       inspect or update logical configuration settings\n\
+         \x20\x20skybox allow-pr <number> [project]   let the agent update a PR the bridge did not open\n\
+         \x20\x20skybox allow-pr --list               list explicit pull-request grants\n\
+         \x20\x20skybox allow-pr --remove <number> [project]\n\
+         \x20\x20                                      revoke a grant\n\
          \x20\x20skybox opencode <...>                run the agent-side OpenCode CLI in a container\n\
          \x20\x20skybox vm <...>                      manage the disposable test VM\n\
          \x20\x20skybox --version                     print the package version\n\
@@ -258,6 +266,10 @@ fn is_opencode_command(args: &[OsString]) -> bool {
 
 fn is_config_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("config")
+}
+
+fn is_allow_pr_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("allow-pr")
 }
 
 fn wants_help(arg: &OsStr) -> bool {
@@ -1100,6 +1112,11 @@ mod tests {
             OsString::from("get"),
             OsString::from("image")
         ]));
+        assert!(is_allow_pr_command(&[
+            OsString::from("allow-pr"),
+            OsString::from("7")
+        ]));
+        assert!(!is_allow_pr_command(&[OsString::from("allow-prs")]));
         assert!(!is_vm_command(&[
             OsString::from("--bridge"),
             OsString::from("vm")
@@ -1172,7 +1189,11 @@ mod tests {
             include_str!("podman.rs"),
             include_str!("agent.rs"),
             include_str!("bridge.rs"),
+            include_str!("grants.rs"),
+            include_str!("../../skybox-state/src/lib.rs"),
             include_str!("../../skybox-bridge/src/main.rs"),
+            include_str!("../../skybox-bridge/src/pr.rs"),
+            include_str!("../../skybox-bridge/src/repo.rs"),
             include_str!("../../skybox-mcp/src/main.rs"),
             include_str!("../../skybox-policy/src/lib.rs"),
             include_str!("../../skybox-policy/src/export.rs"),

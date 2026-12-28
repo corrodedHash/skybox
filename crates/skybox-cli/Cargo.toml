@@ -16,6 +16,7 @@ sha2.workspace = true
 hex.workspace = true
 skybox-policy.workspace = true
 skybox-types.workspace = true
+skybox-state.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

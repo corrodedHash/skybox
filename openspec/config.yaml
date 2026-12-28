@@ -41,15 +41,17 @@ context: |
   baked credentials, no runtime system package installs. Installed binaries and
   built-in image definitions resolve from that same compile-time prefix
   ($prefix/bin and $prefix/share/skybox/images). Capability calls go through
-  skybox-bridge only, with fixed validated verbs, argv-only execution, the
-  host-only recorded export allowlist re-read every call, the host-recorded
-  remote.origin.url snapshot checked every call, and session runtime exposure
-  limited to the bridge socket plus the optional staged vm/ guest snapshot; the
-  same-uid SO_PEERCRED limitation under keep-id is accepted. Never add
-  gh_api/git(args) or a shell to the bridge (D12, D21, D22). Remote egress lives
-  only in skybox-egress, and only skybox-bridge may depend on it; skybox-cli,
-  skybox-mcp and skybox-policy stay free of egress, and skybox-mcp and
-  skybox-policy stay free of Command/network I/O (D14). The product version
+  skybox-bridge only, with fixed validated verbs (open_pr, edit_pr, list_issues,
+  get_issue, create_issue), argv-only execution, the host-only recorded export
+  allowlist re-read every call, the host-recorded remote.origin.url snapshot
+  checked every call, PR updates gated by bridge-push provenance or explicit
+  durable `skybox allow-pr` grants, and session runtime exposure limited to the
+  bridge socket plus the optional staged vm/ guest snapshot; the same-uid
+  SO_PEERCRED limitation under keep-id is accepted. Never add gh_api/git(args)
+  or a shell to the bridge (D12, D21, D22, D24). Remote egress lives only in
+  skybox-egress, and only skybox-bridge may depend on it; skybox-cli, skybox-mcp,
+  skybox-policy and skybox-state stay free of egress, and skybox-mcp,
+  skybox-policy and skybox-state stay free of Command/network I/O (D14). The product version
   lives in root Cargo.toml's [workspace.package].version; packaging/PKGBUILD
   derives pkgver and owns only pkgrel (D17); the Nix flake also derives the
   version from Cargo.toml, compiles the store SKYBOX_PREFIX into regular files
