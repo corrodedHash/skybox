@@ -94,10 +94,37 @@ pub fn skybox_mcp_binary() -> Result<PathBuf, String> {
     validate_skybox_mcp(&path)
 }
 
+/// Resolve the required host `opencode` executable for the TUI client.
+/// `SKYBOX_OPENCODE` is a test/developer path override; packaging supplies
+/// `opencode` on PATH instead.
+pub fn host_opencode_binary() -> Result<PathBuf, String> {
+    if let Some(value) = env::var_os("SKYBOX_OPENCODE").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if is_executable(&path) {
+            return Ok(path);
+        }
+        return Err(format!(
+            "host `opencode` binary {} is not executable; install OpenCode on the host",
+            path.display()
+        ));
+    }
+    find_in_path("opencode").ok_or_else(|| {
+        "host `opencode` is not installed or not on PATH; install OpenCode on the host \
+         to run the skybox chat client"
+            .to_owned()
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedLayer {
     pub config_dir: PathBuf,
     pub auth_file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerBinding {
+    pub host_port: u16,
+    pub container_port: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +152,9 @@ pub struct ContainerSpec {
     /// Rootless pasta network argument mapping only the configured VM SSH
     /// loopback port range into the container's loopback.
     pub vm_network: String,
+    /// Optional loopback-only publish for the managed per-session OpenCode
+    /// server; absent for one-off containers.
+    pub server: Option<ServerBinding>,
     pub exports_descriptor: String,
 }
 
@@ -170,6 +200,14 @@ pub fn spec_fingerprint(spec: &ContainerSpec) -> String {
     hash_path(&mut hasher, Some(&spec.mcp_binary));
     hash_path(&mut hasher, spec.runtime_dir.as_deref());
     hash_field(&mut hasher, spec.vm_network.as_bytes());
+    match &spec.server {
+        Some(binding) => {
+            hash_field(&mut hasher, b"server");
+            hash_field(&mut hasher, &binding.host_port.to_le_bytes());
+            hash_field(&mut hasher, &binding.container_port.to_le_bytes());
+        }
+        None => hash_field(&mut hasher, b"no-server"),
+    }
     hash_field(&mut hasher, spec.exports_descriptor.as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -233,6 +271,13 @@ pub fn run_args(spec: &ContainerSpec, kind: RunKind, command: &[OsString]) -> Ve
     args.push("--pids-limit=2048".into());
     push_pair(&mut args, "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g");
     args.push(spec.vm_network.clone().into());
+    if let Some(binding) = &spec.server {
+        push_pair(
+            &mut args,
+            "--publish",
+            format!("127.0.0.1:{}:{}", binding.host_port, binding.container_port),
+        );
+    }
     push_pair(&mut args, "--workdir", &spec.workdir);
 
     let env_pairs = [
@@ -323,9 +368,22 @@ pub fn opencode_command(args: &[OsString]) -> Vec<OsString> {
     let mut command: Vec<OsString> = vec!["opencode".into()];
     if args.is_empty() {
         command.push("--help".into());
-    } else {
-        command.extend(args.iter().cloned());
+        return command;
     }
+    let first = args.first().and_then(|arg| arg.to_str());
+    let has_server_selector = args.iter().any(|arg| {
+        matches!(arg.to_str(), Some("--standalone") | Some("--server"))
+            || arg
+                .to_str()
+                .is_some_and(|text| text.starts_with("--server="))
+    });
+    // `service` and `serve` reject the global `--standalone` flag; other
+    // server-backed commands use it so a fresh read-only shared config never
+    // needs OpenCode's background-service `service.json`.
+    if !has_server_selector && !matches!(first, Some("service") | Some("serve")) {
+        command.push("--standalone".into());
+    }
+    command.extend(args.iter().cloned());
     command
 }
 
@@ -457,23 +515,9 @@ pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> 
         eprintln!("skybox: internal error: persistent container has no name");
         return Err(1);
     };
-    let session_id = spec.session_id.as_deref().unwrap_or_default();
-    let project = spec
-        .project
-        .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
-    let fingerprint = spec_fingerprint(spec);
     match inspect_container(podman, name) {
         Ok(Some(info)) => {
-            let matches = info.labels.get("skybox.session").map(String::as_str) == Some(session_id)
-                && info.labels.get("skybox.image").map(String::as_str)
-                    == Some(spec.image_name.as_str())
-                && info.labels.get("skybox.image_ref").map(String::as_str)
-                    == Some(spec.image.reference.as_str())
-                && info.labels.get("skybox.config").map(String::as_str)
-                    == Some(fingerprint.as_str())
-                && info.labels.get("skybox.project").map(String::as_str) == Some(project.as_str());
+            let matches = container_info_matches(spec, &info);
             if matches {
                 if info.running {
                     return Ok(());
@@ -555,11 +599,78 @@ pub fn one_off_command(
     process
 }
 
-pub fn chat_command(podman: &Path, container_name: &str) -> Command {
+const SERVER_PID_FILE: &str = "/tmp/.skybox-opencode-server.pid";
+const SERVER_START_SCRIPT: &str = "echo $$ > /tmp/.skybox-opencode-server.pid && exec opencode serve --hostname 0.0.0.0 --port 4096";
+const SERVER_STOP_SCRIPT: &str = "p=/tmp/.skybox-opencode-server.pid; if [ -f \"$p\" ]; then pid=$(cat \"$p\"); if [ \"$(cat \"/proc/$pid/comm\" 2>/dev/null)\" = \"opencode\" ]; then kill \"$pid\" 2>/dev/null || true; fi; rm -f \"$p\"; fi";
+
+pub fn server_start_command(
+    podman: &Path,
+    container_name: &str,
+    project: &Path,
+    env_file: &Path,
+) -> Command {
     let mut command = Command::new(podman);
-    command.args(["exec", "-it", container_name, "opencode"]);
+    command.arg("exec").arg("--detach");
+    command.arg("--env-file").arg(env_file);
+    command.arg("--workdir").arg(project);
+    command.arg(container_name);
+    command.arg("sh").arg("-c").arg(SERVER_START_SCRIPT);
     command
 }
+
+pub fn server_probe_command(podman: &Path, container_name: &str, env_file: &Path) -> Command {
+    let mut command = Command::new(podman);
+    command.arg("exec").arg("--env-file").arg(env_file);
+    command.arg(container_name);
+    command.args([
+        "opencode",
+        "session",
+        "list",
+        "--server",
+        "http://127.0.0.1:4096",
+    ]);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::null());
+    command.stderr(Stdio::piped());
+    command
+}
+
+pub fn server_stop_command(podman: &Path, container_name: &str) -> Command {
+    let mut command = Command::new(podman);
+    command.arg("exec").arg(container_name);
+    command.arg("sh").arg("-c").arg(SERVER_STOP_SCRIPT);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::null());
+    command.stderr(Stdio::null());
+    command
+}
+
+/// Host OpenCode TUI client attached to the managed in-container server. The
+/// password is passed only through the child environment.
+pub fn host_opencode_command(opencode: &Path, server_url: &str, password: &str) -> Command {
+    let mut command = Command::new(opencode);
+    command.arg("--server").arg(server_url);
+    command.env("OPENCODE_PASSWORD", password);
+    command
+}
+
+pub fn container_info_matches(spec: &ContainerSpec, info: &ContainerInfo) -> bool {
+    let session_id = spec.session_id.as_deref().unwrap_or_default();
+    let project = spec
+        .project
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let fingerprint = spec_fingerprint(spec);
+    info.labels.get("skybox.session").map(String::as_str) == Some(session_id)
+        && info.labels.get("skybox.image").map(String::as_str) == Some(spec.image_name.as_str())
+        && info.labels.get("skybox.image_ref").map(String::as_str)
+            == Some(spec.image.reference.as_str())
+        && info.labels.get("skybox.config").map(String::as_str) == Some(fingerprint.as_str())
+        && info.labels.get("skybox.project").map(String::as_str) == Some(project.as_str())
+}
+
+const _: () = assert!(!SERVER_PID_FILE.is_empty());
 
 #[cfg(test)]
 mod tests {
@@ -614,6 +725,10 @@ mod tests {
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: Some(PathBuf::from("/run/user/1000/skybox/sessions/id")),
             vm_network: crate::vm_access::network_arg_for_range(4097, 4197),
+            server: Some(ServerBinding {
+                host_port: 14096,
+                container_port: 4096,
+            }),
             exports_descriptor: exports_descriptor(&exports).to_string(),
         }
     }
@@ -655,6 +770,11 @@ mod tests {
         assert!(args.contains(&"--security-opt=no-new-privileges".to_owned()));
         assert!(args.contains(&"--pids-limit=2048".to_owned()));
         assert!(args.contains(&"--network=pasta:-T,4097-4197".to_owned()));
+        assert_eq!(
+            value_after(&args, "--publish"),
+            vec!["127.0.0.1:14096:4096"]
+        );
+        assert_eq!(value_after(&args, "--publish").len(), 1);
         assert!(!args.iter().any(|arg| arg == "--network=host"
             || arg.contains("--map-host-loopback")
             || arg.contains("--map-gw")));
@@ -769,6 +889,7 @@ mod tests {
         };
         let mut spec = spec(&project, &session, &shared);
         spec.container_name = None;
+        spec.server = None;
         let args = strings(&run_args(
             &spec,
             RunKind::OneOff { tty: false },
@@ -778,7 +899,11 @@ mod tests {
         assert!(args.contains(&"--rm".to_owned()));
         assert!(args.contains(&"--interactive".to_owned()));
         assert!(!args.contains(&"--tty".to_owned()));
-        assert_eq!(&args[args.len() - 3..], ["opencode", "mcp", "list"]);
+        assert!(value_after(&args, "--publish").is_empty());
+        assert_eq!(
+            &args[args.len() - 4..],
+            ["opencode", "--standalone", "mcp", "list"]
+        );
         let tty = strings(&run_args(
             &spec,
             RunKind::OneOff { tty: true },
@@ -786,6 +911,33 @@ mod tests {
         ));
         assert!(tty.contains(&"--tty".to_owned()));
         assert_eq!(&tty[tty.len() - 2..], ["opencode", "--help"]);
+    }
+
+    #[test]
+    fn opencode_command_avoids_background_service_except_for_service_and_serve() {
+        let list = strings(&opencode_command(&[
+            OsString::from("mcp"),
+            OsString::from("list"),
+        ]));
+        assert_eq!(list, ["opencode", "--standalone", "mcp", "list"]);
+        let service = strings(&opencode_command(&[
+            OsString::from("service"),
+            OsString::from("status"),
+        ]));
+        assert_eq!(service, ["opencode", "service", "status"]);
+        let serve = strings(&opencode_command(&[
+            OsString::from("serve"),
+            OsString::from("--port"),
+            OsString::from("4096"),
+        ]));
+        assert_eq!(serve, ["opencode", "serve", "--port", "4096"]);
+        let explicit = strings(&opencode_command(&[
+            OsString::from("--server"),
+            OsString::from("http://127.0.0.1:4096"),
+            OsString::from("session"),
+            OsString::from("list"),
+        ]));
+        assert!(!explicit.contains(&"--standalone".to_owned()));
     }
 
     #[test]
@@ -811,6 +963,7 @@ mod tests {
             mcp_binary: install::layout().skybox_mcp_binary(),
             runtime_dir: None,
             vm_network: crate::vm_access::network_arg_for_range(4097, 4197),
+            server: None,
             exports_descriptor: r#"{"exports":[]}"#.to_owned(),
         };
         let args = strings(&run_args(
@@ -818,6 +971,10 @@ mod tests {
             RunKind::OneOff { tty: false },
             &opencode_command(&[OsString::from("--help")]),
         ));
+        assert_eq!(
+            &args[args.len() - 3..],
+            ["opencode", "--standalone", "--help"]
+        );
         let volumes = value_after(&args, "--volume");
         assert_eq!(volumes.len(), 3, "{volumes:?}");
         assert!(volumes.contains(
@@ -886,6 +1043,14 @@ mod tests {
 
         let mut changed = spec.clone();
         changed.vm_network = crate::vm_access::network_arg_for_range(4097, 4100);
+        assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
+
+        let mut changed = spec.clone();
+        changed.server = None;
+        assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
+
+        let mut changed = spec.clone();
+        changed.server.as_mut().unwrap().host_port += 1;
         assert_ne!(spec_fingerprint(&spec), spec_fingerprint(&changed));
     }
 

@@ -2,80 +2,79 @@
 
 ## Why
 
-Working on several projects in parallel currently means one OpenCode TUI
-process and terminal window per project. OpenCode v2 splits the agent into a
-server and frontends (TUI, desktop, web), so a session's agent can keep
-running in its container while one GUI or thin client connects to several
-servers. Skybox already keeps one persistent container per project; exposing an
-opt-in, authenticated OpenCode server from that container lets users drive
-parallel sessions without either sharing a container across projects or
-turning a GUI into a host-level agent that bypasses the sandbox.
+OpenCode v2's default TUI starts its background service and writes
+`service.json` into `$XDG_CONFIG_HOME/opencode`, which collides with skybox's
+read-only shared agent config mount and fails on fresh sessions. The TUI is
+also a frontend for a server, so keeping the TUI inside the container with
+OpenCode's implicit background service wastes the per-session backend model.
+
+Run one explicit OpenCode server inside each session container and launch the
+host OpenCode TUI as a thin client attached to it. The user still just runs
+`skybox` and gets an OpenCode window, while the agent, tools, credentials, and
+shared config stay inside the container.
 
 ## What Changes
 
-- Add `skybox serve [--bridge] [--image <name>]`, which ensures the current
-  project's session container and bridge like `skybox` does, starts an
-  `opencode serve` process inside that container, and prints the loopback
-  endpoint and password needed by OpenCode clients. It does not launch a TUI
-  and never runs a host `opencode` binary.
-- Publish exactly one host loopback port (`127.0.0.1:<host-port>` to the
-  container's OpenCode server port) only for a session whose server has been
-  explicitly enabled; other sessions and default containers publish no ports.
-  The host port and generated password live in host-only session state, and
-  the password is required for API authentication.
-- Keep server exposure sticky for the life of the session state: repeated
-  `skybox serve` calls return the same endpoint/password without recreating a
-  healthy container, container recreation/reuse restarts the server as needed,
-  and `skybox unmount` stops it and removes the endpoint state while
-  preserving persistent session data. When a session has an enabled server,
-  plain `skybox` launches its TUI as a client of that server instead of
-  starting a second backend.
-- Keep the existing container boundary, mounts, non-root capabilities, image
-  selection, shared agent layer, bridge verbs/socket, MCP shim, VM behavior,
-  and egress crate split unchanged.
-- **Decisions:** this change does not supersede any existing decision. It
-  explicitly narrows the network boundary in
-  `container-sessions`: one opt-in loopback-published server port is allowed
-  per session when `skybox serve` is enabled. It keeps D1/`keep-id`, D12/D21/
-  D22 (human-owned bridge), D14 (no HTTP/TLS stack in `skybox-cli`), D17
-  (version source), and the VM invariants.
-- **Out of scope:** servers for non-OpenCode harnesses, bundling or launching
-  a host OpenCode Desktop/TUI client, LAN or remote exposure, automatic
-  server startup for every session, a `skybox serve --stop` command separate
-  from `unmount`, user-defined server flags/ports, and changing the bridge or
-  MCP protocol.
+- Make the host OpenCode TUI client required and make `skybox` launch it as
+  `opencode --server http://127.0.0.1:<host-port>` with the session password in
+  `OPENCODE_PASSWORD`, keeping the existing foreground process-group/cwd
+  behavior. Refuse early with an actionable diagnostic when host `opencode` is
+  missing.
+- Start one explicit per-session `opencode serve --hostname 0.0.0.0 --port 4096`
+  inside the persistent container with the password supplied through a
+  host-only env file (`podman exec --env-file`), check readiness through the
+  in-container OpenCode CLI, and never use OpenCode's background-service
+  `service.json`.
+- Persist the per-session host port and generated password only in private
+  host-only state (`server.json`/`server.env`), include the binding in the
+  container fingerprint, and publish exactly one `127.0.0.1:<host-port>:4096`
+  port on the persistent session container (no wildcard bind, host network, or
+  additional ports). Reallocate a busy port on container creation/recreation.
+- Add `skybox serve [--bridge] [--image <name>]` to ensure/report the endpoint
+  and password without launching the TUI, and update `skybox unmount` to clear
+  server endpoint state while preserving session data.
+- Keep `skybox opencode <args>` in the container and make server-backed CLI
+  invocations use `--standalone` (except `service`/`serve`) so fresh read-only
+  shared config never needs `service.json`. Shared `config/opencode/` remains
+  read-only for the in-container server; the host TUI does not use it for
+  execution.
+- Add host `opencode` to the Arch package dependencies and Nix wrapper PATH.
+- **Decisions:** narrows the `container-sessions` network boundary to allow
+  exactly one loopback-published server port on each persistent session
+  container. Keeps D1/`keep-id`, D2, D12/D21/D22, D14 (no HTTP/TLS stack in
+  `skybox-cli`), D17, and the VM invariants. Shared config remains read-only;
+  auth remains writable for the server.
+- **Out of scope:** fallback to in-container TUI, servers for non-OpenCode
+  harnesses, LAN/remote exposure, multiple servers per session, user-selected
+  ports, changing the bridge/MCP protocol, or changing built-in image
+  definitions.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `opencode-server`: opt-in per-session OpenCode server lifecycle, loopback
-  endpoint and password authentication, idempotent connection details,
-  server-backed chat client attachment, and teardown.
+- `opencode-server`: explicit per-session OpenCode server lifecycle, loopback
+  endpoint/password confinement, host TUI attachment, `skybox serve`, and
+  teardown.
 
 ### Modified Capabilities
 
-- `container-sessions`: adds the container network-exposure requirement for
-  the optional loopback-published server port while keeping all other
-  isolation and mount behavior unchanged.
+- `container-sessions`: persistent session containers publish one loopback-only
+  server port; one-off containers publish none.
+- `skybox`: plain `skybox` launches the required host OpenCode TUI as a
+  `--server` client; `skybox opencode` stays in-container and uses
+  `--standalone` to avoid background-service config writes.
 
 ## Impact
 
-- **Code:** `crates/skybox-cli/src/main.rs`, `podman.rs`, `session.rs` (or a new
-  small host-only server-state module), plus tests in
-  `crates/skybox-cli/tests/container_sessions.rs`. No changes to
-  `skybox-bridge`, `skybox-mcp`, `skybox-policy`, `skybox-egress`,
-  `skybox-proto`, or `vm/`.
-- **State:** adds a host-only, 0600 server endpoint/password file under the
-  existing `$XDG_STATE_HOME/skybox/sessions/<session-id>/` directory; never
-  mounted into the container and never placed in labels, argv, or the record
-  allowlist.
-- **Packaging/release:** no image definition, `packaging/`, or `flake.nix`/`nix/`
-  change; version bump remains a post-merge release task.
-- **Docs/specs:** `README.md` and `AGENTS.md` updates for the command,
-  networking exception, and client usage; specs for `opencode-server` and
-  `container-sessions`.
-- **Compatibility:** existing sessions publish no port and keep current
-  behavior. Enabling a server on an existing session may recreate its
-  container once to add the loopback publish argument; persistent session
-  state is preserved.
+- **Code:** `crates/skybox-cli/src/{main.rs,podman.rs,server.rs}` plus tests in
+  `crates/skybox-cli/src/podman.rs` and
+  `crates/skybox-cli/tests/container_sessions.rs`.
+- **State:** adds mode-0600 host-only `server.json` and `server.env` under
+  `$XDG_STATE_HOME/skybox/sessions/<session-id>/`; never mounted, never in
+  `record.json`/labels/podman argv.
+- **Packaging:** `packaging/PKGBUILD` depends on `opencode` and bumps `pkgrel`;
+  `nix/package.nix` wraps `opencode` into PATH. No built-in image definitions
+  or product version bump.
+- **Docs/specs:** `README.md`, `AGENTS.md`, `openspec/config.yaml`, and the
+  `opencode-server`/`container-sessions`/`skybox` specs.

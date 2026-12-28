@@ -29,12 +29,12 @@ pkgver=$(awk -F'"' '
     in_package && /^version[[:space:]]*=/ { print $2; exit }
 ' "$startdir/../Cargo.toml")
 : "${pkgver:?cannot read [workspace.package].version from ../Cargo.toml}"
-pkgrel=2
+pkgrel=3
 pkgdesc="OpenCode in rootless Podman session containers with the skybox CLI, a human-owned capability bridge, and a disposable test VM"
 arch=('x86_64' 'aarch64')
 url='https://github.com/corrodedHash/configs'
 license=('MIT')
-depends=('podman' 'shadow' 'libcap' 'git' 'util-linux')
+depends=('opencode' 'podman' 'shadow' 'libcap' 'git' 'util-linux')
 makedepends=('cargo')
 optdepends=(
     'github-cli: open or update pull requests and read or create issues from the agent through the capability bridge'
