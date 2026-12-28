@@ -168,6 +168,77 @@ impl State {
         )
     }
 
+    pub fn remove_push(&self, owner: &str, repo: &str, branch: &str) -> io::Result<bool> {
+        if !valid_name(owner) || !valid_name(repo) || !valid_branch(branch) {
+            return Ok(false);
+        }
+        let dir = match self.kind_dir("push", owner, repo, false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        remove_file(dir.as_fd(), &format!("{}.json", branch_key(branch)))
+    }
+
+    /// Every bridge-pushed branch record, optionally filtered to one repository.
+    ///
+    /// Corruption is an error rather than an empty result: the CLI must not
+    /// silently pretend a broken state tree has no provenance.
+    pub fn list_push(&self, remote: Option<(&str, &str)>) -> io::Result<Vec<PushRecord>> {
+        let push = match open_child_dir(self.root.as_fd(), "push", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut records = Vec::new();
+        for owner in list_names(push.as_fd())? {
+            if !valid_name(&owner) {
+                return Err(corrupt_state("invalid push owner directory"));
+            }
+            if let Some((wanted, _)) = remote {
+                if owner != wanted {
+                    continue;
+                }
+            }
+            let owner_dir = open_child_dir(push.as_fd(), &owner, false)?;
+            for repo in list_names(owner_dir.as_fd())? {
+                if !valid_name(&repo) {
+                    return Err(corrupt_state("invalid push repository directory"));
+                }
+                if let Some((_, wanted)) = remote {
+                    if repo != wanted {
+                        continue;
+                    }
+                }
+                let repo_dir = open_child_dir(owner_dir.as_fd(), &repo, false)?;
+                for name in list_names(repo_dir.as_fd())? {
+                    let Some(stem) = name.strip_suffix(".json") else {
+                        continue;
+                    };
+                    let bytes = read_file(repo_dir.as_fd(), &name)?
+                        .ok_or_else(|| corrupt_state("push record vanished"))?;
+                    let value: Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| corrupt_state("push record is corrupt"))?;
+                    let branch = value
+                        .get("branch")
+                        .and_then(Value::as_str)
+                        .filter(|branch| valid_branch(branch))
+                        .ok_or_else(|| corrupt_state("push record is corrupt"))?;
+                    if branch_key(branch) != stem {
+                        return Err(corrupt_state("push record does not match its file name"));
+                    }
+                    let record = PushRecord::from_json(&value, &owner, &repo, branch)
+                        .ok_or_else(|| corrupt_state("push record is corrupt"))?;
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|left, right| {
+            (&left.owner, &left.repo, &left.branch).cmp(&(&right.owner, &right.repo, &right.branch))
+        });
+        Ok(records)
+    }
+
     /// Serialize `open_pr`'s read-push-write sequence for one branch. Held
     /// until the returned guard is dropped.
     pub fn lock_push(&self, owner: &str, repo: &str, branch: &str) -> io::Result<PushLock> {
@@ -207,6 +278,75 @@ impl State {
         let bytes = serde_json::to_vec(&record.to_json())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         write_file(dir.as_fd(), &format!("{}.json", record.number), &bytes)
+    }
+
+    pub fn remove_pr(&self, owner: &str, repo: &str, number: u64) -> io::Result<bool> {
+        if !valid_name(owner) || !valid_name(repo) || number == 0 {
+            return Ok(false);
+        }
+        let dir = match self.kind_dir("pr", owner, repo, false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        remove_file(dir.as_fd(), &format!("{number}.json"))
+    }
+
+    /// Every pull request the bridge opened or found, optionally filtered to
+    /// one repository.
+    ///
+    /// Corruption is an error rather than an empty result: the CLI must not
+    /// silently pretend a broken state tree has no provenance.
+    pub fn list_pr(&self, remote: Option<(&str, &str)>) -> io::Result<Vec<PrRecord>> {
+        let pr = match open_child_dir(self.root.as_fd(), "pr", false) {
+            Ok(dir) => dir,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut records = Vec::new();
+        for owner in list_names(pr.as_fd())? {
+            if !valid_name(&owner) {
+                return Err(corrupt_state("invalid pull-request owner directory"));
+            }
+            if let Some((wanted, _)) = remote {
+                if owner != wanted {
+                    continue;
+                }
+            }
+            let owner_dir = open_child_dir(pr.as_fd(), &owner, false)?;
+            for repo in list_names(owner_dir.as_fd())? {
+                if !valid_name(&repo) {
+                    return Err(corrupt_state("invalid pull-request repository directory"));
+                }
+                if let Some((_, wanted)) = remote {
+                    if repo != wanted {
+                        continue;
+                    }
+                }
+                let repo_dir = open_child_dir(owner_dir.as_fd(), &repo, false)?;
+                for name in list_names(repo_dir.as_fd())? {
+                    let Some(stem) = name.strip_suffix(".json") else {
+                        continue;
+                    };
+                    let number = stem
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|number| *number > 0)
+                        .ok_or_else(|| corrupt_state("invalid pull-request record name"))?;
+                    let bytes = read_file(repo_dir.as_fd(), &name)?
+                        .ok_or_else(|| corrupt_state("pull-request record vanished"))?;
+                    let value: Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| corrupt_state("pull-request record is corrupt"))?;
+                    let record = PrRecord::from_json(&value, &owner, &repo, number)
+                        .ok_or_else(|| corrupt_state("pull-request record is corrupt"))?;
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|left, right| {
+            (&left.owner, &left.repo, left.number).cmp(&(&right.owner, &right.repo, right.number))
+        });
+        Ok(records)
     }
 
     pub fn is_allowed(&self, owner: &str, repo: &str, number: u64) -> bool {
@@ -794,5 +934,217 @@ mod tests {
         std::os::unix::fs::symlink(&target, &file).unwrap();
         assert!(state.list_allow(None).is_err());
         assert!(!state.is_allowed("owner", "repo", 7));
+    }
+
+    fn write_push(state: &State, owner: &str, repo: &str, branch: &str, sha: &str) {
+        state
+            .write_push(&PushRecord {
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                branch: branch.to_owned(),
+                sha: sha.to_owned(),
+            })
+            .unwrap();
+    }
+
+    fn write_pr(state: &State, owner: &str, repo: &str, number: u64, head: &str) {
+        state
+            .write_pr(&PrRecord {
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                number,
+                head: head.to_owned(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn list_pr_is_sorted_and_can_filter_by_repository() {
+        let (_temp, state) = state();
+        for (owner, repo, number) in [
+            ("b", "repo", 2),
+            ("a", "repo", 3),
+            ("a", "repo", 1),
+            ("a", "other", 9),
+        ] {
+            write_pr(&state, owner, repo, number, "feat/x");
+        }
+        let all = state.list_pr(None).unwrap();
+        let keys: Vec<_> = all
+            .iter()
+            .map(|record| (record.owner.as_str(), record.repo.as_str(), record.number))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("a", "other", 9),
+                ("a", "repo", 1),
+                ("a", "repo", 3),
+                ("b", "repo", 2)
+            ]
+        );
+        let filtered = state.list_pr(Some(("a", "repo"))).unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert!(state.list_pr(Some(("missing", "repo"))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_push_is_sorted_and_can_filter_by_repository() {
+        let (_temp, state) = state();
+        let sha = "a".repeat(40);
+        for (owner, repo, branch) in [
+            ("b", "repo", "feat/z"),
+            ("a", "repo", "feat/b"),
+            ("a", "repo", "feat/a"),
+            ("a", "other", "feat/c"),
+        ] {
+            write_push(&state, owner, repo, branch, &sha);
+        }
+        let all = state.list_push(None).unwrap();
+        let keys: Vec<_> = all
+            .iter()
+            .map(|record| {
+                (
+                    record.owner.as_str(),
+                    record.repo.as_str(),
+                    record.branch.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("a", "other", "feat/c"),
+                ("a", "repo", "feat/a"),
+                ("a", "repo", "feat/b"),
+                ("b", "repo", "feat/z")
+            ]
+        );
+        let filtered = state.list_push(Some(("a", "repo"))).unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert!(state
+            .list_push(Some(("missing", "repo")))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn pr_push_and_allow_listings_are_separate() {
+        let (_temp, state) = state();
+        write_pr(&state, "owner", "repo", 4, "feat/pr");
+        write_push(&state, "owner", "repo", "feat/push", &"b".repeat(40));
+        state
+            .write_allow(&AllowRecord {
+                owner: "owner".to_owned(),
+                repo: "repo".to_owned(),
+                number: 4,
+            })
+            .unwrap();
+
+        assert_eq!(state.list_pr(None).unwrap().len(), 1);
+        assert_eq!(state.list_push(None).unwrap().len(), 1);
+        assert_eq!(state.list_allow(None).unwrap().len(), 1);
+        assert!(state.remove_pr("owner", "repo", 4).unwrap());
+        assert_eq!(state.list_pr(None).unwrap().len(), 0);
+        assert_eq!(state.list_push(None).unwrap().len(), 1);
+        assert_eq!(state.list_allow(None).unwrap().len(), 1);
+        assert!(state.remove_push("owner", "repo", "feat/push").unwrap());
+        assert_eq!(state.list_push(None).unwrap().len(), 0);
+        assert_eq!(state.list_allow(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_pr_and_push_report_absence() {
+        let (_temp, state) = state();
+        assert!(!state.remove_pr("owner", "repo", 1).unwrap());
+        assert!(!state.remove_push("owner", "repo", "feat/x").unwrap());
+
+        write_pr(&state, "owner", "repo", 1, "feat/x");
+        write_push(&state, "owner", "repo", "feat/x", &"c".repeat(40));
+        assert!(state.remove_pr("owner", "repo", 1).unwrap());
+        assert!(!state.remove_pr("owner", "repo", 1).unwrap());
+        assert!(state.remove_push("owner", "repo", "feat/x").unwrap());
+        assert!(!state.remove_push("owner", "repo", "feat/x").unwrap());
+        assert!(state.read_pr("owner", "repo", 1).is_none());
+        assert!(state.read_push("owner", "repo", "feat/x").is_none());
+
+        assert!(!state.remove_pr("..", "repo", 1).unwrap());
+        assert!(!state.remove_pr("owner", "repo", 0).unwrap());
+        assert!(!state.remove_push("owner", "../repo", "feat/x").unwrap());
+    }
+
+    #[test]
+    fn listings_skip_non_json_temp_and_lock_files() {
+        let (_temp, state) = state();
+        write_pr(&state, "owner", "repo", 1, "feat/x");
+        write_push(&state, "owner", "repo", "feat/x", &"d".repeat(40));
+        let _lock = state.lock_push("owner", "repo", "feat/x").unwrap();
+
+        let pr_dir = state.path().join("pr/owner/repo");
+        fs::write(pr_dir.join(".1.json.tmp-1-0"), b"{not json").unwrap();
+        fs::set_permissions(
+            pr_dir.join(".1.json.tmp-1-0"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let push_dir = state.path().join("push/owner/repo");
+        fs::write(push_dir.join("notes.txt"), b"{not json").unwrap();
+        fs::set_permissions(
+            push_dir.join("notes.txt"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        assert_eq!(state.list_pr(None).unwrap().len(), 1);
+        assert_eq!(state.list_push(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn listings_reject_corrupt_records() {
+        let (_temp, state) = state();
+        write_pr(&state, "owner", "repo", 7, "feat/x");
+        let pr_file = state.path().join("pr/owner/repo/7.json");
+
+        fs::write(&pr_file, b"{not json").unwrap();
+        fs::set_permissions(&pr_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(state.list_pr(None).is_err());
+
+        fs::write(
+            &pr_file,
+            serde_json::to_vec(&json!({
+                "owner": "other",
+                "repo": "repo",
+                "number": 7,
+                "head": "feat/x",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&pr_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(state.list_pr(None).is_err());
+
+        write_push(&state, "owner", "repo", "feat/x", &"e".repeat(40));
+        let push_dir = state.path().join("push/owner/repo");
+        let push_file = push_dir.join(format!("{}.json", branch_key("feat/x")));
+
+        fs::write(&push_file, b"{not json").unwrap();
+        fs::set_permissions(&push_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(state.list_push(None).is_err());
+
+        write_push(&state, "owner", "repo", "feat/x", &"e".repeat(40));
+        let wrong_key = push_dir.join(format!("{}.json", branch_key("feat/other")));
+        fs::write(
+            &wrong_key,
+            serde_json::to_vec(&json!({
+                "owner": "owner",
+                "repo": "repo",
+                "branch": "feat/x",
+                "sha": "e".repeat(40),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&wrong_key, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(state.list_push(None).is_err());
     }
 }

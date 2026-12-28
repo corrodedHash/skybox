@@ -275,13 +275,16 @@ fn allow_pr_with_paths(action: AllowPrAction, paths: &Paths) -> Result<(), i32> 
 }
 
 #[derive(Debug)]
-struct GrantTarget {
-    owner: String,
-    repo: String,
-    export_name: String,
+pub(crate) struct GrantTarget {
+    pub(crate) owner: String,
+    pub(crate) repo: String,
+    pub(crate) export_name: String,
 }
 
-fn resolve_grant_target(paths: &Paths, project: Option<&OsStr>) -> Result<GrantTarget, String> {
+pub(crate) fn resolve_grant_target(
+    paths: &Paths,
+    project: Option<&OsStr>,
+) -> Result<GrantTarget, String> {
     let records = session::list_records(paths)?;
     let cwd = std::env::current_dir()
         .map_err(|error| format!("could not read the current directory: {error}"))?;

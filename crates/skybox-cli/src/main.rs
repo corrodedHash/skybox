@@ -22,6 +22,7 @@ mod paths;
 mod podman;
 mod preflight;
 mod progress;
+mod provenance;
 mod session;
 mod vm_access;
 
@@ -70,6 +71,9 @@ fn run() -> Result<(), i32> {
     }
     if is_allow_pr_command(&args) {
         return grants::allow_pr_command(&args[1..]);
+    }
+    if is_provenance_command(&args) {
+        return provenance::provenance_command(&args[1..]);
     }
     if is_opencode_command(&args) {
         return opencode_command(&args[1..]);
@@ -187,6 +191,10 @@ fn print_usage() {
          \x20\x20skybox allow-pr --list               list explicit pull-request grants\n\
          \x20\x20skybox allow-pr --remove <number> [project]\n\
          \x20\x20                                      revoke a grant\n\
+         \x20\x20skybox provenance --list [project]   list bridge-opened PRs and pushed branches\n\
+         \x20\x20skybox provenance --remove pr <number> [project]\n\
+         \x20\x20skybox provenance --remove branch <branch> [project]\n\
+         \x20\x20                                      revoke an implicit provenance record\n\
          \x20\x20skybox opencode <...>                run the agent-side OpenCode CLI in a container\n\
          \x20\x20skybox vm <...>                      manage the disposable test VM\n\
          \x20\x20skybox --version                     print the package version\n\
@@ -270,6 +278,10 @@ fn is_config_command(args: &[OsString]) -> bool {
 
 fn is_allow_pr_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("allow-pr")
+}
+
+fn is_provenance_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("provenance")
 }
 
 fn wants_help(arg: &OsStr) -> bool {
@@ -1117,6 +1129,11 @@ mod tests {
             OsString::from("7")
         ]));
         assert!(!is_allow_pr_command(&[OsString::from("allow-prs")]));
+        assert!(is_provenance_command(&[
+            OsString::from("provenance"),
+            OsString::from("--list")
+        ]));
+        assert!(!is_provenance_command(&[OsString::from("provenances")]));
         assert!(!is_vm_command(&[
             OsString::from("--bridge"),
             OsString::from("vm")
