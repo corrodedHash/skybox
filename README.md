@@ -257,6 +257,10 @@ skybox allow-pr <number> [project]     let the agent update a PR the bridge did 
 skybox allow-pr --list                 list explicit pull-request grants
 skybox allow-pr --remove <number> [project]
                                        revoke a grant
+skybox provenance --list [project]     list bridge-opened PRs and pushed branches
+skybox provenance --remove pr <number> [project]
+skybox provenance --remove branch <branch> [project]
+                                       revoke an implicit provenance record
 skybox opencode <...>                  run the agent-side OpenCode CLI
 skybox vm <...>                        manage the disposable test VM
 ```
@@ -495,6 +499,9 @@ skybox config get|set|unset [--global] <setting> [<value>]
 skybox allow-pr <number> [project]
 skybox allow-pr --list [project]
 skybox allow-pr --remove <number> [project]
+skybox provenance --list [project]
+skybox provenance --remove pr <number> [project]
+skybox provenance --remove branch <branch> [project]
 skybox opencode <...>
 skybox vm <...>
 skybox --help | -h
@@ -597,6 +604,39 @@ PR's head branch, including a head branch without an agent prefix. It never
 permits a force-push or a push to the default branch. The command needs no
 running container or bridge; it works after a prior `skybox` launch recorded
 the session and origin snapshot.
+
+### `skybox provenance [--list | --remove]`
+
+Shows and revokes the **implicit provenance** the bridge records when it acts:
+the pull requests it opened (`pr/`, which `edit_pr` may update) and the
+branches it last pushed (`push/`, which `open_pr` may fast-forward). Unlike
+`skybox allow-pr`, these are not explicit grants; they live in the same
+human-owned state tree under `$XDG_STATE_HOME/skybox/{pr,push}/` and are never
+visible to the agent.
+
+`skybox provenance --list [project]` prints two aligned tables, one for
+recorded pull requests (`OWNER`, `REPO`, `PR`, `HEAD`) and one for recorded
+pushed branches (`OWNER`, `REPO`, `BRANCH`, `SHA`), or `(none)` for an empty
+section. With a project, both tables are filtered to that project's recorded
+repository; without one, all recorded repositories are shown.
+
+`skybox provenance --remove pr <number> [project]` deletes a recorded
+pull-request entry, and `skybox provenance --remove branch <branch> [project]`
+deletes a recorded pushed-branch entry. An explicit project is authoritative;
+without one, the current session/project is used, and if no session matches,
+the unique matching record is removed across all repositories. No match prints
+a message and succeeds; ambiguous matches refuse non-zero without changing
+anything and list the candidate repositories. Malformed numbers or branch
+names and unknown arguments exit with code 2. Removing a record revokes the
+implicit authority it carried (a later `edit_pr` or `open_pr` may refuse);
+explicit `skybox allow-pr` grants are separate and must be revoked with
+`skybox allow-pr --remove`.
+
+```nu
+skybox provenance --list
+skybox provenance --remove pr 12
+skybox provenance --remove branch feat/thing
+```
 
 ### `skybox opencode <args>`
 

@@ -416,6 +416,29 @@ fn project_equals(candidate: &Path, project: &Path) -> bool {
     normalize_or_canonical(candidate) == normalize_or_canonical(project)
 }
 
+/// Why [`find_session`] could not resolve a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindSessionError {
+    /// No session is recorded for the current directory or given target.
+    NoSession(String),
+    /// Any other lookup failure (ambiguous or malformed target).
+    Other(String),
+}
+
+impl FindSessionError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NoSession(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for FindSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 /// Resolve `skybox unmount`/`session delete` targets: no target means the
 /// current project; otherwise a session id, a project path (or subdirectory),
 /// or an unambiguous project basename/export name.
@@ -423,16 +446,16 @@ pub fn find_session(
     records: &[SessionRecord],
     target: Option<&OsStr>,
     cwd: &Path,
-) -> Result<SessionRecord, String> {
+) -> Result<SessionRecord, FindSessionError> {
     let Some(target) = target else {
         let candidate = normalize_or_canonical(cwd);
         return deepest_project_match(records, &candidate)
             .cloned()
             .ok_or_else(|| {
-                format!(
+                FindSessionError::NoSession(format!(
                     "no skybox session for {} — run `skybox` there first",
                     candidate.display()
-                )
+                ))
             });
     };
 
@@ -445,7 +468,9 @@ pub fn find_session(
             return Ok(id_matches[0].clone());
         }
         if id_matches.len() > 1 {
-            return Err(format!("ambiguous session id `{text}`"));
+            return Err(FindSessionError::Other(format!(
+                "ambiguous session id `{text}`"
+            )));
         }
     }
 
@@ -472,10 +497,10 @@ pub fn find_session(
             return Ok(exact[0].clone());
         }
         if exact.len() > 1 {
-            return Err(format!(
+            return Err(FindSessionError::Other(format!(
                 "ambiguous session target `{}` matches multiple sessions",
                 target.to_string_lossy()
-            ));
+            )));
         }
         if let Some(found) = deepest_project_match(records, &candidate) {
             return Ok(found.clone());
@@ -507,18 +532,18 @@ pub fn find_session(
             }
             if matches.len() > 1 {
                 let ids: Vec<&str> = matches.iter().map(|r| r.session_id.as_str()).collect();
-                return Err(format!(
+                return Err(FindSessionError::Other(format!(
                     "ambiguous session target `{text}` matches {} — use a session id or project path",
                     ids.join(", ")
-                ));
+                )));
             }
         }
     }
 
-    Err(format!(
+    Err(FindSessionError::NoSession(format!(
         "no skybox session matches `{}` — `skybox list` shows known sessions",
         target.to_string_lossy()
-    ))
+    )))
 }
 
 /// Whether `path` is contained lexically in `root` (used by tests).
@@ -678,9 +703,13 @@ mod tests {
             first_record
         );
         let ambiguous = find_session(&records, Some(OsStr::new("rust")), temp.path()).unwrap_err();
-        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(ambiguous.to_string().contains("ambiguous"), "{ambiguous}");
         let unknown = find_session(&records, Some(OsStr::new("nope")), temp.path()).unwrap_err();
-        assert!(unknown.contains("no skybox session"), "{unknown}");
+        assert!(matches!(unknown, FindSessionError::NoSession(_)));
+        assert!(
+            unknown.to_string().contains("no skybox session"),
+            "{unknown}"
+        );
         assert!(find_session(&records, None, &project(&temp, "three/none")).is_err());
         let _ = paths;
     }
