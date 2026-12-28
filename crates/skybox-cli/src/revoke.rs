@@ -48,24 +48,25 @@ impl RevocableRecord for PushRecord {
 
 /// A rendered `skybox ...` command suggestion.
 ///
-/// The inner string is private and can only be built from arguments without
-/// the `skybox` program name, so a duplicated `skybox skybox` or a stray
-/// `skybox:` prefix is not constructible at call sites.
+/// The inner string is private and `Hint::command` takes only the subcommand
+/// and arguments, adding the `skybox` program name itself. The constructor
+/// rejects an empty command, embedded newlines, and arguments that already
+/// repeat the `skybox` program name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hint(String);
 
 impl Hint {
     /// Build `skybox {args}`; `args` must be the subcommand and arguments only.
     pub(crate) fn command(args: &str) -> Self {
-        debug_assert!(
-            !args.trim_start().starts_with("skybox"),
-            "hint args must not repeat the `skybox` program name"
-        );
-        debug_assert!(
+        assert!(!args.is_empty(), "hint args must name a command");
+        assert!(
             !args.contains('\n'),
             "hint args must be a single command line"
         );
-        debug_assert!(!args.is_empty(), "hint args must name a command");
+        assert!(
+            !args.trim_start().starts_with("skybox"),
+            "hint args must not repeat the `skybox` program name"
+        );
         Self(format!("skybox {args}"))
     }
 }
@@ -224,14 +225,18 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
+    #[should_panic(expected = "name a command")]
+    fn hint_command_rejects_empty_args() {
+        let _ = Hint::command("");
+    }
+
+    #[test]
     #[should_panic(expected = "must not repeat")]
     fn hint_command_rejects_a_repeated_skybox_prefix() {
         let _ = Hint::command("skybox allow-pr --remove 7");
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic(expected = "single command line")]
     fn hint_command_rejects_multiline_commands() {
         let _ = Hint::command("allow-pr --remove 7\n<project>");

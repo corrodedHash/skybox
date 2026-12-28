@@ -1,8 +1,9 @@
 //! Single owner of the `skybox: ` stderr prefix.
 //!
 //! `clippy::print_stderr` is denied crate-wide in `main.rs` so every CLI module
-//! writes diagnostics through this helper instead of spelling the prefix by
-//! hand or bypassing it.
+//! writes formatted diagnostics through this helper instead of spelling the
+//! prefix by hand or bypassing it. Raw captured external-command stream replay
+//! in `progress.rs` is passed through verbatim and is not a CLI diagnostic.
 
 use std::fmt;
 
@@ -14,7 +15,7 @@ pub(crate) fn format_error(args: fmt::Arguments<'_>) -> String {
 /// Write one prefixed diagnostic line to stderr.
 #[allow(clippy::print_stderr)]
 pub(crate) fn print_error(args: fmt::Arguments<'_>) {
-    eprintln!("skybox: {args}");
+    eprintln!("{}", format_error(args));
 }
 
 macro_rules! error {

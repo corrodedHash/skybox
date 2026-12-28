@@ -139,9 +139,7 @@ fn run() -> Result<(), i32> {
             "unexpected argument `{}` — `skybox` takes only its own flags",
             extra.to_string_lossy()
         );
-        output::error!(
-            "use `skybox opencode ...` to run the OpenCode CLI in the agent container"
-        );
+        output::error!("use `skybox opencode ...` to run the OpenCode CLI in the agent container");
         return Err(2);
     }
     launch(&flags)
@@ -542,7 +540,9 @@ fn session_command(args: &[OsString]) -> Result<(), i32> {
     match subcommand {
         "delete" => session_delete_command(&args[1..]),
         other => {
-            output::error!("unknown session subcommand `{other}` — use `skybox session delete [project|id]`");
+            output::error!(
+                "unknown session subcommand `{other}` — use `skybox session delete [project|id]`"
+            );
             Err(2)
         }
     }
@@ -657,6 +657,7 @@ fn shared_layer(layer: &AgentLayer) -> SharedLayer {
 }
 
 #[cfg(not(test))]
+#[allow(clippy::too_many_arguments)]
 fn session_spec(
     record: &SessionRecord,
     image_name: &str,
@@ -1114,9 +1115,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             }
             if let Some(override_name) = &record.image_override {
                 config.validate_image_name(override_name).map_err(|error| {
-                    output::error!(
-                        "session image override `{override_name}` is invalid: {error}"
-                    );
+                    output::error!("session image override `{override_name}` is invalid: {error}");
                     1
                 })?;
             }

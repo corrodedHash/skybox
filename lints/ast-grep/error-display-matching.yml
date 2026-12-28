@@ -1,11 +1,21 @@
 id: error-display-matching
 language: Rust
 severity: error
-message: Match typed error kinds/variants instead of error Display prose (starts_with/contains/ends_with).
-note: Error text is presentation; policy and control flow must use structured errors.
+message: Match typed error kinds/variants in non-test code instead of error Display prose (starts_with/contains/ends_with).
+note: Error text is presentation; production policy and control flow must use structured errors. Test modules are exempt so tests can assert error text.
 files:
   - crates/**/*.rs
   - vm/**/*.rs
 rule:
   kind: match_arm
-  regex: '^Err\([^)]*\)\s+if\s+[A-Za-z_][A-Za-z0-9_]*\.(starts_with|contains|ends_with)\('
+  regex: '(?s)^Err\([^)]*\)\s+if\b.*\.(starts_with|contains|ends_with)\('
+  not:
+    inside:
+      kind: mod_item
+      stopBy: end
+      follows:
+        kind: attribute_item
+        stopBy:
+          not:
+            kind: attribute_item
+        regex: 'cfg\(test\)'

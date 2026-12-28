@@ -325,20 +325,24 @@ Enforcement is layered; stronger layers always come first:
 
 Concrete mechanisms now in place:
 
-- `revoke::Hint` builds `skybox ...` command suggestions from arguments only
-  (never from a caller-supplied program name), and `output::error!` /
-  `output::format_error` owns the `skybox: ` stderr prefix once.
+- `revoke::Hint::command` adds the `skybox` program name itself and rejects an
+  empty command, a repeated `skybox` name, or embedded newlines; `output::error!`
+  / `output::format_error` owns the `skybox: ` stderr prefix once across
+  diagnostics and progress/spinner lines. Only raw replay of captured
+  external-command output is exempt because it is not a `skybox` diagnostic.
 - Env-driven entry points (`Paths::from_env`, `load_paths`, command entrypoints)
   are `#[cfg(not(test))]`, so unit tests inject `Paths` through
   `test_support`, `Paths::from_lookup`, or `*_with_paths` helpers.
-- State directory traversal stays behind `State` methods; raw walking (`RawDir`,
-  `open_child_dir`, `list_names`, `remove_file`) is confined to `skybox-state`'s
-  `store.rs` and `listing.rs`.
+- State directory traversal stays behind `State` methods (`State::kind_dir` lives
+  in `store.rs`); raw walking (`RawDir`, `open_child_dir`, `list_names`,
+  `remove_file`) is confined to `skybox-state`'s `store.rs` and `listing.rs`.
 - ast-grep rules guard those boundaries against regression: state traversal
-  escalation, duplicate shared CLI helpers (`parse_mode`/`parse_number`,
-  `resolve_target`, `revoke`/`ambiguity_message`), branch predicate ownership
-  (`valid_branch`, `branch_name_is_safe`), error-Display prose matching, and
-  duplicated `skybox: skybox:` prefixes.
+  escalation (including qualified call paths), duplicate shared CLI helpers
+  (`parse_mode`/`parse_number`, `resolve_target`, `revoke`/`ambiguity_message`),
+  branch predicate ownership (`valid_branch`, `branch_name_is_safe`),
+  error-Display prose matching in non-test code, and duplicated
+  `skybox: skybox` prefixes in non-test CLI strings. Inline `#[cfg(test)]`
+  modules are exempt where tests must assert diagnostics.
 
 Run `mise run lint` for the full check, or `mise exec -- ast-grep scan` for the
 rules alone.

@@ -6,7 +6,7 @@ use std::mem::MaybeUninit;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fd::{BorrowedFd, OwnedFd};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{
     fchmod, fstat, mkdirat, openat, renameat, unlinkat, AtFlags, Mode, OFlags, RawDir,
 };
@@ -14,7 +14,28 @@ use rustix::io::Errno;
 use rustix::process::geteuid;
 use serde_json::Value;
 
+use crate::State;
+
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+impl State {
+    /// Open (and optionally create) the `<kind>/<owner>/<repo>` directory.
+    ///
+    /// This is the only walk from the state root through record directories;
+    /// record logic lives in `lib.rs` and `listing.rs` and calls this method
+    /// instead of raw directory helpers.
+    pub(crate) fn kind_dir(
+        &self,
+        kind: &str,
+        owner: &str,
+        repo: &str,
+        create: bool,
+    ) -> io::Result<OwnedFd> {
+        let kind_dir = open_child_dir(self.root.as_fd(), kind, create)?;
+        let owner_dir = open_child_dir(kind_dir.as_fd(), owner, create)?;
+        open_child_dir(owner_dir.as_fd(), repo, create)
+    }
+}
 
 pub(crate) fn secure_directory(fd: &OwnedFd) -> io::Result<()> {
     let metadata = fstat(fd).map_err(io::Error::from)?;

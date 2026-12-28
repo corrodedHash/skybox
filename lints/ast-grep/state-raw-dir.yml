@@ -8,4 +8,5 @@ files:
 ignores:
   - crates/skybox-state/src/store.rs
 rule:
-  pattern: RawDir::new($$$ARGS)
+  kind: call_expression
+  regex: '^(?:(?:::)?[A-Za-z_][A-Za-z0-9_:]*::)?RawDir::new\('

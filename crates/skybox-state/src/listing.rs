@@ -2,7 +2,7 @@
 
 use std::io;
 
-use rustix::fd::{AsFd, OwnedFd};
+use rustix::fd::AsFd;
 use serde_json::Value;
 
 use crate::record::{branch_key, valid_branch, valid_name, AllowRecord, PrRecord, PushRecord};
@@ -14,23 +14,6 @@ fn number_from_stem(stem: &str) -> Option<u64> {
 }
 
 impl State {
-    /// Open (and optionally create) the `<kind>/<owner>/<repo>` directory.
-    ///
-    /// This is the only walk from the state root through record directories;
-    /// record logic lives in `lib.rs` and this module instead of keeping raw
-    /// directory handles in callers.
-    pub(crate) fn kind_dir(
-        &self,
-        kind: &str,
-        owner: &str,
-        repo: &str,
-        create: bool,
-    ) -> io::Result<OwnedFd> {
-        let kind_dir = open_child_dir(self.root.as_fd(), kind, create)?;
-        let owner_dir = open_child_dir(kind_dir.as_fd(), owner, create)?;
-        open_child_dir(owner_dir.as_fd(), repo, create)
-    }
-
     /// Walk every record of one kind, optionally filtered to one repository.
     ///
     /// Non-`.json` entries (temporary and lock files) are ignored. Corruption
