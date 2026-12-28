@@ -1,6 +1,6 @@
 ---
 name: openspec-propose
-description: Propose a new OpenSpec change with all artifacts generated in one step. Use when the user wants to quickly describe what they want to build and get a complete proposal with design, specs, and tasks ready for implementation. Also use when the user says "openspec propose" or "opsx propose".
+description: Propose a new OpenSpec change with all artifacts generated in one step. Use only when the user explicitly asks to propose an OpenSpec change or says "openspec propose"/"opsx propose", or when the project's AGENTS.md says the change needs a spec delta. Do not use for docs, typos, dependency or packaging maintenance, behavior-preserving refactors, or small bugfixes that restore already-specified behavior; implement those directly.
 allowed-tools: Bash(openspec:*)
 license: MIT
 compatibility: Requires openspec CLI.
