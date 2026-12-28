@@ -1,0 +1,14 @@
+id: cli-revoke-helper-ownership
+language: Rust
+severity: error
+message: revoke/ambiguity_message belong in skybox-cli/src/revoke.rs; do not duplicate the shared revocation flow.
+note: Shared revocation owns the Hint type and single-prefix ambiguity wording.
+files:
+  - crates/skybox-cli/src/**/*.rs
+ignores:
+  - crates/skybox-cli/src/revoke.rs
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: '^(revoke|ambiguity_message)$'

@@ -39,7 +39,7 @@ pub use origin::{read_origin_snapshot, read_recorded_origin, OriginError};
 pub use record::{valid_branch, AllowRecord, PrRecord, PushRecord};
 
 use record::{branch_key, valid_name, validate_allow, validate_pr, validate_push};
-use store::{open_child_dir, read_json, secure_directory, write_file};
+use store::{read_json, secure_directory, write_file};
 
 /// The directory name under the state root.
 const APP: &str = "skybox";
@@ -195,18 +195,6 @@ impl State {
         let bytes = serde_json::to_vec(&record.to_json())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         write_file(dir.as_fd(), &format!("{}.json", record.number), &bytes)
-    }
-
-    pub(crate) fn kind_dir(
-        &self,
-        kind: &str,
-        owner: &str,
-        repo: &str,
-        create: bool,
-    ) -> io::Result<OwnedFd> {
-        let kind_dir = open_child_dir(self.root.as_fd(), kind, create)?;
-        let owner_dir = open_child_dir(kind_dir.as_fd(), owner, create)?;
-        open_child_dir(owner_dir.as_fd(), repo, create)
     }
 }
 

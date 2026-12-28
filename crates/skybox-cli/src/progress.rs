@@ -164,7 +164,7 @@ impl Reporter {
     ) -> Result<(), i32> {
         let started = Instant::now();
         if self.verbose {
-            eprintln!("skybox: {running}");
+            crate::output::error!("{running}");
         }
         let spinner = if self.animated() {
             write_stderr_raw(&format!(

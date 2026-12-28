@@ -4,6 +4,7 @@ use std::io;
 
 use skybox_state::State;
 
+use crate::output;
 use crate::paths::Paths;
 
 /// Open the state directory if it exists; a missing directory is `Ok(None)`.
@@ -15,8 +16,8 @@ pub(crate) fn open_optional(paths: &Paths) -> Result<Option<State>, i32> {
         Ok(state) => Ok(Some(state)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
-            eprintln!(
-                "skybox: could not open the state directory {}: {error}",
+            output::error!(
+                "could not open the state directory {}: {error}",
                 state_dir.display()
             );
             Err(1)
@@ -30,8 +31,8 @@ pub(crate) fn open_or_create(paths: &Paths) -> Result<State, i32> {
     match State::open_or_create(&state_dir) {
         Ok(state) => Ok(state),
         Err(error) => {
-            eprintln!(
-                "skybox: could not open the state directory {}: {error}",
+            output::error!(
+                "could not open the state directory {}: {error}",
                 state_dir.display()
             );
             Err(1)

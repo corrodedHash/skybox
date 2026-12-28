@@ -1,0 +1,5 @@
+# ast-grep is the last line of defense for residual syntactic project
+# conventions that stable Rust types/visibility and Clippy cannot express.
+# See AGENTS.md "Lint policy". Rules live under lints/ast-grep.
+ruleDirs:
+  - lints/ast-grep

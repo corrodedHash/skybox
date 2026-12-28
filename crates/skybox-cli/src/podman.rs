@@ -497,11 +497,11 @@ fn run_status(podman: &Path, args: &[&str], failure: &str) -> Result<(), i32> {
     {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
-            eprintln!("skybox: {failure} (exit {})", exit_code(status));
+            crate::output::error!("{failure} (exit {})", exit_code(status));
             Err(exit_code(status).max(1))
         }
         Err(error) => {
-            eprintln!("skybox: could not run podman: {error}");
+            crate::output::error!("could not run podman: {error}");
             Err(127)
         }
     }
@@ -512,7 +512,7 @@ fn run_status(podman: &Path, args: &[&str], failure: &str) -> Result<(), i32> {
 /// and recreates a container when the effective image or labels changed.
 pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> {
     let Some(name) = &spec.container_name else {
-        eprintln!("skybox: internal error: persistent container has no name");
+        crate::output::error!("internal error: persistent container has no name");
         return Err(1);
     };
     match inspect_container(podman, name) {
@@ -528,8 +528,8 @@ pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> 
                     &format!("could not start session container `{name}`"),
                 );
             }
-            eprintln!(
-                "skybox: recreating session container `{name}` for image `{}`",
+            crate::output::error!(
+                "recreating session container `{name}` for image `{}`",
                 spec.image_name
             );
             run_status(
@@ -540,7 +540,7 @@ pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> 
         }
         Ok(None) => {}
         Err(error) => {
-            eprintln!("skybox: could not inspect session container `{name}`: {error}");
+            crate::output::error!("could not inspect session container `{name}`: {error}");
             return Err(1);
         }
     }
@@ -551,14 +551,14 @@ pub fn ensure_container(podman: &Path, spec: &ContainerSpec) -> Result<(), i32> 
     match command.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
-            eprintln!(
-                "skybox: could not start session container `{name}` (exit {})",
+            crate::output::error!(
+                "could not start session container `{name}` (exit {})",
                 exit_code(status)
             );
             Err(exit_code(status).max(1))
         }
         Err(error) => {
-            eprintln!("skybox: could not run podman: {error}");
+            crate::output::error!("could not run podman: {error}");
             Err(127)
         }
     }
@@ -573,7 +573,7 @@ pub fn remove_container(podman: &Path, name: &str) -> Result<(), i32> {
             &format!("could not remove session container `{name}`"),
         ),
         Err(error) => {
-            eprintln!("skybox: could not inspect session container `{name}`: {error}");
+            crate::output::error!("could not inspect session container `{name}`: {error}");
             Err(1)
         }
     }

@@ -1,0 +1,10 @@
+id: duplicate-skybox-prefix
+language: Rust
+severity: error
+message: "Do not hard-code a duplicated `skybox: skybox:` prefix; output::error! owns the prefix and Hint owns `skybox ...` commands."
+note: The CLI stderr prefix has one owner (output::error!/format_error) and hint commands have one owner (Hint::command).
+files:
+  - crates/skybox-cli/src/**/*.rs
+rule:
+  kind: string_literal
+  regex: 'skybox:\s*skybox:'

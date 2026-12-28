@@ -1,0 +1,11 @@
+id: error-display-matching
+language: Rust
+severity: error
+message: Match typed error kinds/variants instead of error Display prose (starts_with/contains/ends_with).
+note: Error text is presentation; policy and control flow must use structured errors.
+files:
+  - crates/**/*.rs
+  - vm/**/*.rs
+rule:
+  kind: match_arm
+  regex: '^Err\([^)]*\)\s+if\s+[A-Za-z_][A-Za-z0-9_]*\.(starts_with|contains|ends_with)\('

@@ -4,7 +4,6 @@
 //! relative spelling of the same project resolves to the same session and
 //! colliding basenames still get distinct ids.
 
-use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -22,7 +21,15 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// Resolve paths from the process environment.
+    ///
+    /// Hidden from unit-test builds so tests cannot compile a call to the real
+    /// host state directories; they inject [`Paths`] through fixtures or
+    /// [`Paths::from_lookup`] instead. Integration tests run the built binary.
+    #[cfg(not(test))]
     pub fn from_env() -> Result<Self, String> {
+        use std::env;
+
         let euid = rustix::process::geteuid().as_raw();
         let run_user = PathBuf::from(format!("/run/user/{euid}"));
         let run_user = run_user.is_dir().then_some(run_user);

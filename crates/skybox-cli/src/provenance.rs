@@ -6,10 +6,12 @@ use skybox_state::{valid_branch, PrRecord, PushRecord, State};
 
 use crate::args::{self, Mode};
 use crate::cli_state;
+use crate::output;
 use crate::paths::Paths;
-use crate::revoke::{revoke, RevokeSpec};
+use crate::revoke::{revoke, Hint, RevokeSpec};
 use crate::target::resolve_target;
 
+#[cfg(not(test))]
 use super::load_paths;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +29,7 @@ enum ProvenanceAction {
     },
 }
 
+#[cfg(not(test))]
 pub fn provenance_command(args: &[OsString]) -> Result<(), i32> {
     let Some(action) = parse_action(args)? else {
         return Ok(());
@@ -43,7 +46,7 @@ fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
     match parsed.mode {
         Some(Mode::List) => {
             if positionals.len() > 1 {
-                eprintln!("skybox: `skybox provenance --list` takes at most one project");
+                output::error!("`skybox provenance --list` takes at most one project");
                 return Err(2);
             }
             Ok(Some(ProvenanceAction::List {
@@ -52,17 +55,17 @@ fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
         }
         Some(Mode::Remove) => {
             let Some(kind) = positionals.first() else {
-                eprintln!(
-                    "skybox: `skybox provenance --remove` needs `pr <number>` or `branch <name>`"
+                output::error!(
+                    "`skybox provenance --remove` needs `pr <number>` or `branch <name>`"
                 );
                 return Err(2);
             };
             let Some(value) = positionals.get(1) else {
-                eprintln!("skybox: `skybox provenance --remove` needs a PR number or branch name");
+                output::error!("`skybox provenance --remove` needs a PR number or branch name");
                 return Err(2);
             };
             if positionals.len() > 3 {
-                eprintln!("skybox: `skybox provenance` takes at most one project");
+                output::error!("`skybox provenance` takes at most one project");
                 return Err(2);
             }
             let project = positionals.get(2).cloned();
@@ -76,8 +79,8 @@ fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
                     project,
                 })),
                 _ => {
-                    eprintln!(
-                        "skybox: `skybox provenance --remove` expects `pr` or `branch`, not {}",
+                    output::error!(
+                        "`skybox provenance --remove` expects `pr` or `branch`, not {}",
                         kind.to_string_lossy()
                     );
                     Err(2)
@@ -85,7 +88,7 @@ fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
             }
         }
         None => {
-            eprintln!("skybox: `skybox provenance` needs one of --list or --remove");
+            output::error!("`skybox provenance` needs one of --list or --remove");
             Err(2)
         }
     }
@@ -93,11 +96,11 @@ fn parse_action(args: &[OsString]) -> Result<Option<ProvenanceAction>, i32> {
 
 fn parse_branch(arg: &OsStr) -> Result<String, i32> {
     let Some(text) = arg.to_str() else {
-        eprintln!("skybox: `skybox provenance` expects a UTF-8 branch name");
+        output::error!("`skybox provenance` expects a UTF-8 branch name");
         return Err(2);
     };
     if !valid_branch(text) {
-        eprintln!("skybox: `skybox provenance` expects a valid branch name");
+        output::error!("`skybox provenance` expects a valid branch name");
         return Err(2);
     }
     Ok(text.to_owned())
@@ -131,7 +134,7 @@ fn collect_listing(
         Some(project) => match resolve_target(paths, Some(project)) {
             Ok(target) => Some((target.owner, target.repo)),
             Err(error) => {
-                eprintln!("skybox: {error}");
+                output::error!("{error}");
                 return Err(1);
             }
         },
@@ -144,11 +147,11 @@ fn collect_listing(
         .as_ref()
         .map(|(owner, repo)| (owner.as_str(), repo.as_str()));
     let prs = state.list_pr(remote).map_err(|error| {
-        eprintln!("skybox: could not read the recorded pull requests: {error}");
+        output::error!("could not read the recorded pull requests: {error}");
         1
     })?;
     let pushes = state.list_push(remote).map_err(|error| {
-        eprintln!("skybox: could not read the recorded pushed branches: {error}");
+        output::error!("could not read the recorded pushed branches: {error}");
         1
     })?;
     Ok((prs, pushes))
@@ -237,7 +240,7 @@ fn remove_pr_spec(number: u64) -> RevokeSpec {
         ambiguous_subject: "recorded pull request",
         read_error: "could not read the recorded pull requests",
         remove_error: "could not remove the pull-request record",
-        hint: format!("skybox provenance --remove pr {number} <project>"),
+        hint: Hint::command(&format!("provenance --remove pr {number} <project>")),
     }
 }
 
@@ -247,7 +250,7 @@ fn remove_branch_spec(branch: &str) -> RevokeSpec {
         ambiguous_subject: "recorded pushed branch",
         read_error: "could not read the recorded pushed branches",
         remove_error: "could not remove the pushed-branch record",
-        hint: format!("skybox provenance --remove branch {branch} <project>"),
+        hint: Hint::command(&format!("provenance --remove branch {branch} <project>")),
     }
 }
 
@@ -339,10 +342,13 @@ mod tests {
         let message = crate::revoke::ambiguity_message(&remove_pr_spec(7), "#7", &prs);
         assert_eq!(message.matches("skybox: name the project:").count(), 1);
         assert!(!message.contains("skybox: skybox"), "{message}");
-        assert!(message
-            .starts_with("skybox: recorded pull request #7 exists in several repositories:\n"));
+        assert!(message.starts_with("recorded pull request #7 exists in several repositories:\n"));
         assert!(message
             .ends_with("skybox: name the project: skybox provenance --remove pr 7 <project>"));
+        let rendered = crate::output::format_error(format_args!("{message}"));
+        assert!(rendered
+            .starts_with("skybox: recorded pull request #7 exists in several repositories:\n"));
+        assert!(!rendered.contains("skybox: skybox"), "{rendered}");
 
         let pushes = vec![
             PushRecord {
@@ -362,12 +368,17 @@ mod tests {
             crate::revoke::ambiguity_message(&remove_branch_spec("feat/x"), "feat/x", &pushes);
         assert_eq!(message.matches("skybox: name the project:").count(), 1);
         assert!(!message.contains("skybox: skybox"), "{message}");
-        assert!(message.starts_with(
-            "skybox: recorded pushed branch feat/x exists in several repositories:\n"
-        ));
+        assert!(
+            message.starts_with("recorded pushed branch feat/x exists in several repositories:\n")
+        );
         assert!(message.ends_with(
             "skybox: name the project: skybox provenance --remove branch feat/x <project>"
         ));
+        let rendered = crate::output::format_error(format_args!("{message}"));
+        assert!(rendered.starts_with(
+            "skybox: recorded pushed branch feat/x exists in several repositories:\n"
+        ));
+        assert!(!rendered.contains("skybox: skybox"), "{rendered}");
     }
 
     #[test]

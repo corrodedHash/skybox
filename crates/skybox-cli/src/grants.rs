@@ -4,10 +4,12 @@ use std::ffi::OsString;
 
 use crate::args::{self, Mode};
 use crate::cli_state;
+use crate::output;
 use crate::paths::Paths;
-use crate::revoke::{revoke, RevokeSpec};
+use crate::revoke::{revoke, Hint, RevokeSpec};
 use crate::target::resolve_target;
 
+#[cfg(not(test))]
 use super::load_paths;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +27,7 @@ enum AllowPrAction {
     },
 }
 
+#[cfg(not(test))]
 pub fn allow_pr_command(args: &[OsString]) -> Result<(), i32> {
     let Some(action) = parse_action(args)? else {
         return Ok(());
@@ -41,7 +44,7 @@ fn parse_action(args: &[OsString]) -> Result<Option<AllowPrAction>, i32> {
     match parsed.mode {
         Some(Mode::List) => {
             if positionals.len() > 1 {
-                eprintln!("skybox: `skybox allow-pr --list` takes at most one project");
+                output::error!("`skybox allow-pr --list` takes at most one project");
                 return Err(2);
             }
             Ok(Some(AllowPrAction::List {
@@ -50,11 +53,11 @@ fn parse_action(args: &[OsString]) -> Result<Option<AllowPrAction>, i32> {
         }
         Some(Mode::Remove) => {
             let Some(number) = positionals.first() else {
-                eprintln!("skybox: `skybox allow-pr --remove` needs a pull-request number");
+                output::error!("`skybox allow-pr --remove` needs a pull-request number");
                 return Err(2);
             };
             if positionals.len() > 2 {
-                eprintln!("skybox: `skybox allow-pr` takes at most one project");
+                output::error!("`skybox allow-pr` takes at most one project");
                 return Err(2);
             }
             Ok(Some(AllowPrAction::Remove {
@@ -64,11 +67,11 @@ fn parse_action(args: &[OsString]) -> Result<Option<AllowPrAction>, i32> {
         }
         None => {
             let Some(number) = positionals.first() else {
-                eprintln!("skybox: `skybox allow-pr` needs a pull-request number");
+                output::error!("`skybox allow-pr` needs a pull-request number");
                 return Err(2);
             };
             if positionals.len() > 2 {
-                eprintln!("skybox: `skybox allow-pr` takes at most one project");
+                output::error!("`skybox allow-pr` takes at most one project");
                 return Err(2);
             }
             Ok(Some(AllowPrAction::Grant {
@@ -86,7 +89,7 @@ fn allow_pr_with_paths(action: AllowPrAction, paths: &Paths) -> Result<(), i32> 
                 Some(project) => match resolve_target(paths, Some(project)) {
                     Ok(target) => Some((target.owner, target.repo)),
                     Err(error) => {
-                        eprintln!("skybox: {error}");
+                        output::error!("{error}");
                         return Err(1);
                     }
                 },
@@ -100,7 +103,7 @@ fn allow_pr_with_paths(action: AllowPrAction, paths: &Paths) -> Result<(), i32> 
                 Some(state) => match state.list_allow(remote) {
                     Ok(records) => records,
                     Err(error) => {
-                        eprintln!("skybox: could not read the grants: {error}");
+                        output::error!("could not read the grants: {error}");
                         return Err(1);
                     }
                 },
@@ -118,7 +121,7 @@ fn allow_pr_with_paths(action: AllowPrAction, paths: &Paths) -> Result<(), i32> 
             let target = match resolve_target(paths, project.as_deref()) {
                 Ok(target) => target,
                 Err(error) => {
-                    eprintln!("skybox: {error}");
+                    output::error!("{error}");
                     return Err(1);
                 }
             };
@@ -129,7 +132,7 @@ fn allow_pr_with_paths(action: AllowPrAction, paths: &Paths) -> Result<(), i32> 
                 number,
             };
             if let Err(error) = state.write_allow(&record) {
-                eprintln!("skybox: could not store the grant: {error}");
+                output::error!("could not store the grant: {error}");
                 return Err(1);
             }
             println!(
@@ -162,7 +165,7 @@ fn remove_spec(number: u64) -> RevokeSpec {
         ambiguous_subject: "grant",
         read_error: "could not read the grants",
         remove_error: "could not remove the grant",
-        hint: format!("skybox allow-pr --remove {number} <project>"),
+        hint: Hint::command(&format!("allow-pr --remove {number} <project>")),
     }
 }
 
@@ -260,9 +263,12 @@ mod tests {
         let message = crate::revoke::ambiguity_message(&remove_spec(7), "#7", &records);
         assert_eq!(message.matches("skybox: name the project:").count(), 1);
         assert!(!message.contains("skybox: skybox"), "{message}");
-        assert!(message.starts_with("skybox: grant #7 exists in several repositories:\n"));
+        assert!(message.starts_with("grant #7 exists in several repositories:\n"));
         assert!(message.contains("\n  owner/repo-a\n  owner/repo-b\n"));
         assert!(message.ends_with("skybox: name the project: skybox allow-pr --remove 7 <project>"));
+        let rendered = crate::output::format_error(format_args!("{message}"));
+        assert!(rendered.starts_with("skybox: grant #7 exists in several repositories:\n"));
+        assert!(!rendered.contains("skybox: skybox"), "{rendered}");
     }
 
     #[test]

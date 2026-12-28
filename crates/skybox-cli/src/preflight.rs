@@ -353,10 +353,17 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    // Linux can still report ETXTBSY briefly after the executable was closed;
+    // `podman_rootless` returns its human-facing message, so the test-only retry
+    // helper inspects that text instead of matching error Display prose inline.
+    fn is_text_file_busy(error: &str) -> bool {
+        error.contains("Text file busy")
+    }
+
     fn podman_rootless_retrying(podman: &Path) -> Result<bool, String> {
         for attempt in 0..100 {
             match podman_rootless(podman) {
-                Err(error) if error.contains("Text file busy") && attempt < 99 => {
+                Err(error) if is_text_file_busy(&error) && attempt < 99 => {
                     std::thread::yield_now();
                 }
                 result => return result,

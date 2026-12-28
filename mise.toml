@@ -11,6 +11,7 @@
 #   mise run test-vm                 # vm/ crate tests
 #   mise run test-container          # fake-Podman container session tests
 #   mise run check-egress            # D14 dependency boundary
+#   mise run lint                    # fmt, clippy and ast-grep convention rules
 #   mise run vm:build                # build vm/target/release/vm
 #   mise run vm:up                   # boot the disposable test guest
 #   mise run vm:down                 # stop and destroy it
@@ -27,6 +28,8 @@ node = "22.24.0"
 "npm:@fission-ai/openspec" = "2.4.1"
 # Local conventional-commit release bumping (`mise run release`).
 "cocogitto" = "7.0.0"
+# Last-line-of-defense syntactic convention lints (`mise run lint`).
+"npm:@ast-grep/cli" = "0.51.4"
 
 [tasks.release]
 description = "Bump Cargo.toml/Cargo.lock and create the annotated v-tag from conventional commits"
@@ -47,6 +50,17 @@ run = "cargo test -p skybox-cli --test container_sessions"
 [tasks.check-egress]
 description = "Assert D14: only skybox-bridge links skybox-egress"
 run = "./scripts/check-egress"
+
+[tasks.lint]
+description = "Check formatting, Clippy lints and ast-grep project convention rules"
+run = """
+set -e
+cargo fmt --check
+cargo fmt --manifest-path vm/Cargo.toml --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path vm/Cargo.toml --all-targets -- -D warnings
+ast-grep scan
+"""
 
 [tasks."vm:build"]
 description = "Build the dev vm binary (installed users: `skybox vm`)"

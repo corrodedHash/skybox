@@ -1,0 +1,14 @@
+id: cli-args-helper-ownership
+language: Rust
+severity: error
+message: parse_mode/parse_number belong in skybox-cli/src/args.rs; do not duplicate them.
+note: Shared CLI argument parsing has one owner module so mode/number diagnostics stay consistent.
+files:
+  - crates/skybox-cli/src/**/*.rs
+ignores:
+  - crates/skybox-cli/src/args.rs
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: '^(parse_mode|parse_number)$'

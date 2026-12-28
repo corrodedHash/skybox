@@ -289,6 +289,7 @@ Each path has one job. Adding a second kind of content is what makes docs rot.
 | `openspec/changes/archive/` | completed changes and the baseline decision/architecture history | archiving |
 | `packaging/` | Arch package metadata, install cleanup hook, and built-in image definitions | editing with packaging/release updates |
 | `flake.nix`, `nix/` | Nix flake package and NixOS module for the same binaries and image definitions | editing with packaging/release updates |
+| `lints/`, `sgconfig.yml` | ast-grep last-line-of-defense syntactic convention rules | editing YAML rules with the lint policy |
 
 Open questions and in-flight work are open changes under `openspec/changes/`
 (for example `acceptance-pass`, `github-pr-access`) until decided. A decided
@@ -302,3 +303,42 @@ must be valid `nu`: no `\` line continuations, no `&&`/`||` (use `;` and
 `try { } catch { }`), and `$env.NAME` for environment variables. Put shell
 examples in ` ```nu ` blocks and parse-check them (for example
 `nu --ide-check 100 <file>` and ensure no error diagnostics) before committing.
+
+## Lint policy
+
+Enforcement is layered; stronger layers always come first:
+
+1. **Rust types, visibility and compile-time structure.** Make illegal states
+   unrepresentable with newtypes, module boundaries, exhaustive matching, and
+   `#[cfg(not(test))]` gates. Behavior and error/ambiguity wording belong in
+   Rust unit tests (no shell-script `grep` tests for code shape or text).
+2. **Compiler and Clippy lints.** `mise run lint` runs formatting and
+   `-D warnings` Clippy for the workspace and the standalone `vm/` crate, plus
+   ast-grep. `skybox-cli` denies `clippy::print_stderr` crate-wide, so stderr
+   diagnostics must go through `output::error!`, the single owner of the
+   `skybox: ` prefix.
+3. **ast-grep is only the last line of defense.** Rules under `lints/ast-grep/`
+   (configured by root `sgconfig.yml`) guard residual syntactic conventions
+   stable Rust cannot express. Never use ast-grep as a substitute for a
+   type-enforced or compile-checked boundary or a Rust unit test, and do not add
+   grep/shell tests for conventions.
+
+Concrete mechanisms now in place:
+
+- `revoke::Hint` builds `skybox ...` command suggestions from arguments only
+  (never from a caller-supplied program name), and `output::error!` /
+  `output::format_error` owns the `skybox: ` stderr prefix once.
+- Env-driven entry points (`Paths::from_env`, `load_paths`, command entrypoints)
+  are `#[cfg(not(test))]`, so unit tests inject `Paths` through
+  `test_support`, `Paths::from_lookup`, or `*_with_paths` helpers.
+- State directory traversal stays behind `State` methods; raw walking (`RawDir`,
+  `open_child_dir`, `list_names`, `remove_file`) is confined to `skybox-state`'s
+  `store.rs` and `listing.rs`.
+- ast-grep rules guard those boundaries against regression: state traversal
+  escalation, duplicate shared CLI helpers (`parse_mode`/`parse_number`,
+  `resolve_target`, `revoke`/`ambiguity_message`), branch predicate ownership
+  (`valid_branch`, `branch_name_is_safe`), error-Display prose matching, and
+  duplicated `skybox: skybox:` prefixes.
+
+Run `mise run lint` for the full check, or `mise exec -- ast-grep scan` for the
+rules alone.

@@ -1,0 +1,15 @@
+id: state-low-level-helpers
+language: Rust
+severity: error
+message: Call open_child_dir/list_names/remove_file only from store.rs or listing.rs; keep record logic behind State methods.
+note: Raw directory walking belongs to the state store/listing layer, not record or CLI code.
+files:
+  - crates/skybox-state/src/**/*.rs
+ignores:
+  - crates/skybox-state/src/store.rs
+  - crates/skybox-state/src/listing.rs
+rule:
+  any:
+    - pattern: open_child_dir($$$ARGS)
+    - pattern: list_names($$$ARGS)
+    - pattern: remove_file($$$ARGS)

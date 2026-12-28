@@ -85,6 +85,7 @@ struct Outcome {
 }
 
 /// Entry point used by `main` for `skybox config ...`.
+#[cfg(not(test))]
 pub fn config_command(args: &[OsString]) -> Result<(), i32> {
     if let Some(first) = args.first() {
         if crate::wants_help(first) {
@@ -93,20 +94,20 @@ pub fn config_command(args: &[OsString]) -> Result<(), i32> {
         }
     }
     let request = parse_request(args).map_err(|message| {
-        eprintln!("skybox: {message}");
+        crate::output::error!("{message}");
         2
     })?;
     let paths = crate::load_paths()?;
     let cwd = crate::current_directory()?;
     let outcome = execute(&paths, &cwd, &request).map_err(|message| {
-        eprintln!("skybox: {message}");
+        crate::output::error!("{message}");
         1
     })?;
     if let Some(text) = outcome.stdout {
         print!("{text}");
     }
     if let Some(note) = outcome.note {
-        eprintln!("skybox: note: {note}");
+        crate::output::error!("note: {note}");
     }
     Ok(())
 }
@@ -239,7 +240,7 @@ fn scope_names(scopes: &[Scope]) -> String {
 }
 
 fn execute(paths: &Paths, cwd: &Path, request: &Request) -> Result<Outcome, String> {
-    let target = resolve_target(paths, cwd, request.scope)?;
+    let target = resolve_scope_target(paths, cwd, request.scope)?;
     let document = config_store::load_document(paths)?;
     match request.setting {
         SettingKind::Image => match &request.action {
@@ -263,7 +264,7 @@ fn execute(paths: &Paths, cwd: &Path, request: &Request) -> Result<Outcome, Stri
     }
 }
 
-fn resolve_target(paths: &Paths, cwd: &Path, scope: Scope) -> Result<Target, String> {
+fn resolve_scope_target(paths: &Paths, cwd: &Path, scope: Scope) -> Result<Target, String> {
     match scope {
         Scope::Global => Ok(Target::Global),
         Scope::Project => Ok(Target::Project(project_context(paths, cwd)?)),

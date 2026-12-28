@@ -460,7 +460,7 @@ pub fn plan_image(
 
 fn report<T>(result: Result<T, String>) -> Result<T, i32> {
     result.map_err(|error| {
-        eprintln!("skybox: {error}");
+        crate::output::error!("{error}");
         1
     })
 }
