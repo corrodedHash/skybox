@@ -2568,8 +2568,18 @@ git)
         *"rev-parse --verify refs/heads/"*) printf '%s\n' "$FAKE_BRIDGE_COMMIT" ;;
         *"ls-remote"*)
             case "$args" in
-                *"--symref"*) printf 'ref: refs/heads/%s\tHEAD\n' "${FAKE_BRIDGE_DEFAULT:-main}" ;;
+                *"--symref"*)
+                    if [ -n "${FAKE_BRIDGE_SYMREF_STDERR:-}" ]; then
+                        printf '%s\n' "$FAKE_BRIDGE_SYMREF_STDERR" >&2
+                        exit "${FAKE_BRIDGE_LS_REMOTE_EXIT:-128}"
+                    fi
+                    printf 'ref: refs/heads/%s\tHEAD\n' "${FAKE_BRIDGE_DEFAULT:-main}"
+                    exit 0 ;;
             esac
+            if [ -n "${FAKE_BRIDGE_LS_REMOTE_STDERR:-}" ]; then
+                printf '%s\n' "$FAKE_BRIDGE_LS_REMOTE_STDERR" >&2
+                exit "${FAKE_BRIDGE_LS_REMOTE_EXIT:-128}"
+            fi
             if [ -n "$FAKE_BRIDGE_BASE" ]; then
                 case "$args" in
                     *"refs/heads/$FAKE_BRIDGE_BASE"*)
@@ -2584,6 +2594,10 @@ git)
             fi
             exit 0 ;;
         *"push"*)
+            if [ -n "${FAKE_BRIDGE_PUSH_STDERR:-}" ]; then
+                printf '%s\n' "$FAKE_BRIDGE_PUSH_STDERR" >&2
+                exit "${FAKE_BRIDGE_PUSH_EXIT:-128}"
+            fi
             if [ -n "$FAKE_BRIDGE_PUSHED" ]; then touch "$FAKE_BRIDGE_PUSHED"; fi
             exit 0 ;;
         *) exit 1 ;;
@@ -2800,6 +2814,149 @@ esac
         assert_eq!(audit[1]["ok"], true);
         assert_eq!(audit[1]["base"], "feat/parent");
         assert_eq!(audit[1]["url"], FAKE_URL);
+    }
+
+    #[test]
+    fn open_pr_reports_actionable_ssh_probe_failure() {
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let pushed_marker = fixture.base.join("pushed");
+        let mut values = fake_git_env(&fixture);
+        values.extend([
+            (
+                "FAKE_BRIDGE_LS_REMOTE_STDERR",
+                OsString::from(
+                    "git@github.com: Permission denied (publickey).\n\
+                     fatal: Could not read from remote repository.\n\n\
+                     Please make sure you have the correct access rights\n\
+                     and the repository exists.",
+                ),
+            ),
+            ("FAKE_BRIDGE_PUSHED", pushed_marker.clone().into_os_string()),
+        ]);
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "open_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "branch": "feat/thing",
+                "title": "A title",
+                "body": "A body\n",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("SSH authentication to github.com failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("git@github.com: Permission denied (publickey)."),
+            "{text}"
+        );
+        assert!(
+            text.contains("host ssh-agent") && text.contains("ssh-add"),
+            "{text}"
+        );
+        assert!(!text.contains("and the repository exists."), "{text}");
+        assert!(!pushed_marker.exists(), "a probe failure still pushed");
+    }
+
+    #[test]
+    fn open_pr_reports_actionable_ssh_push_failure() {
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let pushed_marker = fixture.base.join("pushed");
+        let mut values = fake_git_env(&fixture);
+        values.extend([
+            (
+                "FAKE_BRIDGE_PUSH_STDERR",
+                OsString::from(
+                    "git@github.com: Permission denied (publickey).\n\
+                     fatal: Could not read from remote repository.\n\n\
+                     Please make sure you have the correct access rights\n\
+                     and the repository exists.",
+                ),
+            ),
+            ("FAKE_BRIDGE_PUSHED", pushed_marker.clone().into_os_string()),
+        ]);
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "open_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "branch": "feat/thing",
+                "title": "A title",
+                "body": "A body\n",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("SSH authentication to github.com failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("git@github.com: Permission denied (publickey)."),
+            "{text}"
+        );
+        assert!(
+            text.contains("host ssh-agent") && text.contains("ssh-add"),
+            "{text}"
+        );
+        assert!(!pushed_marker.exists());
+    }
+
+    #[test]
+    fn open_pr_reports_meaningful_non_ssh_remote_failure() {
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let mut values = fake_git_env(&fixture);
+        values.push((
+            "FAKE_BRIDGE_LS_REMOTE_STDERR",
+            OsString::from(
+                "ssh: connect to host github.com port 22: Connection refused\n\
+                 fatal: Could not read from remote repository.\n\n\
+                 Please make sure you have the correct access rights\n\
+                 and the repository exists.",
+            ),
+        ));
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "open_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "branch": "feat/thing",
+                "title": "A title",
+                "body": "A body\n",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "could not read the remote: ssh: connect to host github.com port 22: Connection refused"
+        );
+        assert!(!text.contains("SSH authentication"), "{text}");
+        assert!(!text.contains("and the repository exists."), "{text}");
     }
 
     #[test]
@@ -3347,6 +3504,68 @@ esac
             text.contains("base branch does not exist on the remote: missing"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn edit_pr_reports_actionable_ssh_base_probe_failure() {
+        let mut fixture = BridgeFixture::ready(true);
+        let bin = fixture.base.join("bin");
+        write_fake_tools(&bin);
+        let state = State::open_or_create(&fixture.base.join("provenance")).unwrap();
+        state
+            .write_pr(&PrRecord {
+                owner: "owner".to_owned(),
+                repo: "repo".to_owned(),
+                number: 42,
+                head: "feat/thing".to_owned(),
+            })
+            .unwrap();
+        fixture.context.provenance = Some(state);
+        let view = json!({
+            "number": 42,
+            "url": FAKE_URL,
+            "state": "OPEN",
+            "headRefName": "feat/thing",
+            "baseRefName": "main",
+            "isCrossRepository": false,
+        });
+        let mut values = fake_git_env(&fixture);
+        values.extend([
+            ("FAKE_BRIDGE_PR_VIEW", OsString::from(view.to_string())),
+            (
+                "FAKE_BRIDGE_LS_REMOTE_STDERR",
+                OsString::from(
+                    "git@github.com: Permission denied (publickey).\n\
+                     fatal: Could not read from remote repository.\n\n\
+                     Please make sure you have the correct access rights\n\
+                     and the repository exists.",
+                ),
+            ),
+        ]);
+        let fake = FakePath::install(&bin, values);
+        let mut log = Vec::new();
+        let request = tool_call(
+            "edit_pr",
+            json!({
+                "repo": path_text(&fixture.project),
+                "number": 42,
+                "base": "main",
+            }),
+        );
+        let response =
+            handle_request(&fixture.context, &mut fixture.audit, &mut log, &request).unwrap();
+        drop(fake);
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("SSH authentication to github.com failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("git@github.com: Permission denied (publickey)."),
+            "{text}"
+        );
+        assert!(text.contains("ssh-add"), "{text}");
     }
 
     #[test]

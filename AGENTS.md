@@ -11,9 +11,15 @@ rejected alternatives go in the change's `design.md`.
 
 - Before changing behavior, read `openspec/specs/skybox/spec.md` and the
   relevant invariants below.
-- Behavior changes go through an OpenSpec change under `openspec/changes/`:
-  `proposal.md`, delta `specs/`, `design.md`, and `tasks.md`. The workflow
-  skills live in `.agents/skills/`.
+- Use an OpenSpec change under `openspec/changes/` (`proposal.md`, delta
+  `specs/`, `design.md`, and `tasks.md`) only when behavior changes in a way
+  that needs a spec delta: new or changed externally observable behavior,
+  changed security/structural invariants, or a design with rejected
+  alternatives worth recording. The workflow skills live in `.agents/skills/`.
+- Skip OpenSpec for docs or typos, dependency or packaging-only maintenance,
+  behavior-preserving refactors, and small bugfixes that restore behavior
+  already in `openspec/specs/`. Small changes go straight to a fix/feat commit,
+  with a test when applicable.
 - OpenSpec is pinned in `mise.toml`. Validate with
   `mise exec -- openspec validate --all --strict` (or `openspec` directly when
   mise is active). Archive a change only after its tasks are ticked.

@@ -92,9 +92,7 @@ pub(crate) fn open_pr(context: &Context, arguments: &Value) -> Result<Value, Cap
     let listing = skybox_egress::ls_remote_branch_at(&git.top, &git.remote, &branch)
         .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
     if !listing.success() {
-        return Err(
-            Refusal::refused(format!("could not read the remote: {}", listing.detail())).into(),
-        );
+        return Err(remote_failure(&listing, "could not read the remote").into());
     }
     let remote_sha = remote_head(&listing, &branch);
     let recorded_push = context
@@ -166,11 +164,7 @@ pub(crate) fn open_pr(context: &Context, arguments: &Value) -> Result<Value, Cap
         let listing = skybox_egress::ls_remote_branch(&plan, &plan.base)
             .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
         if !listing.success() {
-            return Err(Refusal::refused(format!(
-                "could not read the remote: {}",
-                listing.detail()
-            ))
-            .into());
+            return Err(remote_failure(&listing, "could not read the remote").into());
         }
         if remote_head(&listing, &plan.base).is_none() {
             return Err(Refusal::refused(format!(
@@ -386,11 +380,7 @@ pub(crate) fn edit_pr(context: &Context, arguments: &Value) -> Result<Value, Cap
         let listing = skybox_egress::ls_remote_branch_at(&git.top, &git.remote, base)
             .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
         if !listing.success() {
-            return Err(Refusal::refused(format!(
-                "could not read the remote: {}",
-                listing.detail()
-            ))
-            .into());
+            return Err(remote_failure(&listing, "could not read the remote").into());
         }
         if remote_head(&listing, base).is_none() {
             return Err(Refusal::refused(format!(
@@ -431,9 +421,23 @@ fn push(plan: &OpenPrPlan) -> Result<(), CapabilityError> {
     let output = skybox_egress::push(plan)
         .map_err(|err| CapabilityError::Refused(Refusal::refused(err.to_string())))?;
     if !output.success() {
-        return Err(Refusal::refused(format!("git push failed: {}", output.detail())).into());
+        return Err(remote_failure(&output, "git push failed").into());
     }
     Ok(())
+}
+
+/// Format a failed Git remote command for the agent. SSH authentication
+/// failures need a host-side key fix; other failures keep their context plus
+/// the meaningful Git diagnostic instead of trailing access boilerplate.
+fn remote_failure(output: &Output, context: &str) -> Refusal {
+    let detail = output.remote_detail();
+    if output.is_ssh_auth_failure() {
+        Refusal::refused(format!(
+            "SSH authentication to github.com failed: {detail}; ensure your SSH key is loaded in the host ssh-agent (for example, run `ssh-add` on the host) and retry"
+        ))
+    } else {
+        Refusal::refused(format!("{context}: {detail}"))
+    }
 }
 
 /// The SHA of `branch` in a `git ls-remote --heads` listing, if present.
@@ -612,10 +616,7 @@ fn remote_default_branch(top: &Path, remote: &GithubSshRemote) -> Result<String,
     let output = skybox_egress::ls_remote_default(top, remote)
         .map_err(|err| Refusal::refused(err.to_string()))?;
     if !output.success() {
-        return Err(Refusal::refused(format!(
-            "could not read the remote: {}",
-            output.detail()
-        )));
+        return Err(remote_failure(&output, "could not read the remote"));
     }
     output
         .stdout
