@@ -11,7 +11,7 @@ exclude = ["vm"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "2.7.0"
+version = "2.8.0"
 
 [workspace.dependencies]
 serde_json = "1"
