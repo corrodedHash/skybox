@@ -17,11 +17,17 @@ context: |
   in containers including global AGENTS.md and edited on the host,
   opencode/auth.json writable),
   host-only state under $XDG_STATE_HOME/skybox/sessions/<session-id>/ (record,
-  origins, audit, bridge logs/pid; never mounted), and the runtime session dir
-  under $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/ mounted read-only at
-  /run/skybox (bridge.sock plus the session's explicit staged vm/ disposable-VM
-  SSH snapshot when VMs are used, never the host VM SSH tree or host ~/.ssh).
-  Read AGENTS.md and the specs before planning changes.
+  server.json/server.env endpoint+password, origins, audit, bridge logs/pid;
+  never mounted), and the runtime session dir under
+  $XDG_RUNTIME_DIR/skybox/sessions/<session-id>/ mounted read-only at /run/skybox
+  (bridge.sock plus the session's explicit staged vm/ disposable-VM SSH snapshot
+  when VMs are used, never the host VM SSH tree or host ~/.ssh).
+  Each persistent container runs one explicit in-container OpenCode server with
+  one loopback-only publish (127.0.0.1:<host-port>:4096); host opencode is
+  required for the TUI client (plain `skybox` connects it with --server and
+  OPENCODE_PASSWORD), and OpenCode background-service service.json is not used;
+  `skybox opencode` stays in-container with --standalone for server-backed
+  commands. Read AGENTS.md and the specs before planning changes.
 
   Hard invariants: images come from $XDG_CONFIG_HOME/skybox/config.json or
   strict directory discovery under $XDG_CONFIG_HOME/skybox/images/<name>/
@@ -53,11 +59,12 @@ context: |
   skybox-policy and skybox-state stay free of egress, and skybox-mcp,
   skybox-policy and skybox-state stay free of Command/network I/O (D14). The product version
   lives in root Cargo.toml's [workspace.package].version; packaging/PKGBUILD
-  derives pkgver and owns only pkgrel (D17); the Nix flake also derives the
-  version from Cargo.toml, compiles the store SKYBOX_PREFIX into regular files
-  (static skybox-mcp, x86_64-only skybox-vm), and its NixOS module adds only
-  the package plus virtualisation.podman.enable with no system services,
-  accounts, or groups. Shell commands in docs must be
+  derives pkgver and owns only pkgrel (D17) and depends on host opencode; the
+  Nix flake also derives the version from Cargo.toml, compiles the store
+  SKYBOX_PREFIX into regular files (static skybox-mcp, x86_64-only skybox-vm),
+  includes opencode in the wrapper PATH for the host TUI client, and its NixOS
+  module adds only the package plus virtualisation.podman.enable with no system
+  services, accounts, or groups. Shell commands in docs must be
   valid nushell: no backslash line continuations, no &&/||; use $env.NAME for
   environment variables and ```nu fences for examples. Do not reintroduce the
   retired OS-user/coding-root/account/service/sidecar/tmpfiles model; legacy

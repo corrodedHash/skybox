@@ -95,14 +95,23 @@ change's design says otherwise).
   including global `AGENTS.md`; edit on the host) and `opencode/auth.json`
   (writable at `<session-home>/.local/share/opencode/auth.json`); histories/
   caches/user-local installs stay per-session and project `AGENTS.md` stays in
-  the project tree.
+  the project tree. Only the in-container OpenCode server reads this layer; the
+  host TUI is a thin `--server` client and must not use it for execution.
 - Host-only session state is `$XDG_STATE_HOME/skybox/sessions/<session-id>/`
-  (`record.json`, `origins/<export-name>`, `audit.log`, `bridge.log`,
-  `bridge.pid`) and must never be mounted, not even a parent directory. Only the
-  runtime directory is exposed, mounted read-only at `/run/skybox`; it contains
-  the bridge socket and the session's explicit staged `vm/` SSH snapshot (the
-  sole host VM SSH files visible in a session, never the host VM SSH tree or
-  human `~/.ssh`).
+  (`record.json`, `server.json`, `server.env`, `origins/<export-name>`,
+  `audit.log`, `bridge.log`, `bridge.pid`) and must never be mounted, not even a
+  parent directory. Only the runtime directory is exposed, mounted read-only at
+  `/run/skybox`; it contains the bridge socket and the session's explicit staged
+  `vm/` SSH snapshot (the sole host VM SSH files visible in a session, never the
+  host VM SSH tree or human `~/.ssh`).
+- Each persistent session runs one explicit in-container OpenCode server
+  (`opencode serve --hostname 0.0.0.0 --port 4096`) with mode-0600 host-only
+  `server.json`/`server.env` endpoint/password state; the password never enters
+  `record.json`, labels, mounts, or podman argv (`--env-file` for the server
+  exec, child env for the host client). Persistent containers publish exactly
+  one loopback-only `--publish 127.0.0.1:<host-port>:4096`; one-off containers
+  publish none. Readiness uses the in-container OpenCode CLI and OpenCode's
+  background-service `service.json` is never used or made writable.
 - Human-owned capability provenance and grants live in
   `$XDG_STATE_HOME/skybox/{push,pr,allow}/` (`0700` directories, `0600` files;
   the `skybox-state` crate validates keys, uses `O_NOFOLLOW`, atomic writes, and
@@ -143,23 +152,30 @@ change's design says otherwise).
   `SKYBOX_EXPORTS` descriptor, listing the session's exported project(s) and
   not worktrees; it needs no bridge or credential and must never become a tool
   or write path. → D12/D20 adapted
-- `skybox` opens the chat as a child (`podman exec -it <container> opencode`) so
-  it stays the foreground process-group leader with host cwd for terminal cwd
-  tracking; it forwards no OpenCode flags and rejects them with the
-  `skybox opencode` hint; `--unmount` is refused with the
-  `skybox unmount [project]` hint. → D16/D23 narrowed
+- `skybox` requires host `opencode` and opens the chat as a host child
+  (`opencode --server http://127.0.0.1:<host-port>` with `OPENCODE_PASSWORD` in
+  child env) attached to the managed in-container server; it stays the
+  foreground process-group leader with host cwd for terminal cwd tracking,
+  forwards no OpenCode flags and rejects them with the `skybox opencode` hint;
+  `--unmount` is refused with the `skybox unmount [project]` hint. Missing host
+  `opencode` refuses before image prep/state changes. `skybox serve [--bridge]
+  [--image <name>]` ensures the server and prints endpoint/password without
+  launching the TUI. → D16/D23 narrowed
 - `skybox opencode <args>` is the explicit agent-side CLI (no host `opencode`,
   no `sudo`, no session record change): inside the session's matching running
   container via `podman exec --interactive [--tty] --workdir <path>` (or
   otherwise a one-off container with a known project's session
   home/project/session/runtime mounts and exports descriptor or, outside a
-  known project, only shared config/auth mounts with `HOME=/home/agent`.
+  known project, only shared config/auth mounts with `HOME=/home/agent`).
+  Server-backed commands receive `--standalone` (except `service`/`serve` and
+  explicit `--server`/`--standalone`) so a fresh read-only shared config never
+  writes `service.json`.
 - `skybox list` reports known sessions (project, session id, image, state);
-  `skybox unmount [project|id]` removes container+bridge and keeps state;
-  `skybox session delete [project|id]` removes container+bridge+data/state/runtime
-  without touching the project tree or other sessions; targets resolve
-  cwd/subdirectory/id/project path/unambiguous basename; unknown/ambiguous
-  targets refuse non-zero without changes.
+  `skybox unmount [project|id]` removes container+bridge+server endpoint state
+  and keeps session data/state; `skybox session delete [project|id]` removes
+  container+bridge+data/state/runtime without touching the project tree or other
+  sessions; targets resolve cwd/subdirectory/id/project path/unambiguous basename;
+  unknown/ambiguous targets refuse non-zero without changes.
 - Images are resolved from `$XDG_CONFIG_HOME/skybox/config.json` (`default_image`,
   `projects`, `images`) plus strict directory discovery under
   `$XDG_CONFIG_HOME/skybox/images/<name>/Containerfile` (directory is context;
@@ -196,7 +212,9 @@ change's design says otherwise).
 - The product version lives in the root `Cargo.toml`; `packaging/PKGBUILD`
   derives `pkgver` from it and owns only `pkgrel`, and `flake.nix`/`nix/` are
   the NixOS packaging (also deriving the version from `Cargo.toml`, never
-  duplicating it). The package installs
+  duplicating it). The Arch package depends on host `opencode` and the Nix
+  wrapper includes `opencode` in `PATH` for the required host TUI client. The
+  package installs
   base-profile and default image definitions under
   `$prefix/share/skybox/images/{bases/<profile>,default}/` and
   `$prefix/bin/skybox-mcp` as a static executable (`/usr` is the default

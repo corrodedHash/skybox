@@ -2,266 +2,161 @@
 
 ## Context
 
-See `proposal.md` for motivation and the delta specs for the behavioral
-contract. Today `crates/skybox-cli` creates one persistent rootless Podman
-container per canonical project and launches the OpenCode TUI with
-`podman exec -it <container> opencode`. Containers publish no ports; the only
-network option is `--network=pasta:-T,<vm-start>-<vm-end>` for reaching
-host-loopback VM SSH ports, and the container remains isolated otherwise.
+OpenCode v2 separates a server from frontends. Verified against the installed
+`opencode 2.6.4`:
 
-OpenCode v2 separates a server from its frontends. Verified against the
-installed Arch package `opencode 2.6.4-1`:
+- `opencode serve` starts the v2 API/web server; `--hostname`/`--port` set its
+  listener. With `OPENCODE_PASSWORD` supplied, it does not generate/persist a
+  password and does not need `service.json`.
+- Without `OPENCODE_SERVER_PASSWORD`/`OPENCODE_PASSWORD`, it generates a random
+  password and prints it.
+- A normal TUI/CLI without `--server`/`--standalone` uses the background
+  service (`opencode serve --service`) and writes
+  `$XDG_CONFIG_HOME/opencode/service.json` (password/port); that write fails
+  with `EROFS` against skybox's read-only shared agent config on fresh configs.
+- A host client connects with `--server <url>` and `OPENCODE_PASSWORD`; it does
+  not run local MCP servers or write `service.json`. `opencode session list
+  --server <url>` with the password works as an in-container readiness check.
+- `opencode --standalone` runs a private server for the process and also avoids
+  `service.json`; `service` and `serve` reject the global `--standalone` flag.
 
-- `opencode serve` starts the v2 API and web server. Defaults are
-  `127.0.0.1:4096`; `--hostname` and `--port` override them.
-- If neither `OPENCODE_SERVER_PASSWORD` nor `OPENCODE_PASSWORD` is set, the
-  server generates a random password and prints it on startup. Setting either
-  environment variable makes the server use that password and stops printing
-  it. Both names are accepted by the server and by host clients in this
-  version; the client error hint names `OPENCODE_PASSWORD`.
-- Authentication is HTTP Basic with username `opencode` and that password.
-  API routes such as `/api/session` and `/openapi.json` return `401` without
-  the password or with a wrong password; the static web shell `/` is not an
-  authentication check.
-- A host client attaches with `opencode --server <url>`; server-backed
-  subcommands such as `session list` and `api` also accept `--server`. There
-  is no `attach` subcommand in 2.6.4. Because the project is mounted at its
-  identical host path, a host client started from the project addresses the
-  same project path the container server sees.
-- The normal TUI starts or reuses an OpenCode background service
-  (`opencode serve --service`) configured partly in the shared
-  `$XDG_CONFIG_HOME/opencode/service.json`; that config is shared across
-  sessions through the shared agent layer, so it is unsuitable for a
-  per-session fixed host port.
-
-Two existing constraints shape the implementation:
-
-- `skybox-cli` must stay free of an HTTP/TLS stack and the egress crate (D14).
-  The server is started and probed through `podman exec`/`opencode` commands
-  inside the container, never with a host HTTP client dependency.
-- The in-flight `harness-agnostic` change is not landed on the current base.
-  This change is OpenCode-specific; if both land, `skybox serve` must require
-  the OpenCode harness and refuse non-OpenCode harnesses until server support
-  is designed for them.
+Existing constraints remain: `skybox-cli` has no HTTP/TLS stack (D14), the
+container is the security boundary, shared `config/opencode/` is mounted
+read-only (including global `AGENTS.md`), shared `auth.json` is writable, and
+session state must stay path-identical.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- One explicit, authenticated, loopback-only OpenCode server per opted-in
-  project session, independent of host window count.
-- Stable connection details while the server is healthy and safe restart after
-  container recreation without losing persistent session state.
-- A single OpenCode backend per session when the server is enabled, so a
-  terminal TUI and GUI clients do not diverge across separate backends.
-- Reuse all existing session, image, mount, bridge, and shared-layer rules;
-  add no new host mounts and no host `opencode` invocation.
+- Keep the user experience: `skybox` opens an OpenCode TUI window.
+- One explicit server per session container and one host TUI client per launch.
+- No `service.json` dependency; shared config stays read-only.
+- Host-only endpoint/password state, one loopback-only published port.
+- Idempotent server startup/reuse and clear failure diagnostics.
 
 **Non-Goals:**
 
-- A harness-neutral server abstraction or `skybox serve` for pi/other
-  harnesses.
-- Bundling a Desktop/TUI client on the host or making the host client part of
-  skybox packaging.
-- Fixed user-selected ports, multiple servers per session, remote/LAN/tunnel
-  access, or a `skybox serve --stop` command (unmount stays the close path).
-- Using OpenCode's `service.json` background-service configuration.
-- Changing images, `skybox-mcp`, the bridge protocol/verbs, VM forwarding, or
-  host-only state layout beyond one new private server state file.
+- Fallback to in-container TUI (user explicitly chose host opencode required).
+- Servers for non-OpenCode harnesses, remote/LAN exposure, user-chosen ports,
+  multiple servers per session, or host-side agent execution.
+- Changing the bridge/MCP protocol, built-in images, or VM forwarding.
 
 ## Decisions
 
-### 1. Explicit `skybox serve` with host-only sticky server state
+### 1. Required host OpenCode TUI as a `--server` client
 
-Add `skybox serve` as a project-scoped subcommand that accepts only the same
-leading `--bridge` and `--image <name>` flags as `skybox`, ensures the session
-container and optional bridge, starts/ensures the server, prints the loopback
-URL and password connection hint, and returns without launching a TUI. The
-presence of a private host-only file such as
-`$XDG_STATE_HOME/skybox/sessions/<session-id>/server.json` (`0600`, validated
-no-symlink/user-owned like other private state) marks the server as enabled
-for that session. It stores the chosen loopback host port, the fixed container
-server port, and the generated password. A companion private environment file
-(or encoding derived from the same state) carries `OPENCODE_PASSWORD` for
-`podman exec --env-file` so the password never appears in podman argv or
-container labels. `record.json` is unchanged; the bridge allowlist parser and
-schema stay untouched. Missing state means no server; corrupt state is refused
-rather than silently rotating credentials.
+`skybox` launches host `opencode --server http://127.0.0.1:<host-port>` with
+`OPENCODE_PASSWORD` only in the child environment. `skybox` stays the
+foreground process-group leader with host cwd, so terminal cwd tracking remains
+host-side. Host `opencode` is resolved from `PATH` (with the `SKYBOX_OPENCODE`
+developer/test override used by tests) and missing/non-executable host opencode
+refuses before image preparation or state changes.
 
-- **Alternatives considered:** always-on server per session (wastes a port and
-  process, changes default fingerprint/behavior for everyone); storing the
-  password in `record.json` (couples a secret to the bridge-read allowlist
-  record); passing the password via `podman run --env` or `podman exec --env`
-  (leaks into host process argv/inspect output). **Reopen if** multiple
-  server endpoints per session are needed or Desktop pairing requires server
-  metadata in the record.
+- **Alternatives considered:** falling back to in-container `--standalone` when
+  host opencode is absent (rejected by the user: host opencode is required);
+  keeping the in-container TUI and using `--standalone` only (rejected because
+  the chosen architecture is host TUI + container server); running host TUI
+  with its own background service (would create a host backend and split
+  authority). **Reopen if** host `opencode` cannot be packaged for a supported
+  distribution or the host/container protocol version drift becomes blocking.
 
-### 2. A standalone in-container `opencode serve`, not the background service
+### 2. Explicit in-container server, never OpenCode background service
 
-When enabled, `skybox serve` starts a dedicated server process inside the
-existing session container with the project as working directory and the
-existing session/shared mounts, using:
+`skybox` ensures the persistent container with binding `127.0.0.1:<host-port>`
+→ container `4096`, then probes `opencode session list --server
+http://127.0.0.1:4096` inside the container with `--env-file server.env`. If
+unhealthy it stops any stale server PID and starts a detached:
+`podman exec --detach --env-file server.env --workdir <project> <container> sh
+-c 'echo $$ > /tmp/.skybox-opencode-server.pid && exec opencode serve
+--hostname 0.0.0.0 --port 4096'`.
+Readiness retries are bounded (5s) and startup/readiness failure reports a
+diagnostic without launching the TUI. Binding `0.0.0.0` inside the container is
+required for the published port; the host side binds only `127.0.0.1`.
 
-`opencode serve --hostname 0.0.0.0 --port 4096`
+- **Alternatives considered:** OpenCode `serve --service`/`service.json`
+  (writes into read-only shared config and is user-global, not per-session);
+  making shared config writable (regresses host-owned config invariant);
+  per-session writable `service.json` mount (keeps background-service complexity
+  and one-off container conflicts). **Reopen if** OpenCode changes `serve`
+  auth/CLI readiness behavior.
 
-with `OPENCODE_PASSWORD` supplied only through the host-only env file passed
-to `podman exec`. Binding `0.0.0.0` is required for the published port to
-reach the process inside the container's pasta network namespace; the
-container still has its own network namespace and the host side binds only
-`127.0.0.1`. OpenCode's own service mode is not used because `service.json`
-lives in the shared agent config and would affect every session, and its
-ephemeral port/registration behavior is not a stable per-session contract.
+### 3. Host-only server state and loopback publish
 
-- **Alternatives considered:** `opencode service set hostname/port` in the
-  shared config (cross-session interference); running the server on the host
-  (violates the sandbox and requires host GitHub/project authority); one
-  shared server/container for all projects (violates one container per
-  project and the mount allowlist); a Unix-socket-only server (OpenCode
-  clients expect an HTTP URL and would need an extra proxy). **Reopen if**
-  OpenCode provides per-session service configuration or a Unix-socket
-  listener that clients natively support.
+State is stored as mode-0600 `server.json` (`host_port`, `password`) and
+`server.env` (`OPENCODE_PASSWORD=<password>`) under the existing host-only
+session state directory. Both reject symlinks, foreign ownership, and corrupt
+content. The password never appears in `record.json`, labels, mounts, or podman
+argv; server execs use `--env-file` and the host client gets it via environment.
+The binding is hashed into the container fingerprint. Persistent containers
+emit exactly one `--publish 127.0.0.1:<host-port>:4096`; one-off containers emit
+none. If a stored port is unavailable on create/recreate, a fresh loopback port
+is allocated, state updated, the change reported, and the container recreated
+with the new fingerprint.
 
-### 3. Loopback publish in the container spec and fingerprint
+- **Alternatives considered:** storing the password in `record.json` (couples a
+  secret to the bridge allowlist record); passing password in `--env` argv
+  (leaks in process list/labels); wildcard bind or host network (exposure);
+  not hashing the port (stale publish mapping). **Reopen if** multiple endpoints
+  per session or a non-loopback client is required.
 
-Extend `ContainerSpec` with an optional server binding (`host_port`, fixed
-`container_port: 4096`) that is included in the configuration fingerprint. The
-single argv generator adds exactly one publish mapping,
-`--publish 127.0.0.1:<host_port>:4096`, only when enabled; default containers
-emit none. It remains layered on the existing rootless pasta network argument
-for the VM port range. The design assumes Podman can combine `--publish` with
-the explicit pasta `-T` argument; implementation must verify this against
-real rootless Podman. If the combination is rejected, the fallback is a
-scoped pasta loopback forward in the same network argument (never
-`--network=host`, wildcard binding, or widening the VM range).
+### 4. `skybox serve` and `skybox opencode`
 
-Host port selection binds `127.0.0.1:0` with the standard library to choose an
-available port (a local socket, not an HTTP stack), or uses Podman-assigned
-ephemeral mapping if that proves simpler; the resulting port is stored. On
-container recreation, a stored port that can no longer be bound is replaced
-with a fresh loopback port and reported; no non-loopback fallback is allowed.
-The publish mapping participates in the fingerprint so enabling, disabling, or
-changing the port recreates the container (existing persistent state is kept).
+`skybox serve [--bridge] [--image <name>]` runs the same session/server setup
+without launching host opencode and prints URL/password/client hint to stdout;
+it is idempotent for a healthy server and rejects other arguments before
+changes. `skybox opencode <args>` remains in-container (running session exec or
+one-off container) and never invokes host opencode; `opencode_command` injects
+`--standalone` for server-backed commands, skipping `service`/`serve` which
+reject the global flag and explicit `--standalone`/`--server` arguments. This
+keeps fresh read-only shared config free of `service.json` writes on the CLI
+path too.
 
-- **Alternatives considered:** `--network=host` (exposes all container
-  loopback ports and breaks network isolation); binding `0.0.0.0` on the host
-  (LAN exposure); routing through a host-side proxy (new HTTP dependency,
-  contradicts D14); not including the port in the fingerprint (stale publish
-  mapping on reuse). **Reopen if** rootless pasta port publishing cannot be
-  combined with the VM forwarding argument or produces a host-wide bind.
+- **Alternatives considered:** requiring `skybox serve` opt-in before using a
+  server (default launch would stay broken on fresh configs); routing
+  `skybox opencode` through the managed server (one-off containers have isolated
+  network namespaces and some commands do not use a server). **Reopen if**
+  OpenCode makes all CLI commands accept `--standalone` or exposes a shared
+  client endpoint for one-off containers.
 
-### 4. Server lifecycle, readiness, and a single backend
+### 5. Keep shared config for the server; host client uses host settings
 
-Server start is detached (`podman exec -d`, with the private env file),
-preferably started through a small in-container shell wrapper that records a
-PID in the session home and execs `opencode serve`, so an unhealthy process
-can be stopped and restarted without host tooling. Readiness and authentication
-are checked from the host by running the in-container OpenCode CLI against the
-loopback endpoint (for example `opencode session list --server
-http://127.0.0.1:4096` with `OPENCODE_PASSWORD` from the env file) with a
-bounded retry; this verifies the API answers and the password works without
-adding an HTTP crates. The server writes its normal logs under the session
-home like any OpenCode process. `skybox serve` is idempotent: if the container
-matches and readiness succeeds, it prints the stored endpoint/password without
-touching the container or server; if the process is dead/unhealthy, it stops
-any stale process and restarts it; it reports success only after readiness.
+The in-container server still reads the shared `$XDG_DATA_HOME/skybox/agent/`
+layer: `opencode.json` (MCP `skybox` command `/usr/local/bin/skybox-mcp`),
+agents/commands/skills, global `AGENTS.md`, and writable `auth.json`. The host
+TUI is a thin client and does not need the shared container config; it must not
+use it for execution because host-side plugins/settings would run outside the
+container. Shared config is not deleted or mounted elsewhere.
 
-While `server.json` exists, both `skybox serve` and plain `skybox` ensure the
-container with the publish mapping and ensure the server first. Plain `skybox`
-then runs the TUI as a client of the managed server using `opencode --server
-http://127.0.0.1:4096` and the env-file password, keeping the existing
-foreground-process-group/host-cwd behavior. This avoids two OpenCode backends
-writing the same session data. Without server state, plain `skybox` keeps its
-current behavior unchanged.
+- **Alternatives considered:** pointing host client at the shared config
+  directory (would load container-intended plugins/config host-side);
+  eliminating shared config (server still needs MCP registration, global
+  instructions, agent definitions, and auth). **Reopen if** OpenCode offers a
+  mode where the server supplies all client config and host settings are
+  unnecessary.
 
-`skybox unmount` already stops/removes the container and bridge; it additionally
-removes the server state/env files (stopping server exposure while preserving
-session data). `skybox session delete` removes the state directory as before.
-`skybox list` does not print the password and does not need a new column;
-`skybox serve` is the endpoint query/ensure command.
+### 6. Unmount, delete, and packaging
 
-- **Alternatives considered:** leaving plain `skybox` on the default
-  background service while a separate serve backend runs (split-brain
-  sessions/DB contention); using `opencode serve --stdio` or redirecting
-  clients through `podman exec` only (host clients need the loopback URL);
-  adding a supervisor/systemd inside the container (violates no new
-  services/container entrypoint assumptions). **Reopen if** OpenCode exposes
-  a native server PID/lifecycle API that makes supervision simpler, or if
-  mixing `skybox opencode` CLI commands with the server proves problematic
-  enough to route them through the server.
+`skybox unmount` removes `server.json`/`server.env` (after stopping the
+container) and keeps session data; `session delete` removes the entire state
+directory. Arch adds runtime dependency `opencode` and bumps `pkgrel`; Nix adds
+`opencode` to the wrapper PATH; no product version bump and no image change.
+Host/container OpenCode version drift is accepted (client warns on mismatch).
 
-### 5. Auth, output, and documentation contract
-
-The server is always started with a generated password (never relying on
-OpenCode's auto-print fallback); the token is generated when `serve` first
-enables the session and reused across restarts until unmount/delete clears
-state. `skybox serve` prints the URL `http://127.0.0.1:<host-port>`, the
-password, and the host client hint `OPENCODE_PASSWORD=<password> opencode
---server http://127.0.0.1:<host-port>`. Password and URL output goes to
-stdout only; no password enters logs, labels, argv, record data, or mounts.
-Documentation uses valid nushell examples and states that enabling serve on an
-existing session may recreate its container once and that host CLI/Desktop
-clients are separate from the packaged skybox binaries.
-
-- **Alternatives considered:** relying on OpenCode's generated password
-  printed in server logs (fragile parsing, secret in logs); printing only a
-  pairing link (version-dependent and not needed for the verified CLI flow);
-  exposing without auth because the bind is loopback (local browser/process
-  risk and OpenCode API allows command execution). **Reopen if** OpenCode
-  changes its password env/flag names or auth scheme; tests/docs must track the
-  pinned OpenCode behavior used by the image.
-
-### 6. Boundary and harness scope
-
-The server is just another process inside the existing session container,
-started with the same user, capabilities, security options, mounts, and
-runtime directory. No host files or credentials are added; all agent actions
-reachable over its HTTP API execute in the container. The bridge remains
-opt-in, per-session, Unix-socket-only, and unchanged. If `harness-agnostic`
-lands first, `skybox serve` is gated on the OpenCode harness and refuses other
-harnesses; a future harness descriptor can own its own server behavior.
-
-- **Alternatives considered:** making `skybox serve` generic before a second
-  harness exists (premature abstraction and unclear auth semantics); giving
-  the server direct host GitHub access (violates D12/D21/D22). **Reopen if**
-  another built-in harness gains a server/client model worth sharing.
+- **Alternatives considered:** optional host opencode without packaging
+  dependency (contradicts required host client and "no change" experience);
+  adding opencode to images only (host client still required). **Reopen if**
+  packaging cannot guarantee a compatible host binary.
 
 ## Risks / Trade-offs
 
-- **Rootless pasta + publish compatibility** → verify with real rootless
-  Podman during implementation; fall back to a scoped pasta loopback forward
-  in the same network argument; never widen to host networking or wildcard
-  binds.
-- **Host port races or conflicts** → choose ports via loopback probe, retry
-  and record a new port on bind failure, fail clearly rather than exposing on
-  another interface; clients must reconnect to a reported changed URL.
-- **Secret leakage into argv/logs** → keep the password in host-only 0600
-  state and an env file passed with `podman exec --env-file`; assert absence
-  from labels, argv, record, and logs in tests.
-- **No in-container supervisor** → readiness + restart in `skybox`/`serve`,
-  PID wrapper in session home for stale-process cleanup; container recreation
-  always goes through the shared ensure path so the server is restarted.
-- **Container recreation when enabling serve** → explicit message and docs;
-  persistent session data is preserved, but an attached TUI is killed and
-  must be relaunched (it then attaches to the managed server).
-- **Two OpenCode processes touching one session database** → chat is attached
-  to the managed server when enabled; document that `skybox opencode <args>`
-  remains a separate CLI process and avoid long-running concurrent backends.
-- **OpenCode version drift** → verified against 2.6.4-1 installed from Arch;
-  keep the server command/auth handling isolated and add/update tests and docs
-  when OpenCode's serve/auth contract changes.
-- **Host client availability** → skybox does not install or invoke host
-  `opencode`; users need their own OpenCode CLI/Desktop/Web client. CLI is
-  verified now; Desktop/Web should accept the printed URL and password or
-  pairing flow.
-
-## Migration Plan
-
-1. Land behind opt-in `skybox serve`; existing sessions publish no port and
-   keep current behavior.
-2. Enabling an existing session recreates its container once to add the
-   loopback publish argument; persistent session data and shared auth survive,
-   and `skybox unmount` / `session delete` clean the new server state.
-3. Rollback to an older skybox ignores the new host-only server file; its
-   fingerprint drops the publish mapping and recreates the container without a
-   port, while session state remains usable. No record version migration and
-   no packaging/image/version changes are required in the feature PR.
+- Host/container OpenCode version drift → client warns; packaging pins a host
+  package while container image pulls current Arch OpenCode.
+- Loopback port conflict/race → allocate/check on create/recreate, report new
+  endpoint; host TUI relaunched by next `skybox` uses new state.
+- Host TUI still reads the user's normal host OpenCode UI config; agent
+  execution remains inside the container because it is a `--server` client.
+- Multiple host TUI windows in one project each launch a client against the
+  same managed server; server state is shared per session, not per window.
+- Rootless Podman publish combined with pasta `-T` must be smoke-tested on a
+  real host; tests assert argv and fall back only if real Podman rejects.

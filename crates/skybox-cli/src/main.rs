@@ -2,10 +2,11 @@
 //! container per project session.
 //!
 //! `skybox` keeps its cwd in the host project and stays the terminal's
-//! foreground process-group leader while the in-container OpenCode TUI runs as
-//! a child. It never forwards OpenCode flags implicitly; `skybox opencode ...`
-//! is the explicit agent-side CLI. Remote capability authority stays in the
-//! human-owned `skybox-bridge`.
+//! foreground process-group leader while the host OpenCode TUI client runs as
+//! a child attached to the session's in-container OpenCode server. It never
+//! forwards OpenCode flags implicitly; `skybox opencode ...` is the explicit
+//! agent-side CLI. Remote capability authority stays in the human-owned
+//! `skybox-bridge`.
 
 #![forbid(unsafe_code)]
 
@@ -26,6 +27,7 @@ mod preflight;
 mod progress;
 mod provenance;
 mod revoke;
+mod server;
 mod session;
 mod target;
 mod vm_access;
@@ -42,7 +44,8 @@ use agent::AgentLayer;
 use config::Config;
 use images::PreparedImage;
 use paths::{canonical_project, session_id, validate_project_path, Paths};
-use podman::{ContainerSpec, SharedLayer};
+use podman::{ContainerSpec, ServerBinding, SharedLayer};
+use server::ServerState;
 use session::{BridgeState, SessionRecord};
 use skybox_types::session::{exports_descriptor, ExportEntry};
 
@@ -81,6 +84,9 @@ fn run() -> Result<(), i32> {
     }
     if is_provenance_command(&args) {
         return provenance::provenance_command(&args[1..]);
+    }
+    if is_serve_command(&args) {
+        return serve_command(&args[1..]);
     }
     if is_opencode_command(&args) {
         return opencode_command(&args[1..]);
@@ -202,6 +208,8 @@ fn print_usage() {
          \x20\x20skybox provenance --remove pr <number> [project]\n\
          \x20\x20skybox provenance --remove branch <branch> [project]\n\
          \x20\x20                                      revoke an implicit provenance record\n\
+         \x20\x20skybox serve [--bridge] [--image <name>]\n\
+         \x20\x20                                      ensure the session OpenCode server and print connection details\n\
          \x20\x20skybox opencode <...>                run the agent-side OpenCode CLI in a container\n\
          \x20\x20skybox vm <...>                      manage the disposable test VM\n\
          \x20\x20skybox --version                     print the package version\n\
@@ -277,6 +285,10 @@ fn is_session_command(args: &[OsString]) -> bool {
 
 fn is_opencode_command(args: &[OsString]) -> bool {
     args.first().and_then(|arg| arg.to_str()) == Some("opencode")
+}
+
+fn is_serve_command(args: &[OsString]) -> bool {
+    args.first().and_then(|arg| arg.to_str()) == Some("serve")
 }
 
 fn is_config_command(args: &[OsString]) -> bool {
@@ -455,6 +467,10 @@ fn unmount_command(args: &[OsString]) -> Result<(), i32> {
         eprintln!("skybox: {error}");
         1
     })?;
+    server::remove_state(&state_dir).map_err(|error| {
+        eprintln!("skybox: {error}");
+        1
+    })?;
     let runtime_dir = paths.session_runtime_dir(&record.session_id);
     session::remove_dir_leaf(&runtime_dir).map_err(|error| {
         eprintln!("skybox: {error}");
@@ -611,6 +627,7 @@ fn session_spec(
     runtime_dir: &Path,
     layer: &AgentLayer,
     mcp_binary: &Path,
+    server_state: &ServerState,
 ) -> ContainerSpec {
     let project = record
         .projects
@@ -630,6 +647,10 @@ fn session_spec(
         mcp_binary: mcp_binary.to_path_buf(),
         runtime_dir: Some(runtime_dir.to_path_buf()),
         vm_network: vm_access::network_arg(),
+        server: Some(ServerBinding {
+            host_port: server_state.host_port,
+            container_port: server::CONTAINER_SERVER_PORT,
+        }),
         exports_descriptor: descriptor_for(record),
     }
 }
@@ -648,13 +669,92 @@ fn ignore_terminal_interrupts() {
     );
 }
 
-fn run_chat(podman: &Path, container_name: &str) -> Result<(), i32> {
+fn last_nonempty_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("probe failed")
+        .to_owned()
+}
+
+fn ensure_server_process(
+    podman: &Path,
+    container_name: &str,
+    project: &Path,
+    state_dir: &Path,
+) -> Result<(), i32> {
+    let env_file = server::env_path(state_dir);
+    match podman::server_probe_command(podman, container_name, &env_file).output() {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("skybox: could not probe the session OpenCode server: {error}");
+            return Err(if error.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            });
+        }
+    }
+
+    let _ = podman::server_stop_command(podman, container_name).status();
+    match podman::server_start_command(podman, container_name, project, &env_file).output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            eprintln!(
+                "skybox: could not start the session OpenCode server (exit {}): {}",
+                exit_code(output.status),
+                last_nonempty_line(&output.stderr)
+            );
+            return Err(exit_code(output.status).max(1));
+        }
+        Err(error) => {
+            eprintln!("skybox: could not run podman exec for the OpenCode server: {error}");
+            return Err(if error.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            });
+        }
+    }
+
+    let attempts = 50;
+    let mut detail = "probe failed".to_owned();
+    for attempt in 0..attempts {
+        match podman::server_probe_command(podman, container_name, &env_file).output() {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => detail = last_nonempty_line(&output.stderr),
+            Err(error) => detail = error.to_string(),
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    eprintln!(
+        "skybox: the session OpenCode server did not become ready on 127.0.0.1:{}: {detail}",
+        server::CONTAINER_SERVER_PORT
+    );
+    Err(1)
+}
+
+fn host_opencode_client(opencode: &Path, server_state: &ServerState) -> Result<(), i32> {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
-    let mut child = match podman::chat_command(podman, container_name).spawn() {
+    let mut child = match podman::host_opencode_command(
+        opencode,
+        &server::url(server_state),
+        &server_state.password,
+    )
+    .spawn()
+    {
         Ok(child) => child,
         Err(error) => {
-            eprintln!("skybox: could not run podman exec: {error}");
+            eprintln!(
+                "skybox: could not run host opencode {}: {error}",
+                opencode.display()
+            );
             return Err(if error.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -681,7 +781,12 @@ fn exit_code(status: ExitStatus) -> i32 {
 // Launch
 // ---------------------------------------------------------------------------
 
-fn launch(flags: &Flags) -> Result<(), i32> {
+struct PreparedSession {
+    host_opencode: Option<PathBuf>,
+    server: ServerState,
+}
+
+fn prepare_session(flags: &Flags, with_host_opencode: bool) -> Result<PreparedSession, i32> {
     let flag_image = flags.image_name()?;
     let paths = Paths::from_env().map_err(|error| {
         eprintln!("skybox: {error}");
@@ -743,6 +848,14 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         })?,
     };
 
+    let host_opencode = if with_host_opencode {
+        Some(podman::host_opencode_binary().map_err(|error| {
+            eprintln!("skybox: {error}");
+            1
+        })?)
+    } else {
+        None
+    };
     preflight::preflight().map_err(|error| {
         eprintln!("skybox: {error}");
         1
@@ -794,7 +907,11 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         }
     }
 
-    let spec = session_spec(
+    let mut server_state = server::ensure_state(&state_dir).map_err(|error| {
+        eprintln!("skybox: {error}");
+        1
+    })?;
+    let mut spec = session_spec(
         &record,
         &effective_image,
         &prepared_image,
@@ -802,7 +919,41 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         &runtime_dir,
         &layer,
         &mcp_binary,
+        &server_state,
     );
+    let existing_info =
+        podman::inspect_container(&podman, &record.container_name).map_err(|error| {
+            eprintln!("skybox: {error}");
+            1
+        })?;
+    let running_match = existing_info
+        .as_ref()
+        .is_some_and(|info| info.running && podman::container_info_matches(&spec, info));
+    if !running_match && !server::port_available(server_state.host_port) {
+        let old_port = server_state.host_port;
+        let new_port = server::allocate_loopback_port().map_err(|error| {
+            eprintln!("skybox: {error}");
+            1
+        })?;
+        server_state.host_port = new_port;
+        server::write_state(&state_dir, &server_state).map_err(|error| {
+            eprintln!("skybox: {error}");
+            1
+        })?;
+        eprintln!(
+            "skybox: server port 127.0.0.1:{old_port} is unavailable; using 127.0.0.1:{new_port}"
+        );
+        spec = session_spec(
+            &record,
+            &effective_image,
+            &prepared_image,
+            &data_dir,
+            &runtime_dir,
+            &layer,
+            &mcp_binary,
+            &server_state,
+        );
+    }
     podman::ensure_container(&podman, &spec)?;
 
     if flags.bridge {
@@ -820,7 +971,52 @@ fn launch(flags: &Flags) -> Result<(), i32> {
         }
     }
 
-    run_chat(&podman, &record.container_name)
+    let project = record
+        .projects
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("/"));
+    ensure_server_process(&podman, &record.container_name, &project, &state_dir)?;
+    Ok(PreparedSession {
+        host_opencode,
+        server: server_state,
+    })
+}
+
+fn launch(flags: &Flags) -> Result<(), i32> {
+    let prepared = prepare_session(flags, true)?;
+    let opencode = prepared
+        .host_opencode
+        .expect("launch requires a host OpenCode client");
+    host_opencode_client(&opencode, &prepared.server)
+}
+
+fn serve_command(args: &[OsString]) -> Result<(), i32> {
+    let mut positional = args.to_vec();
+    let flags = match parse_flags(&mut positional) {
+        Ok(flags) => flags,
+        Err(message) => {
+            eprintln!("skybox: {message}");
+            return Err(2);
+        }
+    };
+    if flags.help {
+        print_usage();
+        return Ok(());
+    }
+    if flags.version || flags.verbose || !positional.is_empty() {
+        eprintln!("skybox: `skybox serve` accepts only --bridge and --image <name>");
+        return Err(2);
+    }
+    let prepared = prepare_session(&flags, false)?;
+    let url = server::url(&prepared.server);
+    println!("OpenCode server: {url}");
+    println!("Password: {}", prepared.server.password);
+    println!(
+        "Host client: OPENCODE_PASSWORD={} opencode --server {url}",
+        prepared.server.password
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -989,6 +1185,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
                 mcp_binary: mcp_binary.clone(),
                 runtime_dir: Some(runtime_dir),
                 vm_network: vm_access::network_arg(),
+                server: None,
                 exports_descriptor: descriptor_for(&record),
             }
         }
@@ -1005,6 +1202,7 @@ fn opencode_command(args: &[OsString]) -> Result<(), i32> {
             mcp_binary,
             runtime_dir: None,
             vm_network: vm_access::network_arg(),
+            server: None,
             exports_descriptor: exports_descriptor(&[]).to_string(),
         },
     };
@@ -1120,6 +1318,8 @@ mod tests {
     fn subcommands_are_reserved_as_the_first_argument() {
         assert!(is_vm_command(&[OsString::from("vm"), OsString::from("up")]));
         assert!(is_opencode_command(&[OsString::from("opencode")]));
+        assert!(is_serve_command(&[OsString::from("serve")]));
+        assert!(!is_serve_command(&[OsString::from("server")]));
         assert!(is_list_command(&[OsString::from("list")]));
         assert!(is_unmount_command(&[OsString::from("unmount")]));
         assert!(is_session_command(&[
@@ -1211,6 +1411,7 @@ mod tests {
             include_str!("preflight.rs"),
             include_str!("progress.rs"),
             include_str!("podman.rs"),
+            include_str!("server.rs"),
             include_str!("agent.rs"),
             include_str!("bridge.rs"),
             include_str!("grants.rs"),

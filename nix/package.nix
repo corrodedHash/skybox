@@ -4,6 +4,7 @@
   rustPlatform,
   pkgsStatic,
   makeWrapper,
+  opencode,
   podman,
   passt,
   git,
@@ -114,7 +115,7 @@ rustPlatform.buildRustPackage {
       install -Dm755 ${skyboxVm}/bin/vm "$out/bin/skybox-vm"
     ''}
     wrapProgram "$out/bin/skybox" \
-      --prefix PATH : "/run/wrappers/bin:${lib.makeBinPath [ podman passt git util-linux libcap ]}"
+      --prefix PATH : "/run/wrappers/bin:${lib.makeBinPath [ opencode podman passt git util-linux libcap ]}"
   '';
 
   meta = {

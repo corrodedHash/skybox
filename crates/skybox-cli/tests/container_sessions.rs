@@ -142,7 +142,7 @@ case "$1" in
           esac
           shift 2
           ;;
-        --tmpfs|--workdir|--env|--volume|--user) shift 2;;
+        --tmpfs|--workdir|--env|--volume|--user|--publish) shift 2;;
         --*) shift;;
         *) image_ref="$1"; shift; break;;
       esac
@@ -165,6 +165,7 @@ case "$1" in
     dir="$state/containers/$name"
     [ -d "$dir" ] || exit 1
     echo true > "$dir/running"
+    rm -f "$state/servers/$name"
     exit 0
     ;;
   rm)
@@ -176,12 +177,50 @@ case "$1" in
       esac
     done
     rm -rf "$state/containers/$name"
+    rm -f "$state/servers/$name"
     exit 0
     ;;
   exec)
     pwd > "$state/last-exec.cwd"
     ps -o pgid= -p "$PPID" | tr -d ' ' > "$state/last-exec.parent.pgid"
     ps -o pgid= -p "$$" | tr -d ' ' > "$state/last-exec.child.pgid"
+    shift
+    container=""
+    script=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --detach|--interactive|--tty) shift;;
+        --env-file|--workdir|--env) shift 2;;
+        --) shift; break;;
+        -*) shift;;
+        *) container="$1"; shift; break;;
+      esac
+    done
+    if [ "$1" = "sh" ] && [ "$2" = "-c" ]; then script="$3"; fi
+    case "$script" in
+      *"exec opencode serve"*)
+        if [ "${FAKE_PODMAN_SERVER_START_FAIL:-0}" = "1" ]; then
+          echo "server start failed" >&2
+          exit 1
+        fi
+        mkdir -p "$state/servers"
+        echo true > "$state/servers/$container"
+        exit 0
+        ;;
+      *"skybox-opencode-server.pid"*)
+        rm -f "$state/servers/$container"
+        exit 0
+        ;;
+    esac
+    case " $* " in
+      *" session list --server "*)
+        if [ "${FAKE_PODMAN_SERVER_PROBE_FAIL:-0}" = "1" ]; then
+          echo "probe failed" >&2
+          exit 1
+        fi
+        [ -f "$state/servers/$container" ] && exit 0 || exit 1
+        ;;
+    esac
     exit 0
     ;;
   *)
@@ -261,6 +300,25 @@ exit 0
 
         let skybox_mcp = bin.join("skybox-mcp");
         write_executable(&skybox_mcp, "#!/bin/sh\nexit 0\n");
+
+        let opencode = bin.join("opencode");
+        write_executable(
+            &opencode,
+            r#"#!/bin/sh
+state="$FAKE_PODMAN_STATE"
+mkdir -p "$state"
+{
+  for a in "$@"; do printf '%s\n' "$a"; done
+  printf 'OPENCODE_PASSWORD=%s\n' "${OPENCODE_PASSWORD-}"
+  printf 'PWD=%s\n' "$PWD"
+  printf 'PARENT_PGID=%s\n' "$(ps -o pgid= -p "$PPID" | tr -d ' ')"
+  printf 'CHILD_PGID=%s\n' "$(ps -o pgid= -p "$$" | tr -d ' ')"
+  printf '=====\n'
+} >> "$state/opencode.log"
+pwd > "$state/last-opencode.cwd"
+exit "${FAKE_OPENCODE_EXIT:-0}"
+"#,
+        );
 
         let images = root.join("images");
         let base = images.join("bases/arch-1");
@@ -395,6 +453,10 @@ exit 0
 
     fn podman_invocations(&self) -> Vec<Vec<String>> {
         self.invocations("argv.log")
+    }
+
+    fn opencode_invocations(&self) -> Vec<Vec<String>> {
+        self.invocations("opencode.log")
     }
 
     fn session_dirs(&self, project: &Path) -> (String, PathBuf, PathBuf, PathBuf) {
@@ -615,37 +677,227 @@ fn first_launch_creates_session_state_shared_agent_and_expected_container_argv()
     assert_eq!(parsed["exports"][0]["name"], "app");
     assert_eq!(parsed["exports"][0]["path"], project_s);
 
-    let exec = invocations
-        .iter()
-        .find(|args| args.first().map(String::as_str) == Some("exec"))
-        .expect("chat exec invocation");
+    let server_state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join("server.json")).unwrap()).unwrap();
+    let host_port = server_state["host_port"].as_u64().unwrap();
+    let password = server_state["password"].as_str().unwrap();
     assert_eq!(
-        exec,
-        &vec![
-            "exec".to_owned(),
-            "-it".to_owned(),
-            format!("skybox-{id}"),
-            "opencode".to_owned()
-        ]
+        value_after(run, "--publish"),
+        vec![format!("127.0.0.1:{host_port}:4096").as_str()]
     );
+    assert!(value_after(run, "--publish").len() == 1);
+    assert!(!run.iter().any(|arg| arg.contains("0.0.0.0:")));
+    assert!(state_dir.join("server.env").is_file());
+    assert_eq!(
+        fs::metadata(state_dir.join("server.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("server.env")).unwrap(),
+        format!("OPENCODE_PASSWORD={password}\n")
+    );
+
+    let execs: Vec<&Vec<String>> = invocations
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("exec"))
+        .collect();
+    assert!(execs.iter().any(|args| args
+        .iter()
+        .any(|arg| arg.contains("exec opencode serve --hostname 0.0.0.0 --port 4096"))));
+    assert!(execs
+        .iter()
+        .any(|args| args.iter().any(|arg| arg == "session" || arg == "list")));
+    assert!(execs
+        .iter()
+        .all(|args| args.iter().all(|arg| !arg.contains(password))));
+    assert!(
+        run.iter().all(|arg| !arg.contains(password)),
+        "password must not appear in container argv or labels"
+    );
+    assert!(!record.to_string().contains(password));
+
+    let opencodes = env.opencode_invocations();
+    assert_eq!(opencodes.len(), 1, "{opencodes:?}");
+    let opencode = &opencodes[0];
+    assert_eq!(opencode[0], "--server");
+    assert_eq!(opencode[1], format!("http://127.0.0.1:{host_port}"));
+    assert!(opencode.contains(&format!("OPENCODE_PASSWORD={password}")));
+    assert!(opencode.contains(&format!("PWD={}", project.display())));
+    let parent_pgid = opencode
+        .iter()
+        .find_map(|line| line.strip_prefix("PARENT_PGID="))
+        .unwrap();
+    let child_pgid = opencode
+        .iter()
+        .find_map(|line| line.strip_prefix("CHILD_PGID="))
+        .unwrap();
+    assert_eq!(parent_pgid, child_pgid);
     let exec_dir_invocation = env.fake.join("containers").join(format!("skybox-{id}"));
     assert!(exec_dir_invocation.is_dir());
-    // The chat child runs from the host project cwd in the same foreground
-    // process group as `skybox` (D23 terminal cwd tracking stays on host).
+    // The host chat child runs from the host project cwd (D23 terminal cwd
+    // tracking stays on host).
     assert_eq!(
-        fs::read_to_string(env.fake.join("last-exec.cwd"))
+        fs::read_to_string(env.fake.join("last-opencode.cwd"))
             .unwrap()
             .trim(),
         project.display().to_string()
     );
-    assert_eq!(
-        fs::read_to_string(env.fake.join("last-exec.parent.pgid"))
-            .unwrap()
-            .trim(),
-        fs::read_to_string(env.fake.join("last-exec.child.pgid"))
-            .unwrap()
-            .trim()
+}
+
+#[test]
+fn serve_reports_idempotent_endpoint_and_refuses_extra_arguments() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let (_, _, state_dir, _) = env.session_dirs(&project);
+
+    let first = assert_ok(&env.skybox(&project, &["serve"]));
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join("server.json")).unwrap()).unwrap();
+    let port = state["host_port"].as_u64().unwrap();
+    let password = state["password"].as_str().unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    assert!(
+        first.contains(&format!("OpenCode server: {url}")),
+        "{first}"
     );
+    assert!(first.contains(&format!("Password: {password}")), "{first}");
+    assert!(
+        first.contains(&format!(
+            "OPENCODE_PASSWORD={password} opencode --server {url}"
+        )),
+        "{first}"
+    );
+    assert!(
+        env.opencode_invocations().is_empty(),
+        "skybox serve must not launch host opencode"
+    );
+    for args in env.podman_invocations() {
+        assert!(!args.iter().any(|arg| arg.contains(password)));
+    }
+
+    let second = assert_ok(&env.skybox(&project, &["serve"]));
+    assert_eq!(first, second);
+    assert_eq!(run_invocations(&env.podman_invocations(), true).len(), 1);
+    let starts = env
+        .podman_invocations()
+        .iter()
+        .filter(|args| {
+            args.first().map(String::as_str) == Some("exec")
+                && args
+                    .iter()
+                    .any(|arg| arg.contains("exec opencode serve --hostname 0.0.0.0 --port 4096"))
+        })
+        .count();
+    assert_eq!(starts, 1, "healthy server must not be restarted");
+
+    let bridged = env.project("bridged");
+    let output = assert_ok(&env.skybox(&bridged, &["serve", "--bridge"]));
+    assert!(output.contains("OpenCode server: http://127.0.0.1:"));
+    assert!(env.record(&bridged)["bridge"].is_object());
+    assert_eq!(env.invocations("setsid.log").len(), 1);
+    assert!(env.opencode_invocations().is_empty());
+
+    let bad = env.skybox(&project, &["serve", "extra"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("accepts only --bridge and --image"));
+    assert_eq!(
+        run_invocations(&env.podman_invocations(), true).len(),
+        2,
+        "unsupported serve arguments must not create another container"
+    );
+}
+
+#[test]
+fn host_opencode_missing_refuses_before_state_or_container_changes() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let missing = env.temp.path().join("missing-opencode");
+    let output = env.skybox_env(
+        &project,
+        &[],
+        &[("SKYBOX_OPENCODE", missing.to_str().unwrap())],
+    );
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(error.contains("host `opencode`"), "{error}");
+    assert!(
+        env.podman_invocations().is_empty(),
+        "{:?}",
+        env.podman_invocations()
+    );
+    let (_, data_dir, state_dir, _) = env.session_dirs(&project);
+    assert!(!data_dir.exists());
+    assert!(!state_dir.exists());
+}
+
+#[test]
+fn server_port_conflict_reallocates_on_container_recreation() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    assert_ok(&env.skybox(&project, &[]));
+    let (id, _, state_dir, _) = env.session_dirs(&project);
+    let state_path = state_dir.join("server.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let password = state["password"].as_str().unwrap().to_owned();
+    let old_port = state["host_port"].as_u64().unwrap() as u16;
+
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    assert_ne!(old_port, occupied_port);
+    state["host_port"] = serde_json::json!(occupied_port);
+    fs::write(&state_path, format!("{}\n", state)).unwrap();
+    let container = env.fake.join("containers").join(format!("skybox-{id}"));
+    fs::write(container.join("config_label"), "stale-config\n").unwrap();
+
+    let output = env.skybox(&project, &[]);
+    assert_ok(&output);
+    assert!(
+        stderr(&output).contains(&format!(
+            "server port 127.0.0.1:{occupied_port} is unavailable"
+        )),
+        "{}",
+        stderr(&output)
+    );
+    let updated: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let new_port = updated["host_port"].as_u64().unwrap() as u16;
+    assert_ne!(new_port, occupied_port);
+    assert_eq!(updated["password"], password);
+    assert_eq!(
+        fs::read_to_string(state_dir.join("server.env")).unwrap(),
+        format!("OPENCODE_PASSWORD={password}\n")
+    );
+    let invocations = env.podman_invocations();
+    let runs = run_invocations(&invocations, true);
+    let run = runs.last().unwrap();
+    assert_eq!(
+        value_after(run, "--publish"),
+        vec![format!("127.0.0.1:{new_port}:4096").as_str()]
+    );
+    let opencodes = env.opencode_invocations();
+    let opencode = opencodes.last().unwrap();
+    assert_eq!(opencode[1], format!("http://127.0.0.1:{new_port}"));
+    drop(occupied);
+}
+
+#[test]
+fn server_start_failure_is_reported_without_launching_chat() {
+    let env = FakeEnv::new();
+    let project = env.project("app");
+    let output = env.skybox_env(&project, &[], &[("FAKE_PODMAN_SERVER_START_FAIL", "1")]);
+    assert!(!output.status.success());
+    let error = stderr(&output);
+    assert!(
+        error.contains("could not start the session OpenCode server"),
+        "{error}"
+    );
+    assert!(error.contains("server start failed"), "{error}");
+    assert!(env.opencode_invocations().is_empty());
 }
 
 #[test]
@@ -754,13 +1006,7 @@ fn second_launch_attaches_reuses_running_and_restarts_stopped_container() {
         1,
         "second launch must reuse running container"
     );
-    assert_eq!(
-        invocations
-            .iter()
-            .filter(|args| args.first().map(String::as_str) == Some("exec"))
-            .count(),
-        2
-    );
+    assert_eq!(env.opencode_invocations().len(), 2);
 
     // Simulate the user stopping the container externally.
     let container = env.fake.join("containers").join(format!("skybox-{id}"));
@@ -1158,7 +1404,11 @@ fn list_unmount_session_delete_and_retired_flag() {
     // Current directory resolves the session; subdirectory too.
     let sub = first.join("nested");
     fs::create_dir_all(&sub).unwrap();
+    assert!(first_state.join("server.json").is_file());
+    assert!(first_state.join("server.env").is_file());
     assert_ok(&env.skybox(&sub, &["unmount"]));
+    assert!(!first_state.join("server.json").exists());
+    assert!(!first_state.join("server.env").exists());
     assert!(env.podman_invocations().iter().any(|args| {
         args.first().map(String::as_str) == Some("rm")
             && args.contains(&format!("skybox-{first_id}"))
@@ -1177,9 +1427,11 @@ fn list_unmount_session_delete_and_retired_flag() {
         .join(format!("skybox-{second_id}"))
         .exists());
 
-    // Launch again recreates the container with state present.
+    // Launch again recreates the container and server state with state present.
     assert_ok(&env.skybox(&first, &[]));
     assert_eq!(fs::read_to_string(&first_marker).unwrap(), "keep");
+    assert!(first_state.join("server.json").is_file());
+    assert!(first_state.join("server.env").is_file());
 
     // Retired --unmount is refused without touching anything.
     let flag = env.skybox(&first, &["--unmount"]);
@@ -1259,12 +1511,19 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
         !env.home.join(".config/opencode").exists(),
         "human host OpenCode config must stay untouched"
     );
+    assert!(env.opencode_invocations().is_empty());
 
     // Running session container: execute the CLI inside it directly.
     assert_ok(&env.skybox(&project, &[]));
+    assert_eq!(env.opencode_invocations().len(), 1);
     let (session_id, data_dir, _, runtime_dir) = env.session_dirs(&project);
     let output = env.skybox(&project, &["opencode", "mcp", "list"]);
     assert_ok(&output);
+    assert_eq!(
+        env.opencode_invocations().len(),
+        1,
+        "`skybox opencode` must not invoke host opencode"
+    );
     let invocations = env.podman_invocations();
     let exec = invocations
         .iter()
@@ -1281,6 +1540,7 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
             project.display().to_string(),
             format!("skybox-{session_id}"),
             "opencode".to_owned(),
+            "--standalone".to_owned(),
             "mcp".to_owned(),
             "list".to_owned(),
         ]
@@ -1315,7 +1575,10 @@ fn opencode_runs_one_off_container_without_host_opencode_or_sudo() {
     assert!(envs
         .iter()
         .any(|value| value.starts_with("SKYBOX_EXPORTS=")));
-    assert_eq!(&run[run.len() - 3..], ["opencode", "mcp", "list"]);
+    assert_eq!(
+        &run[run.len() - 4..],
+        ["opencode", "--standalone", "mcp", "list"]
+    );
 }
 
 #[test]
@@ -1330,6 +1593,7 @@ fn cli_help_version_and_argument_rejection() {
     );
     assert!(help.contains("skybox session delete"), "{help}");
     assert!(help.contains("skybox config get|set|unset"), "{help}");
+    assert!(help.contains("skybox serve"), "{help}");
     assert!(help.contains("skybox opencode"), "{help}");
 
     let version = assert_ok(&env.skybox(&project, &["--version"]));
