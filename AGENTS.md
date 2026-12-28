@@ -218,6 +218,37 @@ change's design says otherwise).
   `-nodefaults`, so without it there is no VGA BIOS and GRUB's
   `gfxpayload=keep` triple-faults the guest right after `Booting`. → D11
 
+## CLI and state conventions
+
+- `skybox-state` has one generic record traversal and removal path
+  (`State::list_kind` / `State::remove_record` in
+  `crates/skybox-state/src/listing.rs`) behind per-kind `list_*` / `remove_*`
+  wrappers; record types/validators live in `record.rs` and hardened file I/O
+  in `store.rs`. Never copy the state walk for a new kind.
+- Listing is read-only and must not create `$XDG_STATE_HOME/skybox`: CLI
+  listings open via `cli_state::open_optional` (`State::open`, missing
+  directory means empty); writes/removals use `cli_state::open_or_create`.
+  Corrupt or invalid records are errors, never silently treated as
+  empty/absent. `list_*` returns `io::Result<Vec<_>>`; `remove_*` returns
+  `io::Result<bool>` (`true` removed, `false` absent), and callers report the
+  bool accurately instead of claiming removal when nothing was removed.
+- `skybox-cli` capability commands share `args.rs` (`parse_mode` /
+  `parse_number`), `target.rs` (`resolve_target` / `RemoteTarget` /
+  `TargetError` for project/session → recorded remote), `revoke.rs` (explicit
+  target, current session, unique cross-repo fallback, ambiguity refusal,
+  accurate removal reporting), and `cli_state.rs`. Reuse these and
+  `skybox_state::valid_branch` (the single safe branch alphabet; no leading
+  `-`) rather than cloning `grants.rs` or duplicating validation.
+- Branch on typed error variants (`FindSessionError::{NoSession, Other}`,
+  `TargetError::{NoSession, Other}`), never on `Display`/error text. Every
+  stderr line carries the `skybox: ` prefix exactly once; `RevokeSpec.hint` is
+  a bare `skybox ... <project>` command printed after a single
+  `skybox: name the project:` prefix. Tests must assert exact
+  error/ambiguity wording (see the `ambiguous_remove_*` tests).
+- CLI unit tests inject `Paths` via `test_support` fixtures and typed
+  `*_with_paths` helpers, never env-driven command entry points, so tests
+  cannot read or create the real `$XDG_STATE_HOME`.
+
 ## Versioning & releases
 
 The root `Cargo.toml`'s `[workspace.package].version` is the single product
